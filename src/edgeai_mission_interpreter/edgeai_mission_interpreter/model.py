@@ -106,6 +106,7 @@ class ModelConfig:
     seed: int
     max_tokens: int
     prompt_version: str
+    cache_prompt: bool = True
 
     @property
     def spec(self) -> ModelSpec:
@@ -147,7 +148,7 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
         raise ModelConfigError(f'{path}: expected a mapping')
     env = {'mode': 'EDGEAI_MODEL_MODE', 'model': 'EDGEAI_MODEL', 'model_dir': 'EDGEAI_MODEL_DIR',
            'llama_server': 'EDGEAI_LLAMA_SERVER', 'n_gpu_layers': 'EDGEAI_N_GPU_LAYERS',
-           'threads': 'EDGEAI_MODEL_THREADS'}
+           'threads': 'EDGEAI_MODEL_THREADS', 'cache_prompt': 'EDGEAI_CACHE_PROMPT'}
     for key, var in env.items():
         if os.environ.get(var):
             data[key] = os.environ[var]
@@ -162,7 +163,8 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
             endpoint=str(data['endpoint']), n_gpu_layers=int(data['n_gpu_layers']),
             threads=int(data['threads']), context=int(data['context']),
             timeout_s=float(data['timeout_s']), seed=int(data['seed']),
-            max_tokens=int(data['max_tokens']), prompt_version=str(data['prompt_version']))
+            max_tokens=int(data['max_tokens']), prompt_version=str(data['prompt_version']),
+            cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'))
     except (KeyError, TypeError, ValueError) as err:
         raise ModelConfigError(f'{path}: {err!r}') from err
     if config.mode not in MODES:
@@ -297,7 +299,7 @@ class ModelInterpreter:
                     {'targets': {t: registry.get(t, 'unknown') for t in targets},
                      'instruction': instruction}, ensure_ascii=False)}],
             'temperature': 0, 'seed': cfg.seed, 'max_tokens': cfg.max_tokens,
-            'cache_prompt': True,
+            'cache_prompt': cfg.cache_prompt,
             'response_format': {'type': 'json_schema', 'json_schema': {
                 'name': 'mission', 'strict': True, 'schema': output_schema(targets)}}}
         begin = time.perf_counter()

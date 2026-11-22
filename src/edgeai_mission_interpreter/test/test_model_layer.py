@@ -223,3 +223,12 @@ def test_server_refuses_to_start_on_bad_weights(tmp_path, capsys):
     path.write_text(text.replace('~/edgeai_models', str(tmp_path)), 'utf-8')
     assert model_server.main(['--config', str(path)]) == 2
     assert 'weights not usable' in capsys.readouterr().err
+
+
+def test_prompt_cache_can_be_switched_off(policy, monkeypatch):
+    monkeypatch.setenv('EDGEAI_CACHE_PROMPT', 'false')
+    interp, stand_in = make('model')
+    interp.interpret(RULE_REJECTS, None, policy)
+    assert stand_in.calls[0][0]['cache_prompt'] is False
+    monkeypatch.delenv('EDGEAI_CACHE_PROMPT')
+    assert M.load_config().cache_prompt is True

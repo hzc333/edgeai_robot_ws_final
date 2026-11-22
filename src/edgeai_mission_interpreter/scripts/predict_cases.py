@@ -110,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
             'mode': config.mode, 'model': config.model, 'model_name': config.spec.name,
             'backend': config.backend(), 'threads': config.threads,
             'context': config.context, 'timeout_s': config.timeout_s, 'seed': config.seed,
+            'cache_prompt': config.cache_prompt, 'n_gpu_layers': config.n_gpu_layers,
             'prompt_version': config.prompt_version,
             'prompt_sha256': hashlib.sha256(
                 (HERE.parent / 'prompts' / f'{config.prompt_version}.txt').read_bytes()
