@@ -83,8 +83,11 @@ def test_priority_tiers_count_down_to_zero(step_validator):
     assert relations(steps) == {'T1': [], 'T2': [], 'T3': []}, 'priority makes no order'
 
 
-def test_unlisted_targets_form_the_lowest_tier():
-    steps = to_steps({'ok': True, 'groups': [g(['T2', 'T4', 'T5'])], 'priority': [['T2']]})
+def test_a_partial_ranking_is_rejected_not_completed():
+    with pytest.raises(ConversionError):
+        to_steps({'ok': True, 'groups': [g(['T2', 'T4', 'T5'])], 'priority': [['T2']]})
+    steps = to_steps({'ok': True, 'groups': [g(['T2', 'T4', 'T5'])],
+                      'priority': [['T2'], ['T4', 'T5']]})
     assert prio(steps) == {'T2': 1, 'T4': 0, 'T5': 0}
 
 
@@ -137,7 +140,7 @@ def test_semantic_check(planned, problem):
 
 
 def test_converted_output_has_no_robots_coordinates_paths_or_speeds():
-    steps = to_steps({'ok': True, 'priority': [['TC1']],
+    steps = to_steps({'ok': True, 'priority': [['TC1'], ['T2', 'T1', 'T3']],
                       'groups': [g(['T2']), g(['T1', 'T3'], [1]), g(['TC1'], [2])]})
     text = json.dumps(steps, ensure_ascii=False)
     assert not FORBIDDEN.search(text), text
@@ -161,7 +164,7 @@ def test_time_limit_raises_priority_and_keeps_the_wording(policy):
 
 
 def test_time_limit_without_targets_covers_the_whole_mission(policy):
-    steps, _ = convert(full([g(['T1', 'T2'])], priority=[['T2']],
+    steps, _ = convert(full([g(['T1', 'T2'])], priority=[['T2'], ['T1']],
                             time_limits=[{'targets': [], 'text': 'within 3 minutes'}]),
                        TIMED, policy)
     assert set(prio(steps).values()) == {2}

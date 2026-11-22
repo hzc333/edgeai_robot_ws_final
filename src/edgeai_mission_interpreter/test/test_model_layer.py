@@ -53,7 +53,7 @@ def answer(groups, priority=(), time_limits=(), named_robots=()):
 
 def make(mode='stacked', stand_in=None, **overrides):
     stand_in = stand_in or StandIn(answer([{'targets': ['T1', 'T2'], 'after': []}],
-                                          [['T2']]))
+                                          [['T2'], ['T1']]))
     config = M.load_config(mode=mode, **overrides)
     return M.ModelInterpreter(config, transport=stand_in), stand_in
 

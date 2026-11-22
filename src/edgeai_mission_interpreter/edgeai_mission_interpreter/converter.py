@@ -38,10 +38,11 @@ Intermediate format (one JSON object)::
   numbers are only labels, so a group may wait for one written after it;
   groups that wait for each other in a cycle are rejected.
 - ``priority`` lists tiers from highest to lowest. An empty list means the
-  instruction expresses no priority, so every step gets 0. Targets not named
-  in any tier form an implicit lowest tier. The lowest tier is 0 and each
-  higher tier adds 1 (schemas/mission_plan.schema.json: larger is higher,
-  0 means not expressed).
+  instruction expresses no priority, so every step gets 0. Otherwise every
+  target must be in exactly one tier; a partial ranking is rejected rather
+  than completed by guessing. The lowest tier is 0 and each higher tier
+  adds 1 (schemas/mission_plan.schema.json: larger is higher, 0 means not
+  expressed).
 - ``time_limits`` and ``named_robots`` keep what the plan format cannot
   express, so nothing the instruction said is lost: the time-limit wording
   as written, with the targets it applies to (none means the whole
@@ -147,10 +148,9 @@ def to_steps(value: Mapping[str, Any]) -> list[dict]:
                 raise ConversionError(f'{t} is in more than one priority tier')
             listed.add(t)
         ranked.append(tier)
-    if ranked:
-        rest = [t for g in members for t in g if t not in listed]
-        if rest:
-            ranked.append(rest)
+    if ranked and listed != seen:
+        raise ConversionError('priority must put every target in a tier: missing '
+                              + ', '.join(sorted(seen - listed)))
     priority = {t: len(ranked) - 1 - i for i, tier in enumerate(ranked) for t in tier}
 
     steps = []
