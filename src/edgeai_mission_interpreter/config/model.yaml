@@ -1,0 +1,45 @@
+# 模型层配置（卡 05b）。权重不进仓库，放在 model_dir 下，启动服务时逐个校验 sha256。
+# 同一份代码跑笔记本 CPU 和 GPU 节点：只改 n_gpu_layers（或设环境变量 EDGEAI_N_GPU_LAYERS）。
+# 环境变量可以覆盖本文件：EDGEAI_MODEL_MODE、EDGEAI_MODEL、EDGEAI_MODEL_DIR、
+# EDGEAI_LLAMA_SERVER、EDGEAI_N_GPU_LAYERS、EDGEAI_MODEL_THREADS。
+
+# rule：只用规则；model：只用模型（单独评测模型用）；stacked：规则先答，规则拒绝的交模型。
+mode: stacked
+
+# Yueer 2026-11-22 拍板：用 B，保留切到 A 的配置。
+model: B
+
+models:
+  B:
+    name: qwen2.5-7b-instruct-q4_k_m
+    files:
+      - qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf
+      - qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf
+    sha256:
+      - dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db
+      - 539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a
+  A:
+    name: qwen2.5-1.5b-instruct-q4_k_m
+    files:
+      - qwen2.5-1.5b-instruct-q4_k_m.gguf
+    sha256:
+      - 6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e
+
+# 权重目录和 llama.cpp b6500（提交 a7a98e0）编出来的 llama-server，见 README。
+model_dir: ~/edgeai_models
+llama_server: ~/llama.cpp-a7a98e0/build/bin/llama-server
+
+# 只允许本机地址。
+endpoint: http://127.0.0.1:18085
+
+# 0 是纯 CPU；99 是全部层放 GPU（L4 上实测 29/29 层）。
+n_gpu_layers: 0
+threads: 8
+context: 4096
+
+# 单条指令等模型的最长秒数，超时返回问题码 11。
+timeout_s: 60
+
+seed: 6500
+max_tokens: 512
+prompt_version: en-v2
