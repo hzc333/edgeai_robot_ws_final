@@ -33,8 +33,10 @@ Intermediate format (one JSON object)::
     {"ok": false, "code": 13}
 
 - ``groups`` are numbered from 1 in the order given. Targets in one group
-  have no order between them. ``after`` lists earlier group numbers; every
-  target of the group then waits for every target of those groups.
+  have no order between them. ``after`` lists other group numbers; every
+  target of the group then waits for every target of those groups. The
+  numbers are only labels, so a group may wait for one written after it;
+  groups that wait for each other in a cycle are rejected.
 - ``priority`` lists tiers from highest to lowest. An empty list means the
   instruction expresses no priority, so every step gets 0. Targets not named
   in any tier form an implicit lowest tier. The lowest tier is 0 and each
@@ -98,23 +100,38 @@ def to_steps(value: Mapping[str, Any]) -> list[dict]:
     if not isinstance(groups, list) or not groups:
         raise ConversionError('groups must be a non-empty list')
     members: list[list[str]] = []
+    waits: list[list[int]] = []
     seen: set[str] = set()
-    edges: dict[str, list[str]] = {}
     for number, group in enumerate(groups, 1):
         if not isinstance(group, Mapping) or set(group) != {'targets', 'after'}:
             raise ConversionError(f'group {number} must have exactly targets and after')
         targets = _target_list(group['targets'], f'group {number} targets')
         after = group['after']
         if not isinstance(after, list) or len(set(after)) != len(after) or not all(
-                isinstance(a, int) and not isinstance(a, bool) and 1 <= a < number
-                for a in after):
-            raise ConversionError(f'group {number} after must list distinct earlier groups')
+                isinstance(a, int) and not isinstance(a, bool) and 1 <= a <= len(groups)
+                and a != number for a in after):
+            raise ConversionError(f'group {number} after must list distinct other groups')
         for t in targets:
             if t in seen:
                 raise ConversionError(f'{t} appears in more than one place')
             seen.add(t)
-            edges[t] = [p for a in after for p in members[a - 1]]
         members.append(list(targets))
+        waits.append(list(after))
+    # Group numbers are labels: a group may wait for one written after it, but not in a cycle.
+    state = [0] * len(groups)
+
+    def visit(i: int):
+        if state[i] == 1:
+            raise ConversionError(f'groups wait for each other in a cycle (group {i + 1})')
+        if state[i] == 0:
+            state[i] = 1
+            for a in waits[i]:
+                visit(a - 1)
+            state[i] = 2
+    for i in range(len(groups)):
+        visit(i)
+    edges = {t: [p for a in waits[i] for p in members[a - 1]]
+             for i, group in enumerate(members) for t in group}
 
     tiers = value.get('priority', [])
     if not isinstance(tiers, list):

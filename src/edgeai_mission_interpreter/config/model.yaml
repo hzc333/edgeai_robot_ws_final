@@ -42,7 +42,7 @@ timeout_s: 60
 
 seed: 6500
 max_tokens: 512
-prompt_version: en-v2
+prompt_version: en-v3
 
 # 让 llama-server 复用上一条的提示词前缀，省时间。关掉用于检查结果是否可复现。
 cache_prompt: true

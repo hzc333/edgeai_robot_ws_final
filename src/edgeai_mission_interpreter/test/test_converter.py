@@ -68,6 +68,13 @@ def test_multi_dependency_with_separate_chains(step_validator):
                                 'TC1': ['T2', 'T3']}
 
 
+def test_a_group_may_wait_for_one_written_after_it(step_validator):
+    steps = to_steps({'ok': True, 'priority': [],
+                      'groups': [g(['T2'], [2]), g(['T4', 'T1', 'T6'])]})
+    step_validator(steps)
+    assert relations(steps) == {'T2': ['T1', 'T4', 'T6'], 'T4': [], 'T1': [], 'T6': []}
+
+
 def test_priority_tiers_count_down_to_zero(step_validator):
     steps = to_steps({'ok': True, 'groups': [g(['T1', 'T2', 'T3'])],
                       'priority': [['T2'], ['T1'], ['T3']]})
@@ -104,9 +111,10 @@ def test_step_ids_follow_the_rule_baseline_scheme():
     {'ok': True, 'groups': [g(['T1'])], 'priority': [['T9']]},
     {'ok': True, 'groups': [g(['T1', 'T2'])], 'priority': [['T1'], ['T1']]},
     {'ok': True, 'groups': [g(['T1'])], 'priority': 'T1'},
-], ids=['no groups', 'target twice', 'self after', 'forward after', 'after twice',
+    {'ok': True, 'groups': [g(['T1'], [2]), g(['T2'], [1])], 'priority': []},
+], ids=['no groups', 'target twice', 'self after', 'after out of range', 'after twice',
         'not a target id', 'empty group', 'after missing', 'priority unknown target',
-        'priority tier twice', 'priority not a list'])
+        'priority tier twice', 'priority not a list', 'groups in a cycle'])
 def test_malformed_intermediate_is_rejected(value):
     with pytest.raises(ConversionError):
         to_steps(value)
