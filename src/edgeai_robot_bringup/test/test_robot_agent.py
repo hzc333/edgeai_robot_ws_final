@@ -49,6 +49,7 @@ from edgeai_robot_interfaces.msg import (
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav2_msgs.action import BackUp, DriveOnHeading, NavigateToPose, Spin
 from nav2_msgs.msg import CollisionMonitorState
+from nav2_msgs.srv import ClearEntireCostmap
 from nav_msgs.msg import Odometry
 import pytest
 import rclpy
@@ -188,6 +189,9 @@ class FakeRobot(Node):
         self.peer_points = []           # peer_footprints points in base_footprint
         self.straight_distances = []
         self.on_straight = None         # called after each straight move
+        self.straight_refusals = 0      # straight moves refused on the costmap until cleared
+        self.costmap_clears = 0
+        self.clear_costmap_keeps_refusing = False   # a real obstacle: marked again at once
         self.tf = TransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, 'odom', 10)
         # Same QoS as Nav2 AMCL's amcl_pose publisher.
@@ -201,6 +205,8 @@ class FakeRobot(Node):
         self.peers_pub = self.create_publisher(PointCloud2, 'peer_footprints', 10)
         self.create_service(Trigger, 'lifecycle_manager_navigation/is_active',
                             lambda _req, res: self._is_active(res), callback_group=group)
+        self.create_service(ClearEntireCostmap, 'local_costmap/clear_entirely_local_costmap',
+                            lambda _req, res: self._clear_costmap(res), callback_group=group)
         ActionServer(self, NavigateToPose, 'navigate_to_pose', execute_callback=self._navigate,
                      cancel_callback=lambda _: CancelResponse.ACCEPT, callback_group=group)
         for action, name, sign in ((BackUp, 'backup', -1.0),
@@ -238,8 +244,18 @@ class FakeRobot(Node):
         goal_handle.succeed()
         return result
 
+    def _clear_costmap(self, response):
+        self.costmap_clears += 1
+        if not self.clear_costmap_keeps_refusing:
+            self.straight_refusals = 0
+        return response
+
     def _straight(self, goal_handle, action, sign):
         self.straight_goals += 1
+        if self.straight_refusals:
+            # Stale marks on the local costmap: the behaviour refuses before moving.
+            goal_handle.abort()
+            return action.Result(error_code=action.Result.COLLISION_AHEAD)
         distance = sign * goal_handle.request.target.x
         self.moving = True
         time.sleep(0.2)
@@ -344,7 +360,7 @@ class Harness:
         assert wait_for(future.done, 5.0)
         return future.result()
 
-    def send_rescue(self, x, y, tolerance=0.08, hold_timeout_s=0):
+    def send_rescue(self, x, y, tolerance=0.08, hold_timeout_s=0, yaw=0.0):
         goal = ExecuteRescueTask.Goal(run_id=RUN_ID, task_id='task-1', target_id='T1',
                                       map_id=MAP_ID, map_revision=1,
                                       target_type=ExecuteRescueTask.Goal.TYPE_NORMAL,
@@ -352,7 +368,8 @@ class Harness:
                                       hold_timeout=Duration(sec=hold_timeout_s))
         goal.rescue_pose.header.frame_id = 'map'
         goal.rescue_pose.pose.position.x, goal.rescue_pose.pose.position.y = x, y
-        goal.rescue_pose.pose.orientation.w = 1.0
+        goal.rescue_pose.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.rescue_pose.pose.orientation.w = math.cos(yaw / 2.0)
         future = self.rescue_client.send_goal_async(
             goal, feedback_callback=lambda m: self.rescue_feedback.append(m.feedback))
         assert wait_for(future.done, 5.0)
@@ -646,6 +663,53 @@ def test_rescue_approach_failure_and_tolerance(harness_factory):
     outcome = h.result(h.send_rescue(1.0, 0.0))
     assert outcome.result.terminal_state == RescueResult.TERMINAL_FAILED
     assert 'arrival tolerance' in outcome.result.reason.detail
+
+
+def test_rescue_faces_the_zone_heading_after_arriving(harness_factory):
+    # Nav2 arrives facing the direction of travel (yaw 0); the zone faces the marker.
+    h = harness_factory()
+    handle = h.send_rescue(1.0, 0.0, yaw=math.pi / 2)
+    assert wait_for(lambda: holding(h), 10.0)
+    assert h.robot.spin_goals == 1
+    assert h.robot.pose[2] == pytest.approx(math.pi / 2)
+    handle.cancel_goal_async()
+    h.result(handle)
+
+
+def test_rescue_does_not_turn_beside_a_partner(harness_factory):
+    # A partner's outline 0.35 m to the side lies in the circle a turn sweeps.
+    h = harness_factory()
+    h.robot.peer_points = [(-0.10 + k * 0.05, 0.35) for k in range(4)]
+    handle = h.send_rescue(1.0, 0.0, yaw=math.pi / 2)
+    assert wait_for(lambda: holding(h), 10.0)
+    assert h.robot.spin_goals == 0
+    handle.cancel_goal_async()
+    h.result(handle)
+
+
+def test_straight_entry_refused_on_stale_costmap_clears_it_and_retries(harness_factory):
+    # A teammate drove past the slot and left its outline on the local costmap: the
+    # straight entry is refused once, the costmap is cleared and the entry goes ahead.
+    h = harness_factory()
+    h.robot.arrival_offset = 0.2
+    h.robot.straight_refusals = 1
+    handle = h.send_rescue(1.0, 0.0)
+    assert wait_for(lambda: holding(h), 10.0)
+    assert h.robot.costmap_clears == 1
+    assert h.robot.straight_distances == [pytest.approx(-0.2)]
+    handle.cancel_goal_async()
+    h.result(handle)
+
+
+def test_straight_entry_still_refused_after_clearing_ends_the_approach(harness_factory):
+    h = harness_factory()
+    h.robot.arrival_offset = 0.2
+    h.robot.straight_refusals = 1
+    h.robot.clear_costmap_keeps_refusing = True
+    outcome = h.result(h.send_rescue(1.0, 0.0))
+    assert outcome.result.terminal_state == RescueResult.TERMINAL_FAILED
+    assert h.robot.costmap_clears == 1
+    assert h.robot.straight_distances == []
 
 
 def test_rescue_finishes_with_a_straight_entry_when_nav2_stops_short(harness_factory):
