@@ -28,6 +28,7 @@ from edgeai_robot_bringup.robot_agent import (
     compensated_aim,
     covariance_ok,
     escape_direction,
+    escape_move,
     map_nav2_failure,
     ModeInputs,
     RobotAgent,
@@ -47,6 +48,7 @@ from edgeai_robot_interfaces.msg import (
 )
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav2_msgs.action import BackUp, DriveOnHeading, NavigateToPose, Spin
+from nav2_msgs.msg import CollisionMonitorState
 from nav_msgs.msg import Odometry
 import pytest
 import rclpy
@@ -56,7 +58,9 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
+from sensor_msgs_py import point_cloud2
+from std_msgs.msg import Header
 from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 
@@ -180,6 +184,10 @@ class FakeRobot(Node):
         self.straight_drift = 0.0       # straight moves travel this many rad off the heading
         self.spin_errors = []           # added to the next spins, one per spin
         self.cancelled = 0
+        self.collision_stop = False     # collision_monitor_state reports STOP
+        self.peer_points = []           # peer_footprints points in base_footprint
+        self.straight_distances = []
+        self.on_straight = None         # called after each straight move
         self.tf = TransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, 'odom', 10)
         # Same QoS as Nav2 AMCL's amcl_pose publisher.
@@ -188,6 +196,9 @@ class FakeRobot(Node):
             QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.scan_pub = self.create_publisher(LaserScan, 'scan', qos_profile_sensor_data)
+        self.collision_pub = self.create_publisher(CollisionMonitorState,
+                                                   'collision_monitor_state', 10)
+        self.peers_pub = self.create_publisher(PointCloud2, 'peer_footprints', 10)
         self.create_service(Trigger, 'lifecycle_manager_navigation/is_active',
                             lambda _req, res: self._is_active(res), callback_group=group)
         ActionServer(self, NavigateToPose, 'navigate_to_pose', execute_callback=self._navigate,
@@ -236,6 +247,9 @@ class FakeRobot(Node):
         x, y, yaw = self.pose
         travel = yaw + self.straight_drift
         self.pose = [x + distance * math.cos(travel), y + distance * math.sin(travel), yaw]
+        self.straight_distances.append(distance)
+        if self.on_straight:
+            self.on_straight()
         goal_handle.succeed()
         return action.Result()
 
@@ -267,7 +281,14 @@ class FakeRobot(Node):
         amcl.pose.covariance = self.covariance
         self.amcl_pub.publish(amcl)
         if self.scan_enabled:
-            self.scan_pub.publish(LaserScan())
+            self.scan_pub.publish(LaserScan(
+                header=Header(stamp=now, frame_id='robot_1/base_footprint')))
+        self.collision_pub.publish(CollisionMonitorState(
+            action_type=CollisionMonitorState.STOP if self.collision_stop
+            else CollisionMonitorState.DO_NOTHING, polygon_name='StopZone'))
+        self.peers_pub.publish(point_cloud2.create_cloud_xyz32(
+            Header(stamp=now, frame_id='robot_1/base_footprint'),
+            [(x, y, 0.1) for x, y in self.peer_points]))
 
 
 class Harness:
@@ -620,10 +641,24 @@ def test_rescue_approach_failure_and_tolerance(harness_factory):
     h.robot.behaviour, h.robot.error_code = 'fail', 105
     outcome = h.result(h.send_rescue(1.0, 0.0))
     assert outcome.result.terminal_state == RescueResult.TERMINAL_BLOCKED
-    h.robot.behaviour, h.robot.arrival_offset = 'succeed', 0.3
+    # Nav2 stops further off than a straight entry reaches (rescue_straight_max_m 0.6).
+    h.robot.behaviour, h.robot.arrival_offset = 'succeed', 0.7
     outcome = h.result(h.send_rescue(1.0, 0.0))
     assert outcome.result.terminal_state == RescueResult.TERMINAL_FAILED
     assert 'arrival tolerance' in outcome.result.reason.detail
+
+
+def test_rescue_finishes_with_a_straight_entry_when_nav2_stops_short(harness_factory):
+    # The slot lies in a parked partner's grown outline: Nav2's planner ends the path at
+    # the nearest free cell, 0.2 m short, and reports arrival.
+    h = harness_factory()
+    h.robot.arrival_offset = 0.2
+    handle = h.send_rescue(1.0, 0.0)
+    assert wait_for(lambda: holding(h), 10.0)
+    assert h.robot.nav_goals == 1
+    assert h.robot.straight_distances == [pytest.approx(-0.2)]
+    handle.cancel_goal_async()
+    h.result(handle)
 
 
 def test_missing_scan_reports_sensor_fault(harness_factory):
@@ -645,22 +680,95 @@ def test_disabling_competition_state_requires_development():
         rclpy.shutdown()
 
 
+def test_escape_move_empties_the_turning_zone():
+    # Midterm arena, start of Task 2B: robot_1 parked beside robot_2 after C1 (2026-11-28
+    # production run). robot_2's outline grown by peer_footprints' 0.08 m, the wall W2
+    # 0.375 m to the right and the C1 stand ahead, all in robot_1's base_footprint.
+    me, partner = (3.825, 1.523, -1.864), (4.437, 1.482, -1.033)
+
+    def local(px, py):
+        dx, dy = px - me[0], py - me[1]
+        return (dx * math.cos(me[2]) + dy * math.sin(me[2]),
+                -dx * math.sin(me[2]) + dy * math.cos(me[2]))
+
+    front, rear, half = 0.195, -0.395, 0.255
+    corners = [(front, half), (rear, half), (rear, -half), (front, -half)]
+    outline = []
+    for (ax, ay), (bx, by) in zip(corners, corners[1:] + corners[:1]):
+        steps = math.ceil(math.hypot(bx - ax, by - ay) / 0.05)
+        outline += [(ax + (bx - ax) * k / steps, ay + (by - ay) * k / steps)
+                    for k in range(steps)]
+    c, s = math.cos(partner[2]), math.sin(partner[2])
+    points = [local(partner[0] + x * c - y * s, partner[1] + x * s + y * c)
+              for x, y in outline]
+    points += [local(3.45, y / 100) for y in range(0, 281)] + [local(4.1, 1.0)]
+    assert escape_direction(points) == 1
+    # 0.15 m would leave two partner points in the turning zone; the turn stops again.
+    assert escape_move(points) == pytest.approx(0.25)
+    # A point at the zone's rear corner is cleared by the shortest step already.
+    assert escape_move(obstacle(-0.36, 0.22)) == pytest.approx(0.15)
+    # A face along the side stays in the zone: the shortest step, as before.
+    side = [(x / 100, 0.21) for x in range(-100, 100, 2)]
+    assert escape_move(side) == pytest.approx(0.15) or escape_move(side) == pytest.approx(-0.15)
+    # A longer step that would run into a point ahead is not taken.
+    assert escape_move(obstacle(-0.36, 0.20) + obstacle(0.40, 0.0)) == pytest.approx(0.15)
+    assert escape_move(obstacle(-0.40, 0.0) + obstacle(0.20, 0.0)) == 0.0
+    assert escape_move([]) == 0.0
+
+
+def test_rescue_drives_out_when_held_by_the_collision_monitor(harness_factory):
+    # A partner's grown outline (peer_footprints, not the scan) at the rear left keeps
+    # the collision monitor stopping Nav2; the robot backs away from it forward, by the
+    # step that empties the turning zone, then Nav2 reaches the rescue pose.
+    h = harness_factory(blocked_after_s=0.5)
+    h.robot.peer_points = [(-0.30 + k * 0.05, 0.20) for k in range(4)]   # x -0.30..-0.15
+    h.robot.behaviour, h.robot.collision_stop = 'hang', True
+
+    def released():
+        h.robot.collision_stop, h.robot.peer_points = False, []
+        h.robot.behaviour = 'succeed'
+
+    h.robot.on_straight = released
+    handle = h.send_rescue(1.0, 0.5)
+    assert wait_for(lambda: holding(h), 15.0)
+    assert h.robot.straight_distances == [pytest.approx(0.25)]
+    handle.cancel_goal_async()
+    assert h.result(handle).status == GoalStatus.STATUS_CANCELED
+
+
+def test_rescue_blocked_twice_is_reported(harness_factory):
+    h = harness_factory(blocked_after_s=0.5)
+    h.robot.peer_points = [(-0.30, 0.20), (-0.25, 0.20)]
+    h.robot.behaviour, h.robot.collision_stop = 'hang', True
+    outcome = h.result(h.send_rescue(1.0, 0.5))
+    assert outcome.result.terminal_state == RescueResult.TERMINAL_BLOCKED
+    assert outcome.result.reason.code == TaskReason.NAVIGATION_FAILED
+    assert len(h.robot.straight_distances) == 1      # one escape, then it gives up
+
+
+def obstacle(x, y):
+    """Return an obstacle as the scan sees it: several points (StopZone min_points 4)."""
+    return [(x + dx, y + dy) for dx in (-0.005, 0.005) for dy in (-0.005, 0.005)]
+
+
 def test_escape_drives_away_from_the_obstacle_holding_the_robot():
     # Obstacle at the rear left corner, as after a turn swung the rear towards it.
-    assert escape_direction([(-0.33, 0.20)]) == 1
+    assert escape_direction(obstacle(-0.33, 0.20)) == 1
     # Obstacle just ahead: back up.
-    assert escape_direction([(0.14, 0.0)]) == -1
+    assert escape_direction(obstacle(0.14, 0.0)) == -1
     # The way away from the nearest point (beside the rear half) is blocked further on:
     # take the other way. A point right behind would block backing up as well.
-    assert escape_direction([(-0.25, 0.24), (0.25, 0.0)]) == -1
-    assert escape_direction([(-0.33, 0.10), (0.25, 0.0)]) == 0
+    assert escape_direction(obstacle(-0.25, 0.24) + obstacle(0.25, 0.0)) == -1
+    assert escape_direction(obstacle(-0.33, 0.10) + obstacle(0.25, 0.0)) == 0
     # A face along the robot's side, inside the turning zone, blocks no straight move.
     side = [(x / 100, 0.21) for x in range(-30, 12, 2)]
     assert escape_direction(side) != 0
     # Closer than the straight zone's side margin: no straight move is allowed at all.
-    assert escape_direction([(-0.2, 0.185)]) == 0
+    assert escape_direction(obstacle(-0.2, 0.185)) == 0
     # Boxed in front and back, or no scan points: no escape move.
-    assert escape_direction([(-0.40, 0.0), (0.20, 0.0)]) == 0
+    assert escape_direction(obstacle(-0.40, 0.0) + obstacle(0.20, 0.0)) == 0
     assert escape_direction([]) == 0
     # Points beside the path do not block it.
-    assert escape_direction([(-0.33, 0.20), (0.25, 0.5)]) == 1
+    assert escape_direction(obstacle(-0.33, 0.20) + obstacle(0.25, 0.5)) == 1
+    # Fewer points than the StopZone needs do not block a straight move either.
+    assert escape_direction([(-0.2, 0.185), (0.0, 0.185), (0.1, -0.185)]) != 0

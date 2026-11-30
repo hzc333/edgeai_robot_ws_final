@@ -39,7 +39,7 @@
 |---|---|
 | `src/edgeai_robot_navigation/config/nav2_sim.yaml` | 局部、全局代价地图的 `footprint`，碰撞监视器的 StopZone/SlowZone 多边形 |
 | `src/edgeai_robot_navigation/edgeai_robot_navigation/peer_footprints.py` | 其他机器人轮廓的默认值（启动时由代价地图参数覆盖） |
-| `src/edgeai_robot_bringup/edgeai_robot_bringup/robot_agent.py` | `FOOTPRINT_REAR_X` 等，救援直行和脱困判断 |
+| `src/edgeai_robot_bringup/edgeai_robot_bringup/robot_agent.py` | `FOOTPRINT_REAR_X` 等，救援直行和脱困判断；`TURN_ZONE_*`、`ZONE_MIN_POINTS` 是碰撞监视器转向多边形和 `min_points` 的副本，改 StopZone 时一起改 |
 | `src/edgeai_task_coordinator/edgeai_task_coordinator/model.py` | 救援协调的车体尺寸 |
 | `src/edgeai_task_coordinator/tools/run_simulation.py`、`tools/localization_check.py` | 演练和检查工具 |
 

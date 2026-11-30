@@ -58,7 +58,8 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
+from sensor_msgs_py import point_cloud2
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -92,6 +93,18 @@ ALIGN_ATTEMPTS = 3
 FOOTPRINT_REAR_X, FOOTPRINT_FRONT_X, FOOTPRINT_HALF_WIDTH = -0.315, 0.115, 0.175
 ZONE_MARGIN_M, ZONE_SIDE_MARGIN_M = 0.05, 0.02
 ESCAPE_M = 0.15
+# The StopZone's turning polygon (nav2_sim.yaml, velocity_polygons.turning). A 0.15 m move
+# can leave an obstacle at its edge, so the next turn on the spot stops again: try the
+# longer steps until the polygon is empty (a parked partner beside the robot, seen
+# through peer_footprints, needed 0.25 m in the midterm arena).
+TURN_ZONE_REAR_X, TURN_ZONE_FRONT_X, TURN_ZONE_HALF_WIDTH = -0.365, 0.165, 0.225
+ESCAPE_STEPS_M = (ESCAPE_M, 0.25, 0.35)
+# The StopZone stops only for this many points in a polygon (nav2_sim.yaml min_points). The
+# scan gives many points per obstacle, but peer outlines come every 0.05 m: three of them
+# beside the body do not stop a straight move and must not rule it out here either.
+ZONE_MIN_POINTS = 4
+# peer_footprints older than this are not used for an escape.
+PEER_POINTS_MAX_AGE_S = 1.0
 
 # Nav2 error codes that mean the robot could not make progress along a valid path.
 BLOCKED_ERROR_CODES = (FollowPath.Result.PATIENCE_EXCEEDED,
@@ -206,6 +219,15 @@ def compensated_aim(target_xy, aim_xy, end_xy, max_shift):
     return (x, y)
 
 
+def straight_clear(points, sign, distance):
+    """Return True if the straight-motion zone and the strip it sweeps would not stop it."""
+    width = FOOTPRINT_HALF_WIDTH + ZONE_SIDE_MARGIN_M
+    reach = distance + ZONE_MARGIN_M
+    low = FOOTPRINT_REAR_X - (reach if sign < 0 else 0.0)
+    high = FOOTPRINT_FRONT_X + (reach if sign > 0 else 0.0)
+    return sum(low <= x <= high and abs(y) <= width for x, y in points) < ZONE_MIN_POINTS
+
+
 def escape_direction(points, distance=ESCAPE_M):
     """
     Return +1 to drive forward, -1 to back up, 0 if neither way is clear.
@@ -213,24 +235,35 @@ def escape_direction(points, distance=ESCAPE_M):
     points: obstacle points (x, y) in base_footprint. The robot moves away from the point
     nearest to its footprint, or the other way if that path is not clear.
     """
-    width = FOOTPRINT_HALF_WIDTH + ZONE_SIDE_MARGIN_M
-
     def gap(point):
         dx = max(FOOTPRINT_REAR_X - point[0], 0.0, point[0] - FOOTPRINT_FRONT_X)
         return math.hypot(dx, max(abs(point[1]) - FOOTPRINT_HALF_WIDTH, 0.0))
-
-    def clear(sign):
-        # The straight-motion zone and the strip it sweeps moving `distance` that way.
-        reach = distance + ZONE_MARGIN_M
-        low = FOOTPRINT_REAR_X - (reach if sign < 0 else 0.0)
-        high = FOOTPRINT_FRONT_X + (reach if sign > 0 else 0.0)
-        return not any(low <= x <= high and abs(y) <= width for x, y in points)
 
     if not points:
         return 0
     nearest = min(points, key=gap)
     away = 1 if nearest[0] < (FOOTPRINT_REAR_X + FOOTPRINT_FRONT_X) / 2 else -1
-    return next((sign for sign in (away, -away) if clear(sign)), 0)
+    return next((sign for sign in (away, -away) if straight_clear(points, sign, distance)), 0)
+
+
+def escape_move(points, steps=ESCAPE_STEPS_M):
+    """
+    Signed straight move in metres out of a collision-monitor stop, or 0.0.
+
+    The direction is escape_direction's; the length is the shortest step after which no
+    point is left in the turning polygon, so that Nav2 can turn the robot on the spot.
+    If no step empties it, the shortest step.
+    """
+    sign = escape_direction(points, steps[0])
+    if sign == 0:
+        return 0.0
+    for step in steps:
+        if not straight_clear(points, sign, step):
+            break
+        if not any(TURN_ZONE_REAR_X <= x - sign * step <= TURN_ZONE_FRONT_X
+                   and abs(y) <= TURN_ZONE_HALF_WIDTH for x, y in points):
+            return sign * step
+    return sign * steps[0]
 
 
 def select_mode(inputs: ModeInputs):
@@ -328,6 +361,7 @@ class RobotAgent(Node):
         self.last_odom_time = None
         self.last_scan_time = None
         self.last_scan = None
+        self.last_peers = None              # (receipt time, points in base_footprint)
         self.navigation_available = False
         self.collision_stop_since = None
         self.collision_stop_seen = None     # last time the StopZone stopped the robot
@@ -346,6 +380,10 @@ class RobotAgent(Node):
                                  control_qos, callback_group=group)
         self.create_subscription(Odometry, 'odom', self._on_odom, 10, callback_group=group)
         self.create_subscription(LaserScan, 'scan', self._on_scan, qos_profile_sensor_data,
+                                 callback_group=group)
+        # The collision monitor also stops for the other robots' grown outlines
+        # (peer_footprints); an escape that only looked at the scan would miss them.
+        self.create_subscription(PointCloud2, 'peer_footprints', self._on_peers, 10,
                                  callback_group=group)
         # Transient local like AMCL's publisher: AMCL publishes only while converging (a
         # parked robot then stands still), and a late DDS match would otherwise miss the
@@ -420,6 +458,13 @@ class RobotAgent(Node):
     def _on_scan(self, msg):
         self.last_scan_time = time.monotonic()
         self.last_scan = msg
+
+    def _on_peers(self, msg):
+        if msg.header.frame_id != frame(self.robot_id, 'base_footprint'):
+            return
+        points = [(float(x), float(y)) for x, y in point_cloud2.read_points(
+            msg, field_names=('x', 'y'), skip_nans=True)]
+        self.last_peers = (time.monotonic(), points)
 
     def _on_amcl(self, msg):
         self.amcl_covariance = [float(v) for v in msg.pose.covariance]
@@ -685,7 +730,9 @@ class RobotAgent(Node):
                     self._cancel_nav2(nav_handle)
                     nav_handle = None
                     escaped = True
-                    if not self._escape(goal_handle, start, timeout):
+                    if not self._escape(
+                            goal_handle, start, timeout, lambda: TaskReason.USER_REQUEST,
+                            lambda elapsed: self._navigation_feedback(goal_handle, elapsed)):
                         raise
                     continue
                 self._settle()      # judge a fresh pose taken at standstill
@@ -725,31 +772,40 @@ class RobotAgent(Node):
                                ty + distance * math.sin(angle)))
         return points
 
-    def _escape(self, goal_handle, start, timeout):
-        """Drive straight away from the obstacle holding the robot; True if it moved."""
+    def _obstacle_points(self):
+        """Scan points plus fresh peer outlines in base_footprint, or None without a scan."""
         points = self._scan_points()
-        sign = escape_direction(points) if points is not None else 0
-        if sign == 0:
+        if points is None:
+            return None
+        peers = self.last_peers
+        if peers is not None and time.monotonic() - peers[0] <= PEER_POINTS_MAX_AGE_S:
+            points = points + peers[1]
+        return points
+
+    def _escape(self, goal_handle, start, timeout, cancel_reason, feedback):
+        """Drive straight away from the obstacle holding the robot; True if it moved."""
+        points = self._obstacle_points()
+        move_m = escape_move(points) if points is not None else 0.0
+        if move_m == 0.0:
             return False
-        client, action = (self.drive_client, DriveOnHeading) if sign > 0 else \
+        client, action = (self.drive_client, DriveOnHeading) if move_m > 0 else \
             (self.backup_client, BackUp)
         if not client.wait_for_server(timeout_sec=0.5):
             return False
         self.get_logger().warning(
-            f'held by the collision monitor; driving {ESCAPE_M:.2f} m '
-            f'{"forward" if sign > 0 else "back"} before replanning')
+            f'held by the collision monitor; driving {abs(move_m):.2f} m '
+            f'{"forward" if move_m > 0 else "back"} before replanning')
         move = action.Goal()
-        move.target.x = ESCAPE_M            # BackUp reverses on its own
+        move.target.x = abs(move_m)         # BackUp reverses on its own
         move.speed = self.straight_speed
-        move.time_allowance.sec = int(ESCAPE_M / self.straight_speed * 2.0) + 5
+        move.time_allowance.sec = int(abs(move_m) / self.straight_speed * 2.0) + 5
         handle = self._send_goal(client, move)
         if handle is None:
             return False
         try:
             outcome = self._follow(goal_handle, handle, time.monotonic(), timeout,
-                                   lambda: TaskReason.USER_REQUEST,
-                                   lambda elapsed: self._navigation_feedback(
-                                       goal_handle, time.monotonic() - start))
+                                   cancel_reason,
+                                   lambda elapsed: feedback(time.monotonic() - start))
         except _GoalEnd:
             self._cancel_nav2(handle)
             raise
@@ -922,23 +978,55 @@ class RobotAgent(Node):
                     break
                 self._settle()
             start = time.monotonic()
-        for attempt in (1, 2):
+
+        def feedback(_elapsed):
+            self._rescue_feedback(goal_handle, ExecuteRescueTask.Feedback.STATE_NAVIGATING,
+                                  target)
+
+        escaped = entered = False
+        attempt = 0
+        while attempt < 2:
+            attempt += 1
             nav_handle = self._send_to_nav2(self._approach_pose(pose, target))
             try:
                 outcome = self._follow(
                     goal_handle, nav_handle, start, self.navigation_default_s,
-                    self._release_reason,
-                    lambda _elapsed: self._rescue_feedback(
-                        goal_handle, ExecuteRescueTask.Feedback.STATE_NAVIGATING, target))
-            except _GoalEnd:
+                    self._release_reason, feedback)
+                nav_handle = None
+                if outcome.status != GoalStatus.STATUS_SUCCEEDED:
+                    raise _GoalEnd(*map_nav2_failure(outcome.status, outcome.result.error_code,
+                                                     outcome.result.error_msg))
+            except _GoalEnd as end:
                 self._cancel_nav2(nav_handle)
-                raise
-            if outcome.status != GoalStatus.STATUS_SUCCEEDED:
-                raise _GoalEnd(*map_nav2_failure(outcome.status, outcome.result.error_code,
-                                                 outcome.result.error_msg))
+                # Held by the collision monitor, e.g. beside the partner of the previous
+                # cooperative rescue: one straight move out, then plan again. The escape
+                # does not use up an approach attempt.
+                seen = self.collision_stop_seen
+                if (escaped or end.terminal_state != NavResult.TERMINAL_BLOCKED
+                        or seen is None or seen < start):
+                    raise
+                escaped = True
+                if not self._escape(goal_handle, start, self.navigation_default_s,
+                                    self._release_reason, feedback):
+                    raise
+                attempt -= 1
+                continue
             self._update_pose()
             if self._distance_to(target) <= tolerance:
                 return attempt
+            self._settle()      # judge where Nav2 stopped from a fresh pose
+            if self._distance_to(target) <= tolerance:
+                return attempt
+            # Nav2 stops short when the slot lies in another robot's grown outline (its
+            # planner then ends the path at the nearest free cell, and a second goal
+            # "arrives" at once): finish with the straight entry, which drives by
+            # odometry under the collision monitor only.
+            if not entered and self._distance_to(target) <= self.straight_max_m:
+                entered = True
+                if (self._enter_straight(goal_handle, target, target, tolerance,
+                                         time.monotonic())
+                        and self._distance_to(target) <= tolerance):
+                    return attempt
         raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.NAVIGATION_FAILED,
                        'outside the arrival tolerance after a precise approach')
 
