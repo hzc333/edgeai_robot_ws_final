@@ -72,6 +72,7 @@ class MissionHarness(Harness):
                    'map_revision': targets['map']['revision'],
                    'target_revision': targets['revision']}
         self.accept_freeze = accept_freeze
+        self.targets_path = targets_path
         super().__init__(tmp_path, phase=CompetitionState.PHASE_TASK2B, context=context,
                          robot_count=robot_count, agent_type=ScriptedRobot, extra_overrides=[
                              Parameter('frozen_targets', value=str(targets_path)),
@@ -268,6 +269,24 @@ def test_rulebook_dependencies_dispatch_independent_steps_in_parallel(mission_ha
         state.mission_id == invalid.mission_id for state in h.states), timeout=0.5)
     publishers = h.control.get_publishers_info_by_topic('/edge/mission_state')
     assert [(p.node_namespace, p.node_name) for p in publishers] == [('/edge', 'task_allocator')]
+
+
+def test_mission_nodes_started_before_finalize_wait_for_the_frozen_targets(mission_harness):
+    # In the system launch the interpreter and validator start before finalize_task1
+    # writes the target list: they reject with a reason until it exists.
+    h = mission_harness
+    assert wait_for(lambda: h.coordinator.mission.journal is not None)
+    hidden = h.targets_path.with_suffix('.pending')
+    h.targets_path.rename(hidden)
+    h.start_upstream()
+    intake = h.submit_instruction('Rescue T1.')
+    assert intake.outcome == MissionIntakeResult.OUTCOME_INTERPRETATION_FAILED
+    assert [(i.code, i.detail) for i in intake.issues] == [
+        (110, 'Task 1 targets are not frozen yet')]
+    hidden.rename(h.targets_path)
+    intake = h.submit_instruction('Rescue T1.')
+    assert intake.outcome == MissionIntakeResult.OUTCOME_ACCEPTED
+    assert wait_for(lambda: h.holding('T1'), timeout=8)
 
 
 @pytest.mark.parametrize('mission_harness', [2.5], indirect=True)

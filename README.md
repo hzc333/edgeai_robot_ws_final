@@ -59,13 +59,13 @@ pixi run midterm-demo                     # 中期检查现场演示：按回车
 
 ### 1.3 当前状态（仿真）
 
-已实现：多机器人仿真和命名空间、每台机器人的 Nav2/AMCL 与重新定位、SLAM 地图管理（含 SLAM Toolbox 半格偏移和边缘丢失的修正）、前沿探索、摄像头覆盖补看（探索后再去看摄像头没看过的墙面）与回起点、ArUco 检测与多机器人目标融合、比赛阶段状态机与冻结、事件日志与审计、中期 S1/C1 的双机救援协调、物理接触检测、碰撞监视器停车后的自动脱困、演练和查验工具、随机练习场地和 Task 1 打分。
+已实现：多机器人仿真和命名空间、每台机器人的 Nav2/AMCL 与重新定位、SLAM 地图管理（含 SLAM Toolbox 半格偏移和边缘丢失的修正）、前沿探索、摄像头覆盖补看（探索后再去看摄像头没看过的墙面）与回起点、ArUco 检测与多机器人目标融合、比赛阶段状态机与冻结、事件日志与审计、中期 S1/C1 的双机救援协调、按 Task 1 冻结目标列表的通用救援协调（Task 2A 和 Task 2B，`rescue:=frozen`）、物理接触检测、碰撞监视器停车后的自动脱困、演练和查验工具、随机练习场地和 Task 1 打分。
 
 面向最终任务的主要缺口：
 
 - **Task 1 用时**：在随机练习场地上不依赖已知标记位置也能找到标记，但用时接近开发用的 Task 1 时限，大部分时间花在摄像头覆盖补看阶段。改动后用随机练习场地（5.5 节）在多个种子上比较。
-- **通用救援协调**：交接后 4 台机器人都能在 Task 1 的地图上定位和导航，进入 Task 2B 时无论机器人留在原地还是被挪到预定义起点都能重定位（5.6 节），但救援协调只接受中期 S1/C1 和两台机器人，停车点和接近点写在中期配置里；最终任务需要从 Task 1 目标列表按几何规则生成救援区和停车位，支持多目标、最多 4 台机器人。
-- **Task 2B**：阶段切换和重定位已实现；规则基线任务解释器和计划验证器已接通，在 Mock 机器人上验收（[docs/task2b_local_ros2.md](docs/task2b_local_ros2.md)）；本地 LLM、正式的任务分配器和救援验证尚未接入。
+- **多机救援**：通用救援协调从 Task 1 冻结的目标列表按几何规则生成救援区和停车位，支持多目标，和中期 S1/C1 一样由 `task1.launch.py` 启动（`rescue:=frozen`，见 7 节）；两台机器人的完整流程在随机练习场地上验证过，3～4 台机器人一起救援还没有完整演练。救援区几何、到位容差和停留时间仍是开发值，等组织方公布。
+- **Task 2B**：任务解释器、计划验证器和分配器随 `rescue:=frozen` 一起启动，Task 2A 冻结后按指令执行；解释器还是规则基线（[docs/task2b_local_ros2.md](docs/task2b_local_ros2.md)），本地 LLM 尚未接入。
 - **边缘节点和 5G**：节点放置和中间件已定（[ADR-0004](docs/decisions/0004-edge-node-deployment.md)：跨机器用 Zenoh），在本机模拟的网络上跑通，在组织方的测试容器上（经 SSH 转发）跑通了两机 Task 1；真实链路上的断网和比赛用的 5G 链路尚未验证。
 - **真实机器人和真实传感器**尚未验证；接入步骤和要重标的参数见 [docs/real_robot_checklist.md](docs/real_robot_checklist.md)。
 
@@ -345,6 +345,7 @@ ros2 launch edgeai_system_manager task1.launch.py scenario:=midterm run_id:=new
 | 双机导航回归 | `python3 src/edgeai_robot_navigation/tools/midterm_nav_check.py --output runs/nav-cross --scenario cross --rounds 6` | 双机交叉或对向行驶，统计间隙和误差 |
 | Part 2 单独演练 | `python src/edgeai_task_coordinator/tools/run_simulation.py --start-layout midterm --output runs/part2-check`，然后 `python src/edgeai_task_coordinator/tools/audit_simulation.py runs/part2-check` | 自带阶段控制和审计 |
 | 检测证据记录 | `ros2 launch edgeai_target_perception midterm_detection.launch.py robot_id:=robot_1 output_dir:=runs/detections` | 现场展示：`ros2 topic echo /edge/detection_summary --once` |
+| 完整比赛流程（Task 1 → 交接 → Task 2A → 冻结 → Task 2B） | `ros2 launch edgeai_system_manager task1.launch.py scenario:=midterm rescue:=frozen [world:=<练习场地>/arena.sdf] [waiting_robots:=robot_3,robot_4]` | 通用救援协调、任务解释器和验证器随系统启动，Task 1 定稿后读取冻结的目标列表；阶段由操作员服务切换。演练脚本：`python src/edgeai_task_coordinator/tools/rehearse_frozen_rescue.py --arena <练习场地>`，见 [edgeai_task_coordinator 说明](src/edgeai_task_coordinator/README.md) |
 | 开发仿真（空场地、手动驾驶） | `./start_sim.sh [机器人数量]` | 见 [docs/simulation_basics.md](docs/simulation_basics.md) |
 | 机器人和边缘节点分开、经模拟网络运行 | `tools/edge_link.sh --rmw zenoh --delay-ms 10 --jitter-ms 3 -- python tools/midterm_rehearsal.py --split` | 两个网络命名空间加一条可设延迟、丢包、带宽的链路；`--rmw` 可选 `cyclone`、`cyclone-spdp`、`cyclone-unicast`、`zenoh`。见 [ADR-0004](docs/decisions/0004-edge-node-deployment.md) |
 | 测量机器人和边缘节点之间的流量 | `ROS_DOMAIN_ID=77 python tools/edge_traffic.py --seconds 60` | 在运行中的系统旁边执行；按节点名分两侧，列出跨两侧的每个话题的频率和流量 |
@@ -473,6 +474,11 @@ examples/interfaces/            Schema 的有效样例
 ## 14. 更新记录
 
 只记功能和行为的变化；细节见对应章节和提交说明。
+
+### 2026-11-30
+
+- **完整比赛流程用一个启动文件**：`task1.launch.py` 的 `rescue` 参数可选 `midterm`（默认，中期 S1/C1）、`frozen`、`false`。`frozen` 同时启动通用救援协调、Task 2B 任务解释器和计划验证器；解释器和验证器在 Task 1 定稿写出目标列表后才加载它，之前收到的任务以“Task 1 目标尚未冻结”拒绝。通用救援演练脚本改用这个入口。
+- **救援动作被碰撞监视器停住时自动脱困**：和导航动作一样先直行开出去再重新规划；方向判断同时考虑队友的虚拟轮廓，直行距离选能让原地转向区域空出来的最短一档；Nav2 因目标贴近停着的队友而提前停下时，用直行补完最后一段。
 
 ### 2026-11-21
 

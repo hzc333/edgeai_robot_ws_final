@@ -62,6 +62,10 @@ class MissionInterpreter(ContextNode):
     def tick(self):
         while self.queue:
             intake = self.queue.popleft()
+            if not self.context_ready():
+                self.finish(intake, 1, [MissionValidationIssue(
+                    code=110, detail='Task 1 targets are not frozen yet')])
+                continue
             try:
                 result = interpret(intake.original_instruction,
                                    registry_from_target_list(self.targets))

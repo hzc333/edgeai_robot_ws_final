@@ -408,8 +408,12 @@ pixi run python src/edgeai_task_coordinator/tools/audit_simulation.py runs/recov
 - `/edge/rescue/status` 提供通用救援进度。证据在该轮 `rescue/frozen/` 下，系统事件记录
   也接收 `/edge/rescue_events`。Gazebo 路径要求有效的接触观测器，实机需要单独验证。
 
-若比赛系统已启动，请在 `task1.launch.py` 使用 `rescue:=false`，然后另启以下入口，
-避免同时运行两个分配器。机器人列表、ROS 域和运行目录要与系统管理器一致：
+比赛系统用 `task1.launch.py scenario:=midterm rescue:=frozen` 启动时，分配器、任务解释器
+和计划验证器随系统一起启动：机器人列表和运行目录与系统管理器相同，三者在 Task 1 定稿
+写出 `task1/targets.json` 后加载它；之前提交的任务以“Task 1 目标尚未冻结”被拒绝。
+
+若要在已运行的系统旁单独启动分配器，请在 `task1.launch.py` 使用 `rescue:=false`，然后
+另启以下入口，避免同时运行两个分配器。机器人列表、ROS 域和运行目录要与系统管理器一致：
 
 ```bash
 ros2 launch edgeai_task_coordinator frozen_rescue.launch.py \
@@ -426,7 +430,7 @@ unshare --user --map-root-user --net bash --noprofile --norc -c '
 '
 ```
 
-本包的 Gazebo 演练脚本调用现有系统入口和操作员服务。它从 Task 1 开始生成冻结产物，
+本包的 Gazebo 演练脚本调用现有系统入口（`rescue:=frozen`）和操作员服务。它从 Task 1 开始生成冻结产物，
 让同一分配器跑两阶段，默认以原地交接进入 Task 2B。练习场真值仅用于验收发现的目标 ID，
 不传给分配器。下面以四台机器人和开放的练习场为例：
 
