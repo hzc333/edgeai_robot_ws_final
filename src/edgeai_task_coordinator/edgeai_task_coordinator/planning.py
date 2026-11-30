@@ -119,20 +119,102 @@ class GridCost:
             if escaped is None:
                 return math.inf
             source, offset = escaped
-            c, s = math.cos(self.yaw), math.sin(self.yaw)
-            x, y = (source[0] + 0.5) * self.resolution, (source[1] + 0.5) * self.resolution
-            point = (self.ox + c * x - s * y, self.oy + s * x + c * y)
-            return offset * self.resolution + self(point, goal)
+            return offset * self.resolution + self(self.point(source), goal)
         if destination in self.fields:
             return self.fields[destination].get(source, math.inf) * self.resolution
+        return self._search(source, destination)[0] * self.resolution
+
+    def path(self, start, goal):
+        """Cell-centre points of the shortest route, or [] when there is none."""
+        source, destination = self.cell(start), self.cell(goal)
+        if not self.free(destination):
+            return []
+        if not self.free(source):
+            escaped = self._escape_inflation(source)
+            if escaped is None:
+                return []
+            source = escaped[0]
+        cost, parents = self._search(source, destination)
+        if not math.isfinite(cost):
+            return []
+        cells = [destination]
+        while cells[-1] != source:
+            cells.append(parents[cells[-1]])
+        return [self.point(cell) for cell in reversed(cells)]
+
+    def reachable(self, start, limit, avoid=()):
+        """Path metres to free cells within limit, keeping out of (x, y, radius) discs.
+
+        A disc that already holds the start is ignored, so a robot can always leave.
+        """
+        avoid = [(x, y, r) for x, y, r in avoid if math.dist(start, (x, y)) > r]
+        source = self.cell(start)
+        offset = 0.0
+        if not self.free(source):
+            escaped = self._escape_inflation(source)
+            if escaped is None:
+                return {}
+            source, offset = escaped
+
+        def open_cell(cell):
+            point = self.point(cell)
+            return self.free(cell) and all(
+                math.dist(point, (x, y)) > radius for x, y, radius in avoid)
+
+        distances = {source: offset}
+        queue = [(offset, source)]
+        while queue:
+            cost, current = heapq.heappop(queue)
+            if cost != distances[current]:
+                continue
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1),
+                           (1, 1), (-1, 1), (1, -1), (-1, -1)):
+                nxt = (current[0] + dx, current[1] + dy)
+                proposed = cost + math.hypot(dx, dy)
+                if (proposed * self.resolution > limit or not open_cell(nxt) or (
+                        dx and dy and (not open_cell((current[0] + dx, current[1]))
+                                       or not open_cell((current[0], current[1] + dy))))):
+                    continue
+                if proposed < distances.get(nxt, math.inf):
+                    distances[nxt] = proposed
+                    heapq.heappush(queue, (proposed, nxt))
+        return {cell: cost * self.resolution for cell, cost in distances.items()}
+
+    def clear(self, point, radius):
+        """Check sampled raw map cells within radius are free, for turning in place."""
+        rings = max(1, math.ceil(radius / (2 * self.resolution)))
+        for ring in range(rings + 1):
+            r = radius * ring / rings
+            count = max(1, math.ceil(2 * math.pi * r / self.resolution))
+            for k in range(count):
+                angle = 2 * math.pi * k / count
+                if not self.raw_free(self.cell((point[0] + r * math.cos(angle),
+                                                point[1] + r * math.sin(angle)))):
+                    return False
+        return True
+
+    def point(self, cell):
+        """Map-frame centre of a grid cell."""
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        x, y = (cell[0] + 0.5) * self.resolution, (cell[1] + 0.5) * self.resolution
+        return (self.ox + c * x - s * y, self.oy + s * x + c * y)
+
+    def raw_free(self, cell):
+        x, y = cell
+        return (0 <= x < self.width and 0 <= y < self.height
+                and 0 <= self.data[y * self.width + x] < 65)
+
+    def _search(self, source, destination):
+        """Run A* over inflated-free cells: (length in cells, parent links)."""
         queue = [(0.0, 0.0, source)]
         best = {source: 0.0}
+        parents = {}
         while queue:
             _, cost, current = heapq.heappop(queue)
             if cost != best[current]:
                 continue
             if current == destination:
-                return cost * self.resolution
+                return cost, parents
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1),
                            (1, 1), (-1, 1), (1, -1), (-1, -1)):
                 nxt = (current[0] + dx, current[1] + dy)
@@ -144,9 +226,10 @@ class GridCost:
                 proposed = cost + math.hypot(dx, dy)
                 if proposed < best.get(nxt, math.inf):
                     best[nxt] = proposed
+                    parents[nxt] = current
                     heapq.heappush(queue, (proposed + math.dist(nxt, destination),
                                            proposed, nxt))
-        return math.inf
+        return math.inf, None
 
     def _escape_inflation(self, source):
         """Bounded estimate for a raw-free start inside allocation inflation.
@@ -155,11 +238,7 @@ class GridCost:
         circle. Traverse only raw-free cells, never through walls or unknowns;
         this estimates assignment cost, not permission for a robot to drive there.
         """
-        def raw_free(cell):
-            x, y = cell
-            return (0 <= x < self.width and 0 <= y < self.height
-                    and 0 <= self.data[y * self.width + x] < 65)
-
+        raw_free = self.raw_free
         if not raw_free(source):
             return None
         limit = self.clearance / self.resolution + 2

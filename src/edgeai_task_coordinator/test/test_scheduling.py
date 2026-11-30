@@ -229,3 +229,22 @@ def test_inflation_escape_cannot_jump_through_a_thin_wall():
     grid = GridCost(20, 20, 0.1, (0, 0, 0), data, clearance=0.26)
     grid.prepare([(1.5, 1.5)])
     assert math.isinf(grid((0.15, 1.0), (1.5, 1.5)))
+
+
+def test_grid_path_reachable_and_turning_room_respect_walls():
+    data = [0] * 400
+    for y in range(14):
+        data[y * 20 + 10] = 100   # wall at x 1.0-1.1 with a gap above y 1.4
+    grid = GridCost(20, 20, 0.1, (0, 0, 0), data, clearance=0.15)
+    route = grid.path((0.5, 0.5), (1.5, 0.5))
+    assert route and math.dist(route[0], (0.55, 0.55)) < 0.1
+    assert max(y for _, y in route) > 1.4    # around the wall, not through it
+    assert all(grid.free(grid.cell(p)) for p in route)
+    assert grid.path((0.5, 0.5), (1.05, 0.5)) == []
+    near = grid.reachable((0.5, 0.5), 0.5)
+    assert near and max(near.values()) <= 0.5 and all(grid.free(c) for c in near)
+    assert grid.cell((1.5, 0.5)) not in grid.reachable((0.5, 0.5), 5.0, avoid=[(1.0, 1.7, 0.4)])
+    # A disc around the start itself does not trap the robot.
+    assert len(grid.reachable((0.5, 0.5), 0.5, avoid=[(0.5, 0.5, 0.3)])) > 1
+    assert grid.clear((0.5, 0.5), 0.3)
+    assert not grid.clear((0.8, 0.5), 0.3)

@@ -29,7 +29,7 @@ from action_msgs.srv import CancelGoal
 from edgeai_common.qos import qos_from_contract
 from edgeai_rescue_coordinator.ros_support import message, to_dict
 from edgeai_rescue_coordinator.scheduler import DependencyScheduler
-from edgeai_robot_interfaces.action import ExecuteRescueTask
+from edgeai_robot_interfaces.action import ExecuteNavigationGoal, ExecuteRescueTask
 from edgeai_robot_interfaces.msg import (
     CompetitionState, MissionExecutionState, MissionPlan, MissionStepState, RescueEvent,
     RescueTask, RobotState, TaskReason,
@@ -54,6 +54,11 @@ RETRY_BACKOFF_S = 5.0
 # that spot (pinned by walls, a stand or a parked partner); it ranks last while back there.
 STUCK_RADIUS_M = 0.15
 PEER_NAV_ERROR = re.compile(r'\bNav2 (?:status \d+ )?error (?:104|208)\b')
+# A robot standing in a blocked robot's way without an action of its own is moved aside to
+# the nearest spot within this path length that keeps clear of that robot's route.
+# The blocked robot waits while they move (inside its BLOCKED_WINDOW_S waiting budget).
+YIELD_RADIUS_M = 2.0
+YIELD_TIMEOUT_S = 30.0
 
 
 def seconds(stamp):
@@ -93,6 +98,8 @@ class Assignment:
     origins: dict = field(default_factory=dict)
     ending: bool = False
     retry_cancel_at: float = 0.0
+    # Robots sent aside for this assignment's blocked robot; it retries once they stop.
+    making_way: set = field(default_factory=set)
 
 
 class MissionExecution:
@@ -134,6 +141,7 @@ class MissionExecution:
         self.last_status = None
         self.last_grid = None
         self.valid_parking = {}
+        self.yields = {}
         topics = contract['topics']
         snapshot = coordinator.qos['snapshot']
         self.state_pub = coordinator.create_publisher(
@@ -308,6 +316,9 @@ class MissionExecution:
         if self._active():
             self._apply(kind)
         code = TaskReason.SAFETY_STOP if kind == 'safety_stop' else TaskReason.PHASE_CHANGED
+        for handle in self.yields.values():
+            if handle is not None:
+                handle.cancel_goal_async()
         for assignment in self.assigned.values():
             if not assignment.ending:
                 assignment.ending = True
@@ -603,6 +614,9 @@ class MissionExecution:
     def _advance_departure(self, assignment, now):
         if not assignment.pending or time.monotonic() < assignment.retry_after:
             return
+        assignment.making_way &= set(self.yields)
+        if assignment.making_way:
+            return
         ids, target = assignment.task.assigned_robot_ids, assignment.target
         node = self.node
         settings = node.config.settings
@@ -721,12 +735,100 @@ class MissionExecution:
         if wall + BLOCKED_RETRY_S >= min(started + BLOCKED_WINDOW_S, assignment.deadline):
             return False
         assignment.holding_since.pop(rid, None)
-        assignment.pending.insert(0, rid)
-        assignment.retry_after = wall + BLOCKED_RETRY_S
+        if not assignment.goals and any(
+                p not in assignment.blocked_since for p in assignment.pending):
+            # A partner still waiting at its start may be what blocks this robot (both
+            # wait in the start area): it leaves first, and this robot follows it.
+            del assignment.blocked_since[rid]
+            assignment.pending.append(rid)
+        else:
+            assignment.pending.insert(0, rid)
+            assignment.retry_after = wall + BLOCKED_RETRY_S
         detail = f'{rid} waiting to retry: {result.reason.detail}'
         self._event(assignment, RescueEvent.EVENT_BLOCKED,
                     TaskReason(code=TaskReason.NAVIGATION_FAILED, detail=detail))
+        self._make_way(assignment, rid, slot)
         return True
+
+    def _make_way(self, assignment, rid, slot):
+        """Move robots that stand still without an action off a blocked robot's route."""
+        node, grid = self.node, self.node.grid
+        if grid is None:
+            return
+        settings = node.config.settings
+        now = node._now()
+        robot = node.robots[rid]
+        route = grid.path((robot.x, robot.y), slot[:2])
+        if not route:
+            return  # the map itself has no way through; moving peers cannot help
+        spots = []
+        for pid, peer in sorted(node.robots.items()):
+            if (pid in assignment.task.assigned_robot_ids or pid in self.yields
+                    or not peer.idle(now, settings.state_stale_s)
+                    or not node.action_clients[(pid, 'navigation')].server_is_ready()
+                    or not self._near_route(robot, slot, peer)):
+                continue
+            spot = self._yield_spot(peer, route, spots)
+            if spot is None:
+                node.get_logger().warning(f'{pid} blocks {rid} but has no clear spot to move to')
+                continue
+            spots.append(spot)
+            self._send_yield(assignment, pid, rid, peer, spot)
+
+    def _yield_spot(self, peer, route, taken):
+        """Nearest reachable spot with room to turn, clear of the route, robots and zones."""
+        settings, grid = self.node.config.settings, self.node.grid
+        body = math.hypot(settings.footprint_rear_m, settings.footprint_half_width_m)
+        reach = 2 * body
+        others = [(r.x, r.y) for r in self.node.robots.values() if r.robot_id != peer.robot_id]
+        zones = [slot[:2] for target in self.targets.values() for slot in target['slots']]
+        keep_clear = others + zones + list(taken) + route
+        distances = grid.reachable((peer.x, peer.y), YIELD_RADIUS_M,
+                                   avoid=[(x, y, body + settings.footprint_half_width_m)
+                                          for x, y in others])
+        for cell, _ in sorted(distances.items(), key=lambda item: (item[1], item[0])):
+            point = grid.point(cell)
+            if (all(math.dist(point, p) > reach for p in keep_clear)
+                    and grid.clear(point, body + settings.allocation_clearance_m / 2)):
+                return point
+        return None
+
+    def _send_yield(self, assignment, pid, rid, peer, spot):
+        node = self.node
+        heading = math.atan2(spot[1] - peer.y, spot[0] - peer.x)
+        goal = ExecuteNavigationGoal.Goal(
+            run_id=self.context[0], request_id=f'yield-{uuid.uuid4().hex}',
+            map_id=self.context[1], map_revision=self.context[2],
+            purpose=ExecuteNavigationGoal.Goal.PURPOSE_TRANSIT,
+            xy_tolerance_m=0.15, yaw_tolerance_rad=math.pi)
+        goal.timeout.sec = int(YIELD_TIMEOUT_S)
+        goal.goal_pose.header.frame_id = 'map'
+        goal.goal_pose.header.stamp = node.get_clock().now().to_msg()
+        goal.goal_pose.pose.position.x, goal.goal_pose.pose.position.y = spot
+        goal.goal_pose.pose.orientation.z = math.sin(heading / 2)
+        goal.goal_pose.pose.orientation.w = math.cos(heading / 2)
+        self.yields[pid] = None
+        assignment.making_way.add(pid)
+        future = node.action_clients[(pid, 'navigation')].send_goal_async(goal)
+        future.add_done_callback(lambda f: self._yield_accepted(pid, f))
+        node.get_logger().info(
+            f'{pid} makes way for {rid}: ({peer.x:.2f}, {peer.y:.2f}) -> '
+            f'({spot[0]:.2f}, {spot[1]:.2f})')
+        self.journal.event({
+            'type': 'YIELD', 'sim_time': node._now(), 'robot_id': pid, 'for_robot_id': rid,
+            'target_id': assignment.task.target_id, 'task_id': assignment.task.task_id,
+            'from': [peer.x, peer.y], 'to': list(spot)})
+
+    def _yield_accepted(self, pid, future):
+        try:
+            handle = future.result()
+        except Exception:
+            handle = None
+        if handle is None or not handle.accepted:
+            self.yields.pop(pid, None)
+            return
+        self.yields[pid] = handle
+        handle.get_result_async().add_done_callback(lambda _: self.yields.pop(pid, None))
 
     def _dispatch(self, assignment, index, rid, stop_pose):
         task = assignment.task
