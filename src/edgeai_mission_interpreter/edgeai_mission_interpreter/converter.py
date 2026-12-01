@@ -33,10 +33,13 @@ Intermediate format (one JSON object)::
     {"ok": false, "code": 13}
 
 - ``groups`` are numbered from 1 in the order given. Targets in one group
-  have no order between them. ``after`` lists other group numbers; every
-  target of the group then waits for every target of those groups. The
-  numbers are only labels, so a group may wait for one written after it;
-  groups that wait for each other in a cycle are rejected. When the
+  have no order between them. ``after`` lists other group numbers, target
+  ids, or both: every target of the group then waits for every target of
+  those groups and for those targets (target ids since card 05d, so "T1
+  after T3, T2 after T4" needs no extra groups). The numbers are only
+  labels, so a group may wait for one written after it. Groups that wait
+  for each other in a cycle are converted as given; the validator rejects
+  the cycle (105), as it does for the rule. When the
   instruction has no word for order at all (``ORDER_WORDS``), every
   ``after`` is dropped: priority words alone make no order (card 05d; the
   7B model kept turning "T3 is most urgent" into "T3 first").
@@ -87,6 +90,12 @@ _EXCLUDE = re.compile(
 _CLAUSE_END = re.compile(
     r'[,;.!?]|\b(?:then|start|first|instead|but|so|do|rescue|hit|grab|check|handle|go|'
     r'get|take|clear|focus)\b', re.I)
+# Words that pick targets by type or range ("all normal targets", "the rest", "T1 thru T5").
+# With one of them the model is offered every target of the registry, not only the
+# ones written in the instruction (card 05d).
+CATEGORY_WORDS = re.compile(
+    r'\b(?:all|every|each|rest|remaining|others?|thru|through|normal|cooperative|coop|co-op|'
+    r'odd|even|whole\s+map|everything)\b', re.I)
 _CONDITION = re.compile(r'\b(?:if|when|unless|in\s+case|have\s+to|need\s+to|short)\b', re.I)
 ACCEPTED_KEYS = {'ok', 'groups', 'priority', 'time_limits', 'named_robots'}
 
@@ -126,6 +135,14 @@ def excluded_in_text(instruction: str) -> set[str]:
     return out
 
 
+def offered_targets(instruction: str, registry: Mapping[str, str] | None = None) -> list[str]:
+    """Return the target ids the model may use: written ones, or all if picked by type."""
+    written = targets_in_text(instruction)
+    if registry and CATEGORY_WORDS.search(normalize(instruction)):
+        return written + [t for t in registry if t not in written]
+    return written
+
+
 def step_id_for(target: str) -> str:
     """Use the same step id scheme as the rule baseline."""
     return f'step-{target.lower()}'
@@ -154,29 +171,25 @@ def to_steps(value: Mapping[str, Any]) -> list[dict]:
         targets = _target_list(group['targets'], f'group {number} targets')
         after = group['after']
         if not isinstance(after, list) or len(set(after)) != len(after) or not all(
-                isinstance(a, int) and not isinstance(a, bool) and 1 <= a <= len(groups)
-                and a != number for a in after):
-            raise ConversionError(f'group {number} after must list distinct other groups')
+                (isinstance(a, int) and not isinstance(a, bool) and 1 <= a <= len(groups)
+                 and a != number) or (isinstance(a, str) and a not in targets)
+                for a in after):
+            raise ConversionError(f'group {number} after must list distinct other groups '
+                                  'or targets outside the group')
         for t in targets:
             if t in seen:
                 raise ConversionError(f'{t} appears in more than one place')
             seen.add(t)
         members.append(list(targets))
         waits.append(list(after))
-    # Group numbers are labels: a group may wait for one written after it, but not in a cycle.
-    state = [0] * len(groups)
-
-    def visit(i: int):
-        if state[i] == 1:
-            raise ConversionError(f'groups wait for each other in a cycle (group {i + 1})')
-        if state[i] == 0:
-            state[i] = 1
-            for a in waits[i]:
-                visit(a - 1)
-            state[i] = 2
-    for i in range(len(groups)):
-        visit(i)
-    edges = {t: [p for a in waits[i] for p in members[a - 1]]
+    for after in waits:
+        for a in after:
+            if isinstance(a, str) and a not in seen:
+                raise ConversionError(f'after names {a}, which is not in the plan')
+    # Group numbers are labels: a group may wait for one written after it. A cycle is kept
+    # for the validator to reject.
+    edges = {t: list(dict.fromkeys(
+                 p for a in waits[i] for p in (members[a - 1] if isinstance(a, int) else [a])))
              for i, group in enumerate(members) for t in group}
 
     tiers = value.get('priority', [])
@@ -270,20 +283,23 @@ def convert(value: Mapping[str, Any], instruction: str,
     return steps, notes
 
 
-def semantic_problem(instruction: str, steps: list[dict]) -> str:
+def semantic_problem(instruction: str, steps: list[dict],
+                     registry: Mapping[str, str] | None = None) -> str:
     """
     Return why the plan's targets differ from the instruction's, or '' if they match.
 
     Targets the instruction skips or cancels outright may be missing from the plan.
+    When the instruction picks targets by type, registry targets it does not write
+    may be in the plan.
     """
     written = set(targets_in_text(instruction))
     planned = {s['target_id'] for s in steps}
-    if planned == written or (planned < written
-                              and written - planned <= excluded_in_text(instruction)):
+    allowed = set(offered_targets(instruction, registry))
+    if planned <= allowed and written - planned <= excluded_in_text(instruction):
         return ''
     parts = []
-    if planned - written:
-        parts.append('计划里有指令没写的目标 ' + '、'.join(sorted(planned - written)))
-    if written - planned:
+    if planned - allowed:
+        parts.append('计划里有指令没写的目标 ' + '、'.join(sorted(planned - allowed)))
+    if written - planned - excluded_in_text(instruction):
         parts.append('指令写了但计划里没有的目标 ' + '、'.join(sorted(written - planned)))
     return '；'.join(parts)

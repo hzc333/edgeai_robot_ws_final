@@ -182,6 +182,20 @@ def test_request_limits_target_ids_to_the_instruction(policy):
     assert payload['temperature'] == 0 and payload['seed'] == interp.config.seed
 
 
+def test_request_offers_the_registry_when_targets_are_picked_by_type(policy):
+    stand_in = StandIn(answer([{'targets': ['T2'], 'after': []},
+                               {'targets': ['T1', 'T3'], 'after': ['T2']}]))
+    interp, _ = make('model', stand_in)
+    registry = {'T1': 'normal', 'T2': 'normal', 'T3': 'normal', 'TC1': 'cooperative'}
+    result = interp.interpret('Rescue T2 first, then all the other normal targets.',
+                              registry, policy)
+    payload = stand_in.calls[0][0]
+    assert json.loads(payload['messages'][1]['content'])['targets'] == {
+        'T2': 'normal', 'T1': 'normal', 'T3': 'normal', 'TC1': 'cooperative'}
+    assert result.ok, result.issues
+    assert relations(result.steps) == {'T2': [], 'T1': ['T2'], 'T3': ['T2']}
+
+
 def test_instruction_without_target_ids_can_only_be_declined(policy):
     interp, stand_in = make('model', StandIn(json.dumps({'ok': False, 'code': 12})))
     interp.interpret('Tell me a joke.', None, policy)

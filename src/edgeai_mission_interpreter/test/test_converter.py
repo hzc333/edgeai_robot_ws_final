@@ -19,7 +19,8 @@ import json
 from conftest import relations
 from edgeai_mission_interpreter.converter import (ConversionError, convert,
                                                   excluded_in_text, has_order_words,
-                                                  PolicyRefusal, semantic_problem,
+                                                  offered_targets, PolicyRefusal,
+                                                  semantic_problem,
                                                   targets_in_text, to_steps)
 import pytest
 from test_testset_v1 import FORBIDDEN
@@ -76,6 +77,20 @@ def test_a_group_may_wait_for_one_written_after_it(step_validator):
     assert relations(steps) == {'T2': ['T1', 'T4', 'T6'], 'T4': [], 'T1': [], 'T6': []}
 
 
+def test_after_may_name_single_targets(step_validator):
+    steps = to_steps({'ok': True, 'priority': [],
+                      'groups': [g(['T3', 'T4']), g(['T1'], ['T3']), g(['T2'], ['T4']),
+                                 g(['TC1'], [1, 'T2'])]})
+    step_validator(steps)
+    assert relations(steps) == {'T3': [], 'T4': [], 'T1': ['T3'], 'T2': ['T4'],
+                                'TC1': ['T2', 'T3', 'T4']}
+
+
+def test_a_cycle_is_kept_for_the_validator():
+    steps = to_steps({'ok': True, 'groups': [g(['T2'], [2]), g(['T5'], [1])], 'priority': []})
+    assert relations(steps) == {'T2': ['T5'], 'T5': ['T2']}
+
+
 def test_priority_tiers_count_down_to_zero(step_validator):
     steps = to_steps({'ok': True, 'groups': [g(['T1', 'T2', 'T3'])],
                       'priority': [['T2'], ['T1'], ['T3']]})
@@ -115,10 +130,12 @@ def test_step_ids_follow_the_rule_baseline_scheme():
     {'ok': True, 'groups': [g(['T1'])], 'priority': [['T9']]},
     {'ok': True, 'groups': [g(['T1', 'T2'])], 'priority': [['T1'], ['T1']]},
     {'ok': True, 'groups': [g(['T1'])], 'priority': 'T1'},
-    {'ok': True, 'groups': [g(['T1'], [2]), g(['T2'], [1])], 'priority': []},
+    {'ok': True, 'groups': [g(['T1', 'T2'], ['T2'])], 'priority': []},
+    {'ok': True, 'groups': [g(['T1']), g(['T2'], ['T9'])], 'priority': []},
 ], ids=['no groups', 'target twice', 'self after', 'after out of range', 'after twice',
         'not a target id', 'empty group', 'after missing', 'priority unknown target',
-        'priority tier twice', 'priority not a list', 'groups in a cycle'])
+        'priority tier twice', 'priority not a list', 'after own target',
+        'after unknown target'])
 def test_malformed_intermediate_is_rejected(value):
     with pytest.raises(ConversionError):
         to_steps(value)
@@ -151,6 +168,27 @@ def test_semantic_check(planned, problem):
 ], ids=['skip', 'scratch', "don't touch", 'except', 'conditional skip', 'if ... skip', 'none'])
 def test_excluded_targets(instruction, excluded):
     assert excluded_in_text(instruction) == excluded
+
+
+REGISTRY = {'T1': 'normal', 'T2': 'normal', 'T3': 'normal', 'TC1': 'cooperative'}
+
+
+@pytest.mark.parametrize('instruction,offered', [
+    ('Rescue T1 and then T2.', ['T1', 'T2']),
+    ('Rescue T2 first, then all the other normal targets.', ['T2', 'T1', 'T3', 'TC1']),
+    ('clear T1 thru T3', ['T1', 'T3', 'T2', 'TC1']),
+], ids=['named', 'by type', 'range'])
+def test_registry_is_offered_only_when_targets_are_picked_by_type(instruction, offered):
+    assert offered_targets(instruction, REGISTRY) == offered
+    assert offered_targets(instruction) == targets_in_text(instruction)
+
+
+def test_targets_picked_by_type_may_be_in_the_plan():
+    text = 'Rescue T2 first, then all the other normal targets.'
+    steps = to_steps({'ok': True, 'priority': [], 'groups': [g(['T2']), g(['T1', 'T3'], [1])]})
+    assert semantic_problem(text, steps, REGISTRY) == ''
+    assert '没写' in semantic_problem(text, steps)
+    assert '没写' in semantic_problem('Rescue T2, then T1.', steps, REGISTRY)
 
 
 def test_excluded_targets_may_be_missing_but_others_may_not():

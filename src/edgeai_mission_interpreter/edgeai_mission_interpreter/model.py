@@ -58,7 +58,7 @@ import urllib.request
 import yaml
 
 from .converter import ConversionError, convert, INTERMEDIATE_CODES, PolicyRefusal
-from .converter import semantic_problem, targets_in_text
+from .converter import offered_targets, semantic_problem
 from .interpreter import (CODE_INSTRUCTION_AMBIGUOUS, CODE_OUTPUT_UNSTRUCTURED, interpret,
                           InterpretationResult, Issue)
 from .policy import load_policy, PACKAGE_NAME, Policy
@@ -201,7 +201,8 @@ def output_schema(targets: list[str]) -> dict:
     group = {'type': 'object', 'additionalProperties': False, 'required': ['targets', 'after'],
              'properties': {
                  'targets': {'type': 'array', 'minItems': 1, 'items': target},
-                 'after': {'type': 'array', 'items': {'type': 'integer', 'minimum': 1}}}}
+                 'after': {'type': 'array', 'items': {'anyOf': [
+                     {'type': 'integer', 'minimum': 1}, target]}}}}
     limit = {'type': 'object', 'additionalProperties': False, 'required': ['targets', 'text'],
              'properties': {'targets': {'type': 'array', 'items': target},
                             'text': {'type': 'string', 'minLength': 1, 'maxLength': 80}}}
@@ -302,7 +303,7 @@ class ModelInterpreter:
         cfg = self.config
         self.trace.path = 'model'
         notes = [f'路径：模型 {cfg.spec.name}（提示词 {cfg.prompt_version}，{cfg.backend()}）']
-        targets = targets_in_text(instruction)
+        targets = offered_targets(instruction, registry)
         payload = {
             'messages': [
                 {'role': 'system', 'content': load_prompt(cfg.prompt_version, policy)},
@@ -345,7 +346,7 @@ class ModelInterpreter:
             return _fail(CODE_INSTRUCTION_AMBIGUOUS, str(err), notes)
         except (ValueError, ConversionError) as err:
             return _fail(CODE_OUTPUT_UNSTRUCTURED, f'模型输出不成结构：{err}', notes)
-        problem = semantic_problem(instruction, steps)
+        problem = semantic_problem(instruction, steps, registry)
         if problem:
             return _fail(CODE_INSTRUCTION_AMBIGUOUS, f'模型计划和指令的目标不一致：{problem}', notes)
         return InterpretationResult(ok=True, steps=steps, notes=notes + policy_notes)
