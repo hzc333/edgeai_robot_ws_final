@@ -33,6 +33,7 @@ from edgeai_robot_interfaces.msg import (
 from edgeai_robot_interfaces.srv import SubmitMission
 from edgeai_system_tests.mocks.mock_robot_agent import MockRobotAgent
 from edgeai_task_coordinator import mission_execution
+from edgeai_task_coordinator.planning import GridCost
 import pytest
 import rclpy
 from rclpy.parameter import Parameter
@@ -53,9 +54,22 @@ class ScriptedRobot(MockRobotAgent):
         self.rescue_failures = {}
         self.rescue_failure_state = ExecuteRescueTask.Result.TERMINAL_FAILED
         self.rescue_starts = []
+        self.navigation_goals = []
+        self.rescue_goals = []
+        self.yield_ends = []
+        self.navigation_delay = 0.0
+
+    def _execute_navigation(self, goal_handle):
+        self.navigation_goals.append(goal_handle.request)
+        time.sleep(self.navigation_delay)
+        try:
+            return super()._execute_navigation(goal_handle)
+        finally:
+            self.yield_ends.append(time.monotonic())
 
     def _execute_rescue(self, goal_handle):
-        self.rescue_starts.append(time.monotonic())
+        self.rescue_starts.append((time.monotonic(), self.robot_id))
+        self.rescue_goals.append(goal_handle.request)
         failures = self.rescue_failures.get(goal_handle.request.target_id)
         if failures:
             result = ExecuteRescueTask.Result(terminal_state=self.rescue_failure_state)
@@ -72,6 +86,7 @@ class MissionHarness(Harness):
                    'map_revision': targets['map']['revision'],
                    'target_revision': targets['revision']}
         self.accept_freeze = accept_freeze
+        self.targets_path = targets_path
         super().__init__(tmp_path, phase=CompetitionState.PHASE_TASK2B, context=context,
                          robot_count=robot_count, agent_type=ScriptedRobot, extra_overrides=[
                              Parameter('frozen_targets', value=str(targets_path)),
@@ -214,6 +229,11 @@ def mission_harness(tmp_path, request):
     keep = options.pop('targets', None)
     if keep:
         targets['targets'] = [t for t in targets['targets'] if t['target_id'] in keep]
+    for target in targets['targets']:
+        for zone, (x, y) in zip(target['rescue_zones'],
+                                options.get('zones', {}).get(target['target_id'], ())):
+            zone['pose']['position'].update(x=x, y=y)
+    options.pop('zones', None)
     targets_path = tmp_path / 'targets.json'
     targets_path.write_text(json.dumps(targets))
     rclpy.init(args=['--ros-args', '-p', f'frozen_targets:={targets_path}'])
@@ -270,6 +290,24 @@ def test_rulebook_dependencies_dispatch_independent_steps_in_parallel(mission_ha
     assert [(p.node_namespace, p.node_name) for p in publishers] == [('/edge', 'task_allocator')]
 
 
+def test_mission_nodes_started_before_finalize_wait_for_the_frozen_targets(mission_harness):
+    # In the system launch the interpreter and validator start before finalize_task1
+    # writes the target list: they reject with a reason until it exists.
+    h = mission_harness
+    assert wait_for(lambda: h.coordinator.mission.journal is not None)
+    hidden = h.targets_path.with_suffix('.pending')
+    h.targets_path.rename(hidden)
+    h.start_upstream()
+    intake = h.submit_instruction('Rescue T1.')
+    assert intake.outcome == MissionIntakeResult.OUTCOME_INTERPRETATION_FAILED
+    assert [(i.code, i.detail) for i in intake.issues] == [
+        (110, 'Task 1 targets are not frozen yet')]
+    hidden.rename(h.targets_path)
+    intake = h.submit_instruction('Rescue T1.')
+    assert intake.outcome == MissionIntakeResult.OUTCOME_ACCEPTED
+    assert wait_for(lambda: h.holding('T1'), timeout=8)
+
+
 @pytest.mark.parametrize('mission_harness', [2.5], indirect=True)
 def test_timeout_fails_step_and_blocks_its_dependency(mission_harness):
     h = mission_harness
@@ -318,10 +356,112 @@ def test_peer_obstruction_delays_retry_without_losing_the_assignment(
     task = h.tasks['T2']
     assert h.states[-1].state == MissionExecutionState.STATE_EXECUTING
     assert wait_for(lambda: h.holding('T2'), timeout=8)
-    attempts = [stamp for robot in h.mocks for stamp in robot.rescue_starts]
+    attempts = [stamp for robot in h.mocks for stamp, _ in robot.rescue_starts]
     assert len(attempts) == 2 and max(attempts) - min(attempts) >= 5.0
     assert [a.task_id for a in h.assignments] == [task.task_id]
     h.outcome('T2')
+    h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    h.wait_released()
+
+
+def open_arena(settings):
+    """Build a 6 m x 5 m walled arena with its origin at (-1, -1)."""
+    width, height = 120, 100
+    data = [100 if x in (0, width - 1) or y in (0, height - 1) else 0
+            for y in range(height) for x in range(width)]
+    return GridCost(width, height, 0.05, (-1.0, -1.0, 0.0), data,
+                    settings.allocation_clearance_m)
+
+
+@pytest.mark.parametrize('mission_harness', [{'robot_count': 3, 'timeout': 30}], indirect=True)
+def test_blocked_robot_gets_idle_peers_moved_off_its_route(mission_harness):
+    h = mission_harness
+    settings = h.coordinator.config.settings
+    grid = h.coordinator.grid = open_arena(settings)
+    for robot in h.mocks:
+        robot.rescue_failures['T2'] = ['Nav2 status 6 error 208']
+        # Making way outlasts the usual retry wait.
+        robot.navigation_delay = mission_execution.BLOCKED_RETRY_S + 2.0
+    h.submit([('T2', [])])
+    assert wait_for(lambda: any(e.event_type == RescueEvent.EVENT_BLOCKED
+                                for e in h.verifier_events))
+    blocked = h.tasks['T2'].assigned_robot_ids[0]
+    starts = {f'robot_{i + 1}': (0.5 + i * 0.7, 0.5) for i in range(len(h.mocks))}
+    start = starts[blocked]
+    zone = h.tasks['T2'].goal_poses[0].pose.position
+    assert wait_for(lambda: h.holding('T2'), timeout=20)
+    h.outcome('T2')
+    h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    h.wait_released()
+    # Robots standing within a footprint of the blocked robot without an action move aside;
+    # the one further along the row stays (robots start 0.7 m apart).
+    reach = 2 * math.hypot(settings.footprint_rear_m, settings.footprint_half_width_m)
+    moved = [m for m in h.mocks if m.navigation_goals]
+    assert moved and sorted(m.robot_id for m in moved) == sorted(
+        rid for rid, xy in starts.items() if rid != blocked and math.dist(xy, start) <= reach)
+    route = grid.path(start, (zone.x, zone.y))
+    for mock in moved:
+        assert [g.purpose for g in mock.navigation_goals] == [
+            mission_execution.ExecuteNavigationGoal.Goal.PURPOSE_TRANSIT]
+        tolerance = mock.navigation_goals[0].xy_tolerance_m
+        assert min(math.dist(mock.pose[:2], p) for p in route) > reach - tolerance
+    # The blocked robot retried only after the robots making way had stopped.
+    retry = max(stamp for m in h.mocks for stamp, rid in m.rescue_starts if rid == blocked)
+    assert all(m.yield_ends and max(m.yield_ends) <= retry for m in moved)
+    assert [a.task_id for a in h.assignments] == [h.tasks['T2'].task_id]
+    events = (Path(h.coordinator.mission.journal.directory) / 'events.jsonl').read_text()
+    yields = [e for e in map(json.loads, events.splitlines()) if e['type'] == 'YIELD']
+    assert sorted(e['robot_id'] for e in yields) == sorted(m.robot_id for m in moved)
+    assert {e['for_robot_id'] for e in yields} == {blocked}
+
+
+# robot_1 starts at (0.5, 0.5): 0.09 m from the zone, past the 0.08 m arrival tolerance but
+# well inside the 0.15 m zone, as after a relocalization at the Task 2B start.
+@pytest.mark.parametrize('mission_harness', [{'targets': ['T2'], 'zones': {'T2': [(0.59, 0.5)]}}],
+                         indirect=True)
+def test_robot_parked_just_past_the_arrival_tolerance_holds_in_place(mission_harness):
+    h = mission_harness
+    h.submit([('T2', [])])
+    assert wait_for(lambda: h.holding('T2'))
+    robot = h.mocks[0]
+    assert list(h.tasks['T2'].assigned_robot_ids) == ['robot_1']
+    rules = h.coordinator.mission.rules
+    assert rules.arrival < 0.09 <= rules.tolerance - mission_execution.PARKED_MARGIN_M
+    assert robot.rescue_goals[0].arrival_xy_tolerance_m == pytest.approx(
+        rules.tolerance - mission_execution.PARKED_MARGIN_M)
+    assert robot.pose[:2] == pytest.approx([0.5, 0.5])
+    h.outcome('T2')
+    h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    h.wait_released()
+
+
+def test_blocked_robot_without_a_map_moves_no_peer(mission_harness):
+    h = mission_harness
+    for robot in h.mocks:
+        robot.rescue_failures['T2'] = ['Nav2 status 6 error 208']
+    h.submit([('T2', [])])
+    assert wait_for(lambda: h.holding('T2'), timeout=12)
+    assert not any(m.navigation_goals for m in h.mocks)
+    h.outcome('T2')
+    h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    h.wait_released()
+
+
+def test_blocked_cooperative_robot_lets_its_waiting_partner_leave_first(mission_harness):
+    h = mission_harness
+    failures = {'TC1': ['Nav2 status 6 error 208']}
+    for robot in h.mocks:
+        robot.rescue_failures = failures    # shared: only the first departure fails
+    h.submit([('TC1', [])])
+    assert wait_for(lambda: h.holding('TC1'), timeout=12)
+    starts = sorted(s for m in h.mocks for s in m.rescue_starts)
+    assert [rid for _, rid in starts][:3] == [starts[0][1], starts[1][1], starts[0][1]]
+    assert starts[1][1] != starts[0][1]
+    # The partner is not blocked, so it leaves at once instead of after the retry wait.
+    assert starts[1][0] - starts[0][0] < mission_execution.BLOCKED_RETRY_S
+    assert any(e.event_type == RescueEvent.EVENT_BLOCKED for e in h.verifier_events)
+    assert [a.task_id for a in h.assignments] == [h.tasks['TC1'].task_id]
+    h.outcome('TC1')
     h.wait_state(MissionExecutionState.STATE_COMPLETED)
     h.wait_released()
 

@@ -35,6 +35,7 @@ from edgeai_robot_bringup.robot_agent import (
     select_mode,
     straight_line_move,
     travelled_along,
+    WALL_TIMEOUT_FACTOR,
     within_tolerance,
 )
 from edgeai_robot_interfaces.action import ExecuteNavigationGoal, ExecuteRescueTask
@@ -49,6 +50,7 @@ from edgeai_robot_interfaces.msg import (
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav2_msgs.action import BackUp, DriveOnHeading, NavigateToPose, Spin
 from nav2_msgs.msg import CollisionMonitorState
+from nav2_msgs.srv import ClearEntireCostmap
 from nav_msgs.msg import Odometry
 import pytest
 import rclpy
@@ -58,6 +60,8 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time as RosTime
+from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import LaserScan, PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header
@@ -165,8 +169,9 @@ def _config_dir():
 class FakeRobot(Node):
     """Nav2 navigate_to_pose, lifecycle is_active, TF, odometry, AMCL pose and scan."""
 
-    def __init__(self):
-        super().__init__('fake_robot', namespace='robot_1')
+    def __init__(self, use_sim_time=False):
+        super().__init__('fake_robot', namespace='robot_1', parameter_overrides=[
+            Parameter('use_sim_time', value=use_sim_time)])
         group = ReentrantCallbackGroup()
         self.pose = [0.0, 0.0, 0.0]
         self.behaviour = 'succeed'      # succeed | fail | hang
@@ -188,6 +193,9 @@ class FakeRobot(Node):
         self.peer_points = []           # peer_footprints points in base_footprint
         self.straight_distances = []
         self.on_straight = None         # called after each straight move
+        self.straight_refusals = 0      # straight moves refused on the costmap until cleared
+        self.costmap_clears = 0
+        self.clear_costmap_keeps_refusing = False   # a real obstacle: marked again at once
         self.tf = TransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, 'odom', 10)
         # Same QoS as Nav2 AMCL's amcl_pose publisher.
@@ -201,6 +209,8 @@ class FakeRobot(Node):
         self.peers_pub = self.create_publisher(PointCloud2, 'peer_footprints', 10)
         self.create_service(Trigger, 'lifecycle_manager_navigation/is_active',
                             lambda _req, res: self._is_active(res), callback_group=group)
+        self.create_service(ClearEntireCostmap, 'local_costmap/clear_entirely_local_costmap',
+                            lambda _req, res: self._clear_costmap(res), callback_group=group)
         ActionServer(self, NavigateToPose, 'navigate_to_pose', execute_callback=self._navigate,
                      cancel_callback=lambda _: CancelResponse.ACCEPT, callback_group=group)
         for action, name, sign in ((BackUp, 'backup', -1.0),
@@ -238,8 +248,18 @@ class FakeRobot(Node):
         goal_handle.succeed()
         return result
 
+    def _clear_costmap(self, response):
+        self.costmap_clears += 1
+        if not self.clear_costmap_keeps_refusing:
+            self.straight_refusals = 0
+        return response
+
     def _straight(self, goal_handle, action, sign):
         self.straight_goals += 1
+        if self.straight_refusals:
+            # Stale marks on the local costmap: the behaviour refuses before moving.
+            goal_handle.abort()
+            return action.Result(error_code=action.Result.COLLISION_AHEAD)
         distance = sign * goal_handle.request.target.x
         self.moving = True
         time.sleep(0.2)
@@ -293,14 +313,26 @@ class FakeRobot(Node):
 
 class Harness:
 
-    def __init__(self, **params):
+    def __init__(self, clock_rate=None, **params):
         config_dir = _config_dir()
         values = {'robot_id': 'robot_1', 'config_dir': config_dir}
         values.update(params)
+        sim = clock_rate is not None
+        if sim:
+            values['use_sim_time'] = True
         self.agent = RobotAgent(namespace='robot_1', parameter_overrides=[
             Parameter(k, value=v) for k, v in values.items()])
-        self.robot = FakeRobot()
+        self.robot = FakeRobot(use_sim_time=sim)
         self.edge = Node('edge_harness')
+        if sim:
+            # A simulation clock running at clock_rate times real time, from 100 s.
+            self.sim_time, self.clock_rate = 100.0, clock_rate
+            clock_pub = self.edge.create_publisher(Clock, '/clock', 10)
+
+            def tick():
+                self.sim_time += 0.01 * self.clock_rate
+                clock_pub.publish(Clock(clock=RosTime(seconds=self.sim_time).to_msg()))
+            self.edge.create_timer(0.01, tick)
         qos = qos_from_contract(load_runtime_contract(config_dir), 'control_state')
         self.state_pub = self.edge.create_publisher(CompetitionState, '/competition/state', qos)
         self.estop_pub = self.edge.create_publisher(EmergencyStop, '/competition/estop', qos)
@@ -344,7 +376,7 @@ class Harness:
         assert wait_for(future.done, 5.0)
         return future.result()
 
-    def send_rescue(self, x, y, tolerance=0.08, hold_timeout_s=0):
+    def send_rescue(self, x, y, tolerance=0.08, hold_timeout_s=0, yaw=0.0):
         goal = ExecuteRescueTask.Goal(run_id=RUN_ID, task_id='task-1', target_id='T1',
                                       map_id=MAP_ID, map_revision=1,
                                       target_type=ExecuteRescueTask.Goal.TYPE_NORMAL,
@@ -352,7 +384,8 @@ class Harness:
                                       hold_timeout=Duration(sec=hold_timeout_s))
         goal.rescue_pose.header.frame_id = 'map'
         goal.rescue_pose.pose.position.x, goal.rescue_pose.pose.position.y = x, y
-        goal.rescue_pose.pose.orientation.w = 1.0
+        goal.rescue_pose.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.rescue_pose.pose.orientation.w = math.cos(yaw / 2.0)
         future = self.rescue_client.send_goal_async(
             goal, feedback_callback=lambda m: self.rescue_feedback.append(m.feedback))
         assert wait_for(future.done, 5.0)
@@ -530,6 +563,29 @@ def test_navigation_timeout(harness_factory):
     assert outcome.result.reason.code == TaskReason.NAVIGATION_TIMEOUT
 
 
+def test_navigation_timeout_counts_simulation_time(harness_factory):
+    # At a quarter of real time, a 1 s limit lasts about 4 s of wall time.
+    h = harness_factory(clock_rate=0.25)
+    h.robot.behaviour = 'hang'
+    goal = h.send(1.0, 0.0, timeout=Duration(sec=1))
+    future = goal.get_result_async()
+    time.sleep(2.0)
+    assert not future.done()
+    outcome = h.result(goal, timeout=10.0)
+    assert outcome.result.reason.code == TaskReason.NAVIGATION_TIMEOUT
+
+
+def test_navigation_timeout_still_ends_when_the_clock_stalls(harness_factory):
+    h = harness_factory(clock_rate=0.25)
+    h.robot.behaviour = 'hang'
+    goal = h.send(1.0, 0.0, timeout=Duration(sec=1))
+    started = time.monotonic()
+    h.clock_rate = 0.0      # the simulation clock stops
+    outcome = h.result(goal, timeout=10.0)
+    assert outcome.result.reason.code == TaskReason.NAVIGATION_TIMEOUT
+    assert time.monotonic() - started <= WALL_TIMEOUT_FACTOR + 2.0
+
+
 def test_no_standstill_raises_command_timeout_fault(harness_factory):
     h = harness_factory()
     h.robot.behaviour = 'hang'
@@ -607,6 +663,16 @@ def test_rescue_straight_entry_backs_out_and_compensates_drift(harness_factory):
     h.result(handle)
 
 
+def test_rescue_already_within_tolerance_holds_without_moving(harness_factory):
+    h = harness_factory()
+    handle = h.send_rescue(0.05, 0.0, tolerance=0.08)
+    assert wait_for(lambda: holding(h), 10.0)
+    assert h.robot.nav_goals == 0 and h.robot.straight_goals == 0
+    assert h.robot.pose[:2] == pytest.approx([0.0, 0.0])
+    handle.cancel_goal_async()
+    h.result(handle)
+
+
 def test_rescue_repeats_an_alignment_turn_that_overshot(harness_factory):
     # The slot 0.5 m ahead lies 0.1 m to the left: one turn lines it up, but this turn
     # overshoots by 0.15 rad (0.075 m off at the slot). A second turn fixes it instead
@@ -646,6 +712,53 @@ def test_rescue_approach_failure_and_tolerance(harness_factory):
     outcome = h.result(h.send_rescue(1.0, 0.0))
     assert outcome.result.terminal_state == RescueResult.TERMINAL_FAILED
     assert 'arrival tolerance' in outcome.result.reason.detail
+
+
+def test_rescue_faces_the_zone_heading_after_arriving(harness_factory):
+    # Nav2 arrives facing the direction of travel (yaw 0); the zone faces the marker.
+    h = harness_factory()
+    handle = h.send_rescue(1.0, 0.0, yaw=math.pi / 2)
+    assert wait_for(lambda: holding(h), 10.0)
+    assert h.robot.spin_goals == 1
+    assert h.robot.pose[2] == pytest.approx(math.pi / 2)
+    handle.cancel_goal_async()
+    h.result(handle)
+
+
+def test_rescue_does_not_turn_beside_a_partner(harness_factory):
+    # A partner's outline 0.35 m to the side lies in the circle a turn sweeps.
+    h = harness_factory()
+    h.robot.peer_points = [(-0.10 + k * 0.05, 0.35) for k in range(4)]
+    handle = h.send_rescue(1.0, 0.0, yaw=math.pi / 2)
+    assert wait_for(lambda: holding(h), 10.0)
+    assert h.robot.spin_goals == 0
+    handle.cancel_goal_async()
+    h.result(handle)
+
+
+def test_straight_entry_refused_on_stale_costmap_clears_it_and_retries(harness_factory):
+    # A teammate drove past the slot and left its outline on the local costmap: the
+    # straight entry is refused once, the costmap is cleared and the entry goes ahead.
+    h = harness_factory()
+    h.robot.arrival_offset = 0.2
+    h.robot.straight_refusals = 1
+    handle = h.send_rescue(1.0, 0.0)
+    assert wait_for(lambda: holding(h), 10.0)
+    assert h.robot.costmap_clears == 1
+    assert h.robot.straight_distances == [pytest.approx(-0.2)]
+    handle.cancel_goal_async()
+    h.result(handle)
+
+
+def test_straight_entry_still_refused_after_clearing_ends_the_approach(harness_factory):
+    h = harness_factory()
+    h.robot.arrival_offset = 0.2
+    h.robot.straight_refusals = 1
+    h.robot.clear_costmap_keeps_refusing = True
+    outcome = h.result(h.send_rescue(1.0, 0.0))
+    assert outcome.result.terminal_state == RescueResult.TERMINAL_FAILED
+    assert h.robot.costmap_clears == 1
+    assert h.robot.straight_distances == []
 
 
 def test_rescue_finishes_with_a_straight_entry_when_nav2_stops_short(harness_factory):

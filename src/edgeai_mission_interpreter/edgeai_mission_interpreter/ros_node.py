@@ -131,6 +131,10 @@ class MissionInterpreter(ContextNode):
             self.working = None
         if self.working is None and self.queue:
             intake = self.queue.popleft()
+            if not self.context_ready():
+                self.finish(intake, 1, [MissionValidationIssue(
+                    code=110, detail='Task 1 targets are not frozen yet')])
+                continue
             try:
                 registry = registry_from_target_list(self.targets)
             except Exception as exc:

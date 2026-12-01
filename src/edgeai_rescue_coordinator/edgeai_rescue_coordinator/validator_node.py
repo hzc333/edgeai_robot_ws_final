@@ -56,6 +56,9 @@ class MissionValidator(ContextNode):
                 now - self.robots_at > limits['robot_state_stale']):
             accepted, issues = False, [{'code': 110, 'step_id': '', 'target_id': '',
                                        'detail': 'runtime context unavailable or stale'}]
+        elif not self.context_ready():
+            accepted, issues = False, [{'code': 110, 'step_id': '', 'target_id': '',
+                                       'detail': 'Task 1 targets are not frozen yet'}]
         else:
             state = self.state
             context = {key: getattr(state, key) for key in self.run_context}

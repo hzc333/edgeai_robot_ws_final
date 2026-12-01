@@ -46,11 +46,23 @@ class ContextNode(Node):
         path = self.declare_parameter('frozen_targets', '').value
         if not path:
             raise ValueError('frozen_targets parameter is required')
-        self.targets = json.loads(Path(path).read_text())
-        self.run_context = {'run_id': self.targets['run_id'],
-                            'map_id': self.targets['map']['map_id'],
-                            'map_revision': self.targets['map']['revision'],
-                            'target_revision': self.targets['revision']}
+        # Started with the competition system, the node runs before finalize_task1 writes
+        # the registry: it loads the file once it exists and is never reloaded after.
+        self.targets_path = Path(path)
+        self.targets = None
+        self.run_context = None
+        self.context_ready()
+
+    def context_ready(self):
+        """Load the frozen registry if it exists; True once it is loaded."""
+        if self.targets is None and self.targets_path.is_file():
+            targets = json.loads(self.targets_path.read_text())
+            self.run_context = {'run_id': targets['run_id'],
+                                'map_id': targets['map']['map_id'],
+                                'map_revision': targets['map']['revision'],
+                                'target_revision': targets['revision']}
+            self.targets = targets
+        return self.targets is not None
 
     def qos(self, kind):
         return qos_from_contract(self.contract, kind)

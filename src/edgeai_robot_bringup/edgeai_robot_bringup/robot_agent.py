@@ -49,6 +49,7 @@ from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import (BackUp, ComputePathToPose, DriveOnHeading, FollowPath,
                               NavigateToPose, Spin)
 from nav2_msgs.msg import CollisionMonitorState
+from nav2_msgs.srv import ClearEntireCostmap
 from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
@@ -105,6 +106,17 @@ ESCAPE_STEPS_M = (ESCAPE_M, 0.25, 0.35)
 ZONE_MIN_POINTS = 4
 # peer_footprints older than this are not used for an escape.
 PEER_POINTS_MAX_AGE_S = 1.0
+# Turning on the spot sweeps a circle through the turning polygon's far corners: a robot
+# faces its rescue zone's heading only when no obstacle point lies inside it.
+SPIN_CLEAR_RADIUS_M = math.hypot(TURN_ZONE_REAR_X, TURN_ZONE_HALF_WIDTH)
+FACE_MIN_TURN_RAD = 0.2
+# After clearing the local costmap: several scan and peer_footprints updates (10 Hz) and a
+# costmap update mark the current obstacles again before the next move is checked.
+COSTMAP_REMARK_S = 1.0
+# Navigation timeouts count ROS time (simulation time in simulation, where a loaded machine
+# runs slower than real time). A stalled clock still times out after this many times the
+# limit in wall time.
+WALL_TIMEOUT_FACTOR = 4.0
 
 # Nav2 error codes that mean the robot could not make progress along a valid path.
 BLOCKED_ERROR_CODES = (FollowPath.Result.PATIENCE_EXCEEDED,
@@ -369,6 +381,7 @@ class RobotAgent(Node):
         self.relocalize_failed = False
         self.holding = False
         self.started = time.monotonic()
+        self.clock_starts = {}           # wall start of a timed step -> ROS time then
         self.pose = None                 # (x, y, yaw, stamp_seconds)
         self.nav_distance_remaining = 0.0
 
@@ -416,6 +429,9 @@ class RobotAgent(Node):
                                          callback_group=group)
         self.nav_active_client = self.create_client(
             Trigger, 'lifecycle_manager_navigation/is_active', callback_group=group)
+        self.clear_local_client = self.create_client(
+            ClearEntireCostmap, 'local_costmap/clear_entirely_local_costmap',
+            callback_group=group)
         self.nav_server = ActionServer(
             self, ExecuteNavigationGoal, 'execute_navigation_goal',
             execute_callback=self._execute_navigation,
@@ -498,6 +514,22 @@ class RobotAgent(Node):
     # ------------------------------------------------------------ derived
     def _now_s(self):
         return self.get_clock().now().nanoseconds * 1e-9
+
+    def _goal_start(self):
+        """Wall time a timed step starts at; its ROS time is kept for the timeout."""
+        start = time.monotonic()
+        self.clock_starts[start] = self._now_s()
+        while len(self.clock_starts) > 16:
+            del self.clock_starts[next(iter(self.clock_starts))]
+        return start
+
+    def _spent(self, start, elapsed):
+        """ROS seconds since start, or wall seconds when no usable clock reading exists."""
+        clock_start = self.clock_starts.get(start, 0.0)
+        now = self._now_s()
+        if clock_start <= 0.0 or now < clock_start:
+            return elapsed          # no /clock yet when it started, or the clock went back
+        return max(now - clock_start, elapsed / WALL_TIMEOUT_FACTOR)
 
     def _update_pose(self, wait=True):
         """Refresh the map pose from TF; timers pass wait=False and never block."""
@@ -663,7 +695,7 @@ class RobotAgent(Node):
                 raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.LOCALIZATION_LOST,
                                'localization lost during navigation')
             elapsed = time.monotonic() - start
-            if elapsed > timeout:
+            if self._spent(start, elapsed) > timeout:
                 raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.NAVIGATION_TIMEOUT,
                                f'navigation timeout after {timeout:.0f} s')
             # The collision monitor reports state changes only, so a stop that began
@@ -703,7 +735,7 @@ class RobotAgent(Node):
         timeout = duration_seconds(goal.timeout) or self.navigation_default_s
         target = (goal.goal_pose.pose.position.x, goal.goal_pose.pose.position.y,
                   yaw_from_quaternion(goal.goal_pose.pose.orientation))
-        start = time.monotonic()
+        start = self._goal_start()
         self.nav_distance_remaining = 0.0
         nav_handle = None
         escaped = False
@@ -803,13 +835,18 @@ class RobotAgent(Node):
         if handle is None:
             return False
         try:
-            outcome = self._follow(goal_handle, handle, time.monotonic(), timeout,
+            outcome = self._follow(goal_handle, handle, self._goal_start(), timeout,
                                    cancel_reason,
                                    lambda elapsed: feedback(time.monotonic() - start))
         except _GoalEnd:
             self._cancel_nav2(handle)
             raise
-        return outcome.status == GoalStatus.STATUS_SUCCEEDED
+        if outcome.status != GoalStatus.STATUS_SUCCEEDED:
+            return False
+        # The stop the robot drove out of is over; the monitor reports state changes only,
+        # and a remembered start would end the replanned goal as blocked at once.
+        self.collision_stop_since = None
+        return True
 
     def _navigation_feedback(self, goal_handle, elapsed):
         feedback = ExecuteNavigationGoal.Feedback()
@@ -870,6 +907,33 @@ class RobotAgent(Node):
         approach.pose.orientation.w = math.cos(yaw / 2.0)
         return approach
 
+    def _face_zone(self, goal_handle, pose, target):
+        """
+        Turn to the rescue zone's heading (facing the marker) where that is clear.
+
+        The robot arrives facing its direction of travel, so its long rear can point at the
+        other zone of a cooperative target: 0.6 m apart, a partner then parked beside it
+        left too little room to enter (4-robot Task 2A, C1). Zones of one marker face the
+        same way, side by side. Position alone decides the rescue (rule 3.3), so a turn
+        that is not clear or does not finish is skipped.
+        """
+        if not self.rescue_ignore_orientation:
+            return                  # Nav2 already arrived at the zone heading
+        self._update_pose()
+        points = self._obstacle_points()
+        if self.pose is None or points is None:
+            return
+        turn = normalize_angle(yaw_from_quaternion(pose.pose.orientation) - self.pose[2])
+        if abs(turn) < FACE_MIN_TURN_RAD or any(
+                math.hypot(x, y) <= SPIN_CLEAR_RADIUS_M for x, y in points):
+            return
+        try:
+            if self._spin(goal_handle, turn, target, self._goal_start()):
+                self._settle()
+        except _GoalEnd as end:
+            if end.terminal_state != NavResult.TERMINAL_BLOCKED:
+                raise
+
     def _drive_straight(self, goal_handle, distance, target, start):
         """Drive `distance` metres along the heading (negative: back up); True on success."""
         client, action = (self.drive_client, DriveOnHeading) if distance > 0.0 else \
@@ -880,18 +944,44 @@ class RobotAgent(Node):
         goal.target.x = abs(distance)       # BackUp reverses on its own
         goal.speed = self.straight_speed
         goal.time_allowance.sec = int(abs(distance) / self.straight_speed * 2.0) + 5
-        handle = self._send_goal(client, goal)
-        if handle is None:
+        for attempt in (1, 2):
+            handle = self._send_goal(client, goal)
+            if handle is None:
+                return False
+            try:
+                outcome = self._follow(
+                    goal_handle, handle, start, self.navigation_default_s,
+                    self._release_reason,
+                    lambda _elapsed: self._rescue_feedback(
+                        goal_handle, ExecuteRescueTask.Feedback.STATE_NAVIGATING, target))
+            except _GoalEnd:
+                self._cancel_nav2(handle)
+                raise
+            if outcome.status == GoalStatus.STATUS_SUCCEEDED:
+                return True
+            # The behaviour refuses on the local costmap, where a teammate that drove past
+            # leaves its outline: only the scan's ray tracing clears peer marks (4-robot
+            # Task 2A, C1 slot). Clear once and try again; real obstacles are marked again
+            # from the next scan and peer outline, and the collision monitor still guards.
+            if (attempt == 2 or outcome.result.error_code != action.Result.COLLISION_AHEAD
+                    or not self._clear_local_costmap()):
+                return False
+            self.get_logger().info('straight move refused on the local costmap; '
+                                   'cleared it to drop stale marks, trying again')
+        return False
+
+    def _clear_local_costmap(self):
+        """Clear the local costmap and give it time to mark again; True if it was cleared."""
+        if not self.clear_local_client.service_is_ready():
             return False
-        try:
-            outcome = self._follow(
-                goal_handle, handle, start, self.navigation_default_s, self._release_reason,
-                lambda _elapsed: self._rescue_feedback(
-                    goal_handle, ExecuteRescueTask.Feedback.STATE_NAVIGATING, target))
-        except _GoalEnd:
-            self._cancel_nav2(handle)
-            raise
-        return outcome.status == GoalStatus.STATUS_SUCCEEDED
+        future = self.clear_local_client.call_async(ClearEntireCostmap.Request())
+        end = time.monotonic() + 2.0
+        while not future.done() and time.monotonic() < end:
+            time.sleep(0.02)
+        if not future.done():
+            return False
+        time.sleep(COSTMAP_REMARK_S)
+        return True
 
     def _spin(self, goal_handle, turn, target, start):
         """Turn in place by `turn` rad (Nav2 spin behaviour); True on success."""
@@ -952,14 +1042,16 @@ class RobotAgent(Node):
 
     def _approach(self, goal_handle, pose, target, tolerance):
         """Navigate until within the arrival tolerance; position only (rule 3.3)."""
-        start = time.monotonic()
+        start = self._goal_start()
         self._update_pose()
-        if self.pose is not None and self._distance_to(target) > tolerance:
+        if self.pose is not None and self._distance_to(target) <= tolerance:
+            return 0            # already parked there: hold without moving
+        if self.pose is not None:
             aim = target
             for retry in range(self.straight_retries + 1):
                 # Each entry gets the whole time budget: a back-out and re-entry takes
                 # long in wall time when the simulation runs slowly.
-                start = time.monotonic()
+                start = self._goal_start()
                 origin = self.pose[:2]
                 if not self._enter_straight(goal_handle, aim, target, tolerance, start):
                     break
@@ -977,7 +1069,7 @@ class RobotAgent(Node):
                 if not self._drive_straight(goal_handle, -back, target, start):
                     break
                 self._settle()
-            start = time.monotonic()
+            start = self._goal_start()
 
         def feedback(_elapsed):
             self._rescue_feedback(goal_handle, ExecuteRescueTask.Feedback.STATE_NAVIGATING,
@@ -1024,7 +1116,7 @@ class RobotAgent(Node):
             if not entered and self._distance_to(target) <= self.straight_max_m:
                 entered = True
                 if (self._enter_straight(goal_handle, target, target, tolerance,
-                                         time.monotonic())
+                                         self._goal_start())
                         and self._distance_to(target) <= tolerance):
                     return attempt
         raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.NAVIGATION_FAILED,
@@ -1040,6 +1132,7 @@ class RobotAgent(Node):
         try:
             while True:
                 self._approach(goal_handle, goal.rescue_pose, target, tolerance)
+                self._face_zone(goal_handle, goal.rescue_pose, target)
                 first_arrival = first_arrival or time.monotonic()
                 self.holding = True
                 last_feedback = 0.0
