@@ -1,0 +1,226 @@
+# Copyright 2026 EdgeAI Robotics Challenge Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+Turn the model's intermediate format into mission steps, deterministically.
+
+The model never writes step ids, predecessor lists or priority numbers. It
+only says which targets form groups, which earlier groups a group waits for,
+and how targets rank by priority. Everything else is computed here, so the
+direction of priority and the shape of the dependency graph cannot drift.
+
+Intermediate format (one JSON object)::
+
+    {"ok": true,
+     "groups": [{"targets": ["T2"], "after": []},
+                {"targets": ["T1", "T3"], "after": [1]},
+                {"targets": ["TC1"], "after": [2]}],
+     "priority": [["T2"], ["T1", "T3"]],
+     "time_limits": [{"targets": ["T2"], "text": "within 3 minutes"}],
+     "named_robots": ["robot_2"]}
+
+    {"ok": false, "code": 13}
+
+- ``groups`` are numbered from 1 in the order given. Targets in one group
+  have no order between them. ``after`` lists other group numbers; every
+  target of the group then waits for every target of those groups. The
+  numbers are only labels, so a group may wait for one written after it;
+  groups that wait for each other in a cycle are rejected.
+- ``priority`` lists tiers from highest to lowest. An empty list means the
+  instruction expresses no priority, so every step gets 0. Otherwise every
+  target must be in exactly one tier; a partial ranking is rejected rather
+  than completed by guessing. The lowest tier is 0 and each higher tier
+  adds 1 (schemas/mission_plan.schema.json: larger is higher, 0 means not
+  expressed).
+- ``time_limits`` and ``named_robots`` keep what the plan format cannot
+  express, so nothing the instruction said is lost: the time-limit wording
+  as written, with the targets it applies to (none means the whole
+  mission), and the robots the instruction names. Both must be quoted from
+  the instruction. What happens to them is the policy table's decision
+  (config/policy.yaml), exactly as for the rule: ``time_limit=raise_priority``
+  puts those targets above every other tier and records the wording in the
+  notes; ``named_robot=drop_robot`` leaves robots out of the steps and the
+  notes (choosing robots belongs to the coordinator); ``reject`` refuses
+  with 13. Robot names stay only in the model's raw output.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+from .interpreter import _TARGET, ACTION_RESCUE, normalize
+from .policy import Policy
+
+INTERMEDIATE_CODES = (12, 13)
+ACCEPTED_KEYS = {'ok', 'groups', 'priority', 'time_limits', 'named_robots'}
+
+
+class ConversionError(ValueError):
+    """The intermediate format is malformed; the caller reports code 12."""
+
+
+class PolicyRefusal(ValueError):
+    """The policy table says to refuse what the model recorded; the caller reports code 13."""
+
+
+def targets_in_text(instruction: str) -> list[str]:
+    """Return the target ids written in the instruction, canonical and in order."""
+    text = normalize(instruction)
+    found = ('T' + m.group(1).upper() + m.group(2) for m in _TARGET.finditer(text))
+    return list(dict.fromkeys(found))
+
+
+def step_id_for(target: str) -> str:
+    """Use the same step id scheme as the rule baseline."""
+    return f'step-{target.lower()}'
+
+
+def _target_list(value: Any, what: str) -> list[str]:
+    if not isinstance(value, list) or not value:
+        raise ConversionError(f'{what} must be a non-empty list of target ids')
+    for t in value:
+        if not isinstance(t, str) or not _TARGET.fullmatch(t):
+            raise ConversionError(f'{what} contains {t!r}, which is not a target id')
+    return value
+
+
+def to_steps(value: Mapping[str, Any]) -> list[dict]:
+    """Convert an accepted intermediate object into MissionStep-like dictionaries."""
+    groups = value.get('groups')
+    if not isinstance(groups, list) or not groups:
+        raise ConversionError('groups must be a non-empty list')
+    members: list[list[str]] = []
+    waits: list[list[int]] = []
+    seen: set[str] = set()
+    for number, group in enumerate(groups, 1):
+        if not isinstance(group, Mapping) or set(group) != {'targets', 'after'}:
+            raise ConversionError(f'group {number} must have exactly targets and after')
+        targets = _target_list(group['targets'], f'group {number} targets')
+        after = group['after']
+        if not isinstance(after, list) or len(set(after)) != len(after) or not all(
+                isinstance(a, int) and not isinstance(a, bool) and 1 <= a <= len(groups)
+                and a != number for a in after):
+            raise ConversionError(f'group {number} after must list distinct other groups')
+        for t in targets:
+            if t in seen:
+                raise ConversionError(f'{t} appears in more than one place')
+            seen.add(t)
+        members.append(list(targets))
+        waits.append(list(after))
+    # Group numbers are labels: a group may wait for one written after it, but not in a cycle.
+    state = [0] * len(groups)
+
+    def visit(i: int):
+        if state[i] == 1:
+            raise ConversionError(f'groups wait for each other in a cycle (group {i + 1})')
+        if state[i] == 0:
+            state[i] = 1
+            for a in waits[i]:
+                visit(a - 1)
+            state[i] = 2
+    for i in range(len(groups)):
+        visit(i)
+    edges = {t: [p for a in waits[i] for p in members[a - 1]]
+             for i, group in enumerate(members) for t in group}
+
+    tiers = value.get('priority', [])
+    if not isinstance(tiers, list):
+        raise ConversionError('priority must be a list of tiers')
+    ranked: list[list[str]] = []
+    listed: set[str] = set()
+    for i, tier in enumerate(tiers, 1):
+        tier = _target_list(tier, f'priority tier {i}')
+        for t in tier:
+            if t not in seen:
+                raise ConversionError(f'priority names {t}, which is not in the plan')
+            if t in listed:
+                raise ConversionError(f'{t} is in more than one priority tier')
+            listed.add(t)
+        ranked.append(tier)
+    if ranked and listed != seen:
+        raise ConversionError('priority must put every target in a tier: missing '
+                              + ', '.join(sorted(seen - listed)))
+    priority = {t: len(ranked) - 1 - i for i, tier in enumerate(ranked) for t in tier}
+
+    steps = []
+    for group in members:
+        for t in group:
+            steps.append({
+                'step_id': step_id_for(t),
+                'action': ACTION_RESCUE,
+                'target_id': t,
+                'priority': priority.get(t, 0),
+                'predecessor_step_ids': [step_id_for(p) for p in edges[t]],
+            })
+    return steps
+
+
+def _quoted(text: Any, instruction: str, what: str) -> str:
+    if not isinstance(text, str) or not text.strip():
+        raise ConversionError(f'{what} must be a non-empty string')
+    if ' '.join(text.split()).lower() not in ' '.join(normalize(instruction).split()).lower():
+        raise ConversionError(f'{what} {text!r} is not quoted from the instruction')
+    return text.strip()
+
+
+def convert(value: Mapping[str, Any], instruction: str,
+            policy: Policy) -> tuple[list[dict], list[str]]:
+    """Return (steps, notes) for an accepted intermediate object, applying the policy table."""
+    if set(value) != ACCEPTED_KEYS:
+        raise ConversionError(f'an accepted answer needs exactly {sorted(ACCEPTED_KEYS)}')
+    steps = to_steps(value)
+    notes: list[str] = []
+    robots = value['named_robots']
+    if not isinstance(robots, list):
+        raise ConversionError('named_robots must be a list')
+    for robot in robots:
+        _quoted(robot, instruction, 'named robot')
+    if robots:
+        if policy.named_robot == 'reject':
+            raise PolicyRefusal('指令点名了机器人（策略 named_robot=reject）')
+        notes.append('已去掉指令里点名的机器人，选机器人归协调器（策略 named_robot=drop_robot）')
+    limits = value['time_limits']
+    if not isinstance(limits, list):
+        raise ConversionError('time_limits must be a list')
+    planned = [s['target_id'] for s in steps]
+    for i, limit in enumerate(limits, 1):
+        if not isinstance(limit, Mapping) or set(limit) != {'targets', 'text'}:
+            raise ConversionError(f'time limit {i} must have exactly targets and text')
+        phrase = _quoted(limit['text'], instruction, f'time limit {i} text')
+        targets = limit['targets']
+        if not isinstance(targets, list) or not set(targets) <= set(planned):
+            raise ConversionError(f'time limit {i} names a target that is not in the plan')
+        if policy.time_limit == 'reject':
+            raise PolicyRefusal('指令有时间限制（策略 time_limit=reject）')
+        top = max(s['priority'] for s in steps) + 1
+        for s in steps:
+            if not targets or s['target_id'] in targets:
+                s['priority'] = top
+        notes.append(f'时间限制「{phrase}」计划表达不了，原文照录；'
+                     '这一步的优先级已调到最高（策略 time_limit=raise_priority）')
+    return steps, notes
+
+
+def semantic_problem(instruction: str, steps: list[dict]) -> str:
+    """Return why the plan's targets differ from the instruction's, or '' if they match."""
+    written = set(targets_in_text(instruction))
+    planned = {s['target_id'] for s in steps}
+    if planned == written:
+        return ''
+    parts = []
+    if planned - written:
+        parts.append('计划里有指令没写的目标 ' + '、'.join(sorted(planned - written)))
+    if written - planned:
+        parts.append('指令写了但计划里没有的目标 ' + '、'.join(sorted(written - planned)))
+    return '；'.join(parts)

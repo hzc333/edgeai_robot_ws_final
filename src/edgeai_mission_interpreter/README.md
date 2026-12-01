@@ -1,6 +1,6 @@
 # edgeai_mission_interpreter
 
-Task 2B 任务解释器。现在只有**规则基线**：不用模型，把一条自然语言指令变成候选步骤（`MissionStep` 的五项）。它是整条链路的起点，以后模型出错时也用它兜底。
+Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`MissionStep` 的五项）。**规则基线先答**；规则遇到未理解的约束词时才交给**本地模型**（llama.cpp 跑的 Qwen2.5，默认 7B）；规则识别出的问题直接返回，两边给出的计划都过验证器。模型层见下面「本地模型」一节。
 
 `mission_interpreter` ROS 节点提供异步提交服务 `/edge/submit_mission`；验证由独立的验证器执行。
 本地启动和验收见仓库 `docs/task2b_local_ros2.md`。
@@ -12,6 +12,14 @@ Task 2B 任务解释器。现在只有**规则基线**：不用模型，把一�
 | `edgeai_mission_interpreter/interpreter.py` | 规则解释器：`interpret(instruction, registry, policy)` |
 | `edgeai_mission_interpreter/policy.py` | 读取和检查策略表 |
 | `config/policy.yaml` | 策略表：规则书和接口没定下来的四种情形怎么处理 |
+| `edgeai_mission_interpreter/model.py` | 模型层：读配置、三种模式（rule / model / stacked）、调本机 llama-server、出错退回 10/11/12、语义检查 13 |
+| `edgeai_mission_interpreter/converter.py` | 中间格式 → 步骤的确定性转换：step_id、前置、priority 数值都由这里算 |
+| `edgeai_mission_interpreter/model_server.py` | 启动本机 llama-server：校验权重 sha256，打印用的哪个后端 |
+| `config/model.yaml` | 模型层配置：模式、模型、权重路径、GPU 层数、线程、超时 |
+| `prompts/en-v4.txt` | 英文提示词，带版本号 |
+| `scripts/predict_frozen.sh` | 冻结入口：启动本机 CPU 服务，调用 `predict_cases.py` 和验证器，输出一份 JSONL |
+| `test/test_converter.py` | 顺序、并行、汇合、多重依赖、优先级的转换；格式错误一律拒绝；目标集合检查 |
+| `test/test_model_layer.py` | 用模型替身测叠加接法、10/11/12/13、请求里限定目标编号、配置和权重校验 |
 | `test/test_interpreter.py` | 规则书 6.8 的英文例句、`mission_plan.example.json` 的中文例句、步骤字段和 schema、看不懂就不猜 |
 | `test/test_issue_codes.py` | 问题码、`action`、目标类型对照仓库里的 msg 和 schema 文件 |
 | `test/test_policy.py` | 四种待定情形，每条指令在策略的两个取值下各跑一遍 |
@@ -40,7 +48,7 @@ result.notes     # 用到策略表时写在这里
 
 ## 不猜
 
-规则基线看不懂就拒绝，不给可能错的计划。错计划结构合法，验证器拦不住；拒绝了的指令以后交给本地模型。
+规则基线看不懂就拒绝，不给可能错的计划。错计划结构合法，验证器拦不住；遇到没用上的约束词时，叠加模式会再尝试模型。
 
 **怎么判定**：
 
@@ -102,9 +110,88 @@ pixi run bash -c 'colcon build --packages-select edgeai_mission_interpreter && c
 
 测试只检查每条输出都应该满足的性质。每条输出和测试集期望答案是否一致，由测试集自带的评分器判断。评分器不在仓库里。
 
+## 本地模型
+
+**接法**（`config/model.yaml` 的 `mode`）：
+
+| mode | 做什么 |
+|---|---|
+| `stacked`（默认） | 规则给出计划就交验证器，即使验证失败也不重试。只有「约束词没有被任何规则用上，不猜」才调模型。规则识别出的歧义、矛盾或不支持的内容直接返回 |
+| `model` | 只用模型（单独评测模型用） |
+| `rule` | 只用规则，和以前完全一样 |
+
+**中间格式**：模型不写 step_id、前置和 priority 数值，只输出「分组 + 每组等哪几组 + 优先级分层」，或者「解释不了」（码 12、13），由 `converter.py` 算成步骤。格式说明写在 `converter.py` 开头。每次请求的 JSON schema 把目标编号限定为指令原文里出现过的那些。
+
+**出错退回**，都不给计划、不崩溃，`notes` 里写明走的哪条路：
+
+| 情况 | 问题码 |
+|---|---|
+| 模型服务连不上、回复格式不对 | 10 |
+| 超过 `timeout_s` | 11 |
+| 输出没正常结束、不是合法的中间格式 | 12 |
+| 模型说解释不了（它选 12 或 13） | 12 / 13 |
+| 计划里的目标集合和指令原文写的不一致（多了、少了、换了） | 13 |
+
+最后一条是有意的保守：「所有普通目标」「除 T3 以外」这类不写编号或有排除的说法，交到模型这边也会被拒绝。
+
+### 编译与权重
+
+使用卡 05a 固定的 llama.cpp b6500 源码包，提交 `a7a98e0fffed794396b3fbad4dcdbbc184963645`。在解压后的源码根目录用 Bash 执行。CPU 配置沿用 05a，L4 配置沿用 06a。L4 需要 CUDA 12.6、GCC 13 和 Yueer 批准的时段。
+
+```bash
+backend=cpu                      # 编 L4 版时设为 cuda
+gpu_flags=(-DGGML_CUDA=OFF)
+if [[ $backend == cuda ]]; then
+  gpu_flags=(-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
+             "-DCMAKE_CUDA_COMPILER=$(command -v nvcc)"
+             "-DCMAKE_CUDA_HOST_COMPILER=$(command -v g++)")
+fi
+cmake -S . -B "build-$backend" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_NATIVE=OFF -DGGML_CPU=ON -DGGML_AVX2=ON -DGGML_AVX512=OFF \
+  -DGGML_HIP=OFF -DGGML_VULKAN=OFF -DGGML_SYCL=OFF -DGGML_METAL=OFF \
+  -DGGML_OPENCL=OFF -DGGML_RPC=OFF -DGGML_BLAS=OFF "${gpu_flags[@]}" \
+  -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+  -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_NUMBER=6500 \
+  -DLLAMA_BUILD_COMMIT=a7a98e0fffed794396b3fbad4dcdbbc184963645
+cmake --build "build-$backend" --target llama-server
+export EDGEAI_LLAMA_SERVER="$PWD/build-$backend/bin/llama-server"
+```
+
+把模型 B 的两片 GGUF 放在同一目录，保留 `config/model.yaml` 中的文件名。模型 A 用表中的单个 GGUF。常规服务默认从 `~/edgeai_models` 读权重，本机评测副本在 `~/Downloads/edgeai-05a`。每次启动都会逐片核对表中的 SHA-256，校验失败会以退出码 2 停止。权重留在仓库外。
+
+### 起服务、切换模式
+
+Python 环境按团队仓库的 `pixi.lock` 复现。本机验证版本为 Python 3.12.14、PyYAML 6.0.3、jsonschema 4.26.0、pytest 8.4.2 和 setuptools 79.0.1。在包源码目录启动服务。
+
+```bash
+cd ~/edgeai_ws_card05b/src/edgeai_mission_interpreter
+export EDGEAI_PYTHON="$HOME/edgeai_robot_ws/.pixi/envs/default/bin/python"
+export EDGEAI_MODEL_DIR="$HOME/Downloads/edgeai-05a"
+export EDGEAI_MODEL=B EDGEAI_MODEL_MODE=stacked EDGEAI_N_GPU_LAYERS=0
+# 用本机已编的 CPU 版时指定这一行；自己编译时沿用上一节的路径。
+export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
+"$EDGEAI_PYTHON" -m edgeai_mission_interpreter.model_server
+```
+
+启动日志先显示 B 的 `sha256 ok for 2 file(s)`，然后显示 `backend CPU`。L4 使用 CUDA 版可执行文件和 `EDGEAI_N_GPU_LAYERS=99`，核对服务端日志的 `offloaded 29/29 layers`。切模型用 `EDGEAI_MODEL=A` 或 `B`，切模式用 `EDGEAI_MODEL_MODE=rule`、`model` 或 `stacked`。服务端和客户端用同一组设置，切模型或后端后重启服务。纯规则模式可直接运行客户端。线程数可用 `EDGEAI_MODEL_THREADS` 设置，单条超时由 `config/model.yaml` 的 `timeout_s` 控制。
+
+### 冻结预测命令
+
+在 Linux 上从源码运行。以下命令自动启动和关闭服务，只需提供一个 v1 YAML 用例文件和一个尚不存在的输出文件。它固定用 B、en-v4、CPU 8 线程、叠加模式和真实验证器，保留输入顺序并开启提示词缓存。需要 Bash、unshare（允许用户和网络命名空间）、ip、curl 和上述 Python 环境。
+
+```bash
+~/edgeai_ws_card05b/src/edgeai_mission_interpreter/scripts/predict_frozen.sh CASES.yaml PREDICTIONS.jsonl
+```
+
+独立评分窗口在同一入口的两项路径前加 `--scoring-window`，每份隔离集各跑一次。输入、输出和评分明细均由评分窗口保管，只回传汇总。脚本在仅有 loopback 的网络命名空间中校验权重，等待服务就绪，完成后只留下预测 JSONL。本机默认 Python、权重、服务程序分别位于上例的 Pixi 环境、`~/Downloads/edgeai-05a`、`~/edgeai_llm_models/build/bin/llama-server`。其他机器可用上述路径变量指定本机副本。
+
+开发评测可在已启动服务的另一个终端切到同一包目录，用 `"$EDGEAI_PYTHON" scripts/predict_cases.py CASES.yaml PREDICTIONS.jsonl --mode model` 单测模型。这个入口额外保存 `.trace.jsonl`（路由、耗时、token 和原文）及 `.meta.json`（参数和哈希）。卡 08 的 `tools/score_report.py` 可以直接读取预测 JSONL。
+
+**ROS 节点**：解释在一个后台线程里做，一次一条，模型那几秒不会卡住提交服务和验证。规则答的，intake 的 `model_name` 仍是 `rule-baseline`；模型答的，写模型名、`llama.cpp-a7a98e0` 和提示词版本，`raw_model_output` 是模型原文。没有起模型服务时，规则能答的照常走，需要调模型的请求返回 10，规则识别出的问题保留原错误码。
+
 ## 局限
 
 - 规则是对着 60 条难例和 420 条 dev 写的，这两份都是开发集；dev 上的分数不能说明没见过的说法会怎样。没见过的说法用另外保留的测试集（held-out，不在仓库里）评估。
 - 只认 `T<数字>`、`TC<数字>` 形式的目标 ID；官方目标 ID 格式还没公布。
 - 「不猜」只管约束词表里的词。一句话如果用表外的词表达先后或优先级（比如「T1 更 pressing」），解释器看不出来，可能给出缺约束的计划。词表要随新说法补。
-- 「不猜」让拒绝变多。拒绝了的指令以后由本地模型来接。
+- 「不猜」让拒绝变多。叠加模式只把未理解的约束词交给本地模型。

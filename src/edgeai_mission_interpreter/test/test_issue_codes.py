@@ -17,6 +17,7 @@
 import json
 import re
 
+from edgeai_mission_interpreter import converter, model
 from edgeai_mission_interpreter import interpreter as interp
 
 
@@ -38,6 +39,16 @@ def test_only_interpreter_stage_codes_are_used(root):
     interpreter_stage = {codes['CODE_MODEL_UNAVAILABLE'], codes['CODE_MODEL_TIMEOUT'],
                          codes['CODE_OUTPUT_UNSTRUCTURED'], codes['CODE_INSTRUCTION_AMBIGUOUS']}
     assert used <= interpreter_stage
+
+
+def test_model_layer_codes_match_mission_validation_issue_msg(root):
+    codes = _msg_constants(root, 'MissionValidationIssue.msg')
+    assert codes['CODE_MODEL_UNAVAILABLE'] == model.CODE_MODEL_UNAVAILABLE == 10
+    assert codes['CODE_MODEL_TIMEOUT'] == model.CODE_MODEL_TIMEOUT == 11
+    used = {v for k, v in vars(model).items() if k.startswith('CODE_')}
+    assert used == {10, 11, 12, 13}
+    assert set(converter.INTERMEDIATE_CODES) == {
+        codes['CODE_OUTPUT_UNSTRUCTURED'], codes['CODE_INSTRUCTION_AMBIGUOUS']}
 
 
 def test_action_matches_mission_step_msg_and_schema(root):

@@ -13,6 +13,7 @@ setup(
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml', 'README.md']),
         ('share/' + package_name + '/config', glob('config/*.yaml')),
+        ('share/' + package_name + '/prompts', glob('prompts/*.txt')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -28,6 +29,7 @@ setup(
     entry_points={
         'console_scripts': [
             'mission_interpreter = edgeai_mission_interpreter.ros_node:main',
+            'model_server = edgeai_mission_interpreter.model_server:main',
         ],
     },
 )
