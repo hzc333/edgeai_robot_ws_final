@@ -91,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Predict a v1 case file.')
     parser.add_argument('cases', type=Path)
     parser.add_argument('out', type=Path)
-    parser.add_argument('--mode', choices=['rule', 'model', 'stacked'])
+    parser.add_argument('--mode', choices=['rule', 'model', 'stacked', 'guard'])
     parser.add_argument('--scoring-window', action='store_true',
                         help='only the scoring window may run an isolated (held-out) set')
     args = parser.parse_args(argv)
