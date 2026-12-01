@@ -134,15 +134,15 @@ class MissionInterpreter(ContextNode):
             if not self.context_ready():
                 self.finish(intake, 1, [MissionValidationIssue(
                     code=110, detail='Task 1 targets are not frozen yet')])
-                continue
-            try:
-                registry = registry_from_target_list(self.targets)
-            except Exception as exc:
-                self.finish(intake, 1, [MissionValidationIssue(code=12, detail=str(exc))])
             else:
-                future = self.worker.submit(self.interpreter.interpret,
-                                            intake.original_instruction, registry)
-                self.working = (intake, future)
+                try:
+                    registry = registry_from_target_list(self.targets)
+                except Exception as exc:
+                    self.finish(intake, 1, [MissionValidationIssue(code=12, detail=str(exc))])
+                else:
+                    future = self.worker.submit(self.interpreter.interpret,
+                                                intake.original_instruction, registry)
+                    self.working = (intake, future)
         for mid, (intake, future, started) in list(self.pending.items()):
             if future is not None and future.done():
                 del self.pending[mid]
