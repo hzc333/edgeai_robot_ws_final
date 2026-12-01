@@ -64,6 +64,10 @@ def setup(context):
     waiting = [r for r in value('waiting_robots').split(',') if r]
     if waiting and not midterm:
         raise ValueError('waiting_robots needs scenario:=midterm')
+    # 'true' is the earlier spelling of 'midterm'.
+    rescue = {'true': 'midterm'}.get(value('rescue').lower(), value('rescue').lower())
+    if rescue not in ('midterm', 'frozen', 'false'):
+        raise ValueError("rescue must be 'midterm', 'frozen' or 'false'")
     if not set(waiting) <= {'robot_3', 'robot_4'} or len(set(waiting)) != len(waiting):
         raise ValueError('waiting_robots must be robot_3 and/or robot_4, without duplicates')
     task1_robots = ['robot_1', 'robot_2']
@@ -144,13 +148,32 @@ def setup(context):
             Node(package='edgeai_target_perception', executable='target_fusion',
                  name='target_fusion', output='screen',
                  parameters=[perception, {'robot_ids': ','.join(task1_robots)}]))
-        if value('rescue').lower() == 'true':
+        if rescue == 'midterm':
             # The rescue coordinator waits for TASK2A, rescues S1 and C1, requests FROZEN.
             edge.append(Node(
                 package='edgeai_task_coordinator', executable='coordinator',
                 name='coordinator', output='screen',
                 parameters=[{'use_sim_time': sim, 'config_dir': str(config),
                              'output_dir': str(runs / run_id / 'rescue')}]))
+        elif rescue == 'frozen':
+            # Task 2A and Task 2B from the frozen Task 1 target list (any targets, all
+            # robots); the three nodes load it once finalize_task1 has written it.
+            targets = str(runs / run_id / 'task1/targets.json')
+            edge += [
+                Node(package='edgeai_task_coordinator', executable='coordinator',
+                     name='coordinator', output='screen',
+                     parameters=[{'use_sim_time': sim, 'config_dir': str(config),
+                                  'robot_ids': ','.join(robots), 'frozen_targets': targets,
+                                  'parameters_file': str(runs / run_id /
+                                                         'system/parameters.yaml'),
+                                  'output_dir': str(runs / run_id / 'rescue/frozen')}],
+                     additional_env={'GZ_PARTITION': 'edgeai-' + run_id}),
+                *(Node(package=package, executable=executable, output='screen',
+                       parameters=[{'use_sim_time': sim, 'config_dir': str(config),
+                                    'frozen_targets': targets}])
+                  for package, executable in (
+                      ('edgeai_mission_interpreter', 'mission_interpreter'),
+                      ('edgeai_rescue_coordinator', 'mission_validator')))]
     if value('mock_targets').lower() == 'true':
         if mode != 'development':
             raise ValueError('mock_targets requires development mode')
@@ -235,9 +258,11 @@ def generate_launch_description():
         DeclareLaunchArgument('waiting_robots', default_value='',
                               description='scenario:=midterm: robot_3,robot_4 wait outside '
                                           'the arena and join Task 2A at handover_robot_N'),
-        DeclareLaunchArgument('rescue', default_value='true',
-                              description='scenario:=midterm: start the S1/C1 rescue '
-                                          'coordinator (false in other arenas)'),
+        DeclareLaunchArgument('rescue', default_value='midterm',
+                              description="scenario:=midterm: 'midterm' rescues S1/C1 in "
+                                          "the midterm arena; 'frozen' runs Task 2A and "
+                                          'Task 2B (mission interpreter and validator) on '
+                                          "the frozen Task 1 targets; 'false' starts none"),
         DeclareLaunchArgument('task2b_start_pose_ids', default_value='',
                               description="'robot_1:task2b_robot_1,...': robots the organizers "
                                           'move to a predefined Task 2B start pose; the others '

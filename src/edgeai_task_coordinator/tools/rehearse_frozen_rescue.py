@@ -137,7 +137,7 @@ class Rehearsal:
     def prepare(self):
         options = self.options
         args = ['launch', 'edgeai_system_manager', 'task1.launch.py', 'scenario:=midterm',
-                'rescue:=false', 'record_bag:=false', 'headless:=true', 'rviz:=false',
+                'rescue:=frozen', 'record_bag:=false', 'headless:=true', 'rviz:=false',
                 f'runs_root:={self.directory.parent}', f'run_id:={self.run_id}',
                 f'world:={options.arena / "arena.sdf"}']
         waiting = self.robots[2:]
@@ -183,16 +183,9 @@ class Rehearsal:
         return target_ids
 
     def run(self):
+        # The allocator, mission interpreter and validator run in the system launch
+        # (rescue:=frozen) and load the target list finalize_task1 has just written.
         targets = self.prepare()
-        self.start('allocator', [
-            'launch', 'edgeai_task_coordinator', 'frozen_rescue.launch.py',
-            f'run_directory:={self.directory}', 'robot_ids:=' + ','.join(self.robots)])
-        fixture = str(self.directory / 'task1/targets.json')
-        for executable in ('mission_interpreter', 'mission_validator'):
-            package = ('edgeai_mission_interpreter' if executable == 'mission_interpreter'
-                       else 'edgeai_rescue_coordinator')
-            self.start(executable, ['run', package, executable, '--ros-args',
-                                    '-p', f'frozen_targets:={fixture}', '-p', 'use_sim_time:=true'])
         self.phase(CompetitionState.PHASE_TASK2A)
         self.say('Task 2A started')
         self.wait(lambda: self.samples['phase'].phase == CompetitionState.PHASE_FROZEN,

@@ -17,6 +17,12 @@
 import math
 
 
+# A feed sample may be newer than this node's clock: on its single-threaded executor a long
+# callback leaves both /clock and the feed queued, and the feed can be taken first. Liveness
+# is still bounded by the wall-time receipt check.
+FEED_MAX_AHEAD_S = 0.5
+
+
 class CollisionState:
     """Keep UNKNOWN distinct from clear, and preserve evidence after separation."""
 
@@ -109,7 +115,7 @@ class CollisionState:
     def snapshot(self, now, wall):
         ready = (not self.error and (not self.require_replay or self.observer_instance is not None)
                  and self.stamp is not None
-                 and -0.05 <= now - self.stamp <= 0.5
+                 and -FEED_MAX_AHEAD_S <= now - self.stamp <= 0.5
                  and 0 <= wall - self.received <= 1.0
                  and all(self.coverage.get(r, 0) > 0 and r in self.physics_alive
                          for r in self.robots))
