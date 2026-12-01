@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Frozen card 05b scoring entry point. Start a fresh CPU server for each case file.
+# Frozen scoring entry point (card 05b, prompt en-v5 since card 05d). Starts a fresh server for
+# each case file. Model and GPU layers come from EDGEAI_MODEL / EDGEAI_N_GPU_LAYERS (default B on
+# the CPU); everything else is fixed here.
 set -euo pipefail
 flags=()
 if [[ ${1:-} == --scoring-window ]]; then
@@ -17,7 +19,8 @@ if [[ -e $output || -L $output ]]; then
     exit 2
 fi
 pkg=$(cd -- "$(dirname -- "$0")/.." && pwd)
-export EDGEAI_MODEL=B EDGEAI_MODEL_MODE=stacked EDGEAI_N_GPU_LAYERS=0
+export EDGEAI_MODEL=${EDGEAI_MODEL:-B} EDGEAI_N_GPU_LAYERS=${EDGEAI_N_GPU_LAYERS:-0}
+export EDGEAI_MODEL_MODE=stacked EDGEAI_PROMPT_VERSION=en-v5
 export EDGEAI_MODEL_THREADS=8 EDGEAI_CACHE_PROMPT=true PYTHONDONTWRITEBYTECODE=1
 export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
 export EDGEAI_MODEL_DIR=${EDGEAI_MODEL_DIR:-$HOME/Downloads/edgeai-05a}
@@ -65,5 +68,6 @@ head -n 2 "$work/server.log"
 "$py" scripts/predict_cases.py "$cases" "$work/predictions.jsonl" --mode stacked "$@" >"$work/progress.log"
 kill -0 "$server"
 ln -T -- "$work/predictions.jsonl" "$output"
+ln -T -- "$work/predictions.jsonl.meta.json" "$output.meta.json"
 echo "predictions: $(wc -l < "$output")"
 OFFLINE

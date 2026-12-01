@@ -263,7 +263,7 @@ def test_environment_picks_the_prompt_version(policy, monkeypatch):
     monkeypatch.setenv('EDGEAI_PROMPT_VERSION', 'en-v3')
     assert M.load_config().prompt_version == 'en-v3'
     monkeypatch.delenv('EDGEAI_PROMPT_VERSION')
-    assert M.load_config().prompt_version == 'en-v4'
+    assert M.load_config().prompt_version == 'en-v5'
 
 
 def test_prompt_cache_can_be_switched_off(policy, monkeypatch):

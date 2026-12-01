@@ -16,9 +16,9 @@ Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`Missi
 | `edgeai_mission_interpreter/converter.py` | 中间格式 → 步骤的确定性转换：step_id、前置、priority 数值都由这里算 |
 | `edgeai_mission_interpreter/model_server.py` | 启动本机 llama-server：校验权重 sha256，打印用的哪个后端 |
 | `config/model.yaml` | 模型层配置：模式、模型、权重路径、GPU 层数、线程、超时 |
-| `prompts/en-v4.txt` | 英文提示词，带版本号 |
+| `prompts/en-v*.txt` | 英文提示词，带版本号；默认 `en-v5`（卡 05d），`en-v5b` 是它的上一稿，留给 7B 比较 |
 | `scripts/predict_frozen.sh` | 冻结入口：启动本机 CPU 服务，调用 `predict_cases.py` 和验证器，输出一份 JSONL |
-| `test/test_converter.py` | 顺序、并行、汇合、多重依赖、优先级的转换；格式错误一律拒绝；目标集合检查 |
+| `test/test_converter.py` | 顺序、并行、汇合、多重依赖、优先级的转换；格式错误一律拒绝；先后词、排除、按类别选目标；目标集合检查 |
 | `test/test_model_layer.py` | 用模型替身测叠加接法、10/11/12/13、请求里限定目标编号、配置和权重校验 |
 | `test/test_interpreter.py` | 规则书 6.8 的英文例句、`mission_plan.example.json` 的中文例句、步骤字段和 schema、看不懂就不猜 |
 | `test/test_issue_codes.py` | 问题码、`action`、目标类型对照仓库里的 msg 和 schema 文件 |
@@ -120,7 +120,13 @@ pixi run bash -c 'colcon build --packages-select edgeai_mission_interpreter && c
 | `model` | 只用模型（单独评测模型用） |
 | `rule` | 只用规则，和以前完全一样 |
 
-**中间格式**：模型不写 step_id、前置和 priority 数值，只输出「分组 + 每组等哪几组 + 优先级分层」，或者「解释不了」（码 12、13），由 `converter.py` 算成步骤。格式说明写在 `converter.py` 开头。每次请求的 JSON schema 把目标编号限定为指令原文里出现过的那些。
+**中间格式**：模型不写 step_id、前置和 priority 数值，只输出「分组 + 每组等哪几组或哪几个目标 + 优先级分层」，或者「解释不了」（码 12、13），由 `converter.py` 算成步骤。格式说明写在 `converter.py` 开头。每次请求的 JSON schema 把目标编号限定为指令原文里出现过的那些；指令按类别或范围选目标时（all、the rest、normal、cooperative、T1 thru T5 等），再加上注册表里的全部目标。
+
+转换器还替模型守几条（卡 05d）：
+- 指令里一个表示先后的词都没有时，去掉模型给的先后关系（7B 常把「T3 最急」写成「T3 先做」）；
+- 没排进优先级的目标放进最低一层；
+- 原文照抄的时限和机器人，比较时忽略大小写、空格、`_` 和 `-`；原文没点名的机器人（"two bots" 被写成 robot_1）忽略并记一条备注；
+- 互相等待成环时照样转换，交验证器报 105，和规则一样。
 
 **出错退回**，都不给计划、不崩溃，`notes` 里写明走的哪条路：
 
@@ -132,7 +138,7 @@ pixi run bash -c 'colcon build --packages-select edgeai_mission_interpreter && c
 | 模型说解释不了（它选 12 或 13） | 12 / 13 |
 | 计划里的目标集合和指令原文写的不一致（多了、少了、换了） | 13 |
 
-最后一条是有意的保守：「所有普通目标」「除 T3 以外」这类不写编号或有排除的说法，交到模型这边也会被拒绝。
+最后一条有两个例外：指令明确跳过或取消的目标（except T5、skip TC1、scratch T3、don't touch t3；带 if 的跳过不算）可以不在计划里；按类别选目标时，计划可以用注册表里原文没写的目标。
 
 ### 编译与权重
 
@@ -177,13 +183,13 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 
 ### 冻结预测命令
 
-在 Linux 上从源码运行。以下命令自动启动和关闭服务，只需提供一个 v1 YAML 用例文件和一个尚不存在的输出文件。它固定用 B、en-v4、CPU 8 线程、叠加模式和真实验证器，保留输入顺序并开启提示词缓存。需要 Bash、unshare（允许用户和网络命名空间）、ip、curl 和上述 Python 环境。
+在 Linux 上从源码运行。以下命令自动启动和关闭服务，只需提供一个 v1 YAML 用例文件和一个尚不存在的输出文件。它固定用提示词 en-v5、叠加模式和真实验证器，保留输入顺序并开启提示词缓存。模型和后端默认是 B、CPU 8 线程；在 GPU 上用 `EDGEAI_MODEL`、`EDGEAI_N_GPU_LAYERS=99` 和 CUDA 版 `EDGEAI_LLAMA_SERVER` 指定，所用参数写进输出旁边的 `.meta.json`。卡 05d 冻结时用的命令见报告 05d。需要 Bash、unshare（允许用户和网络命名空间）、ip、curl 和上述 Python 环境。
 
 ```bash
 ~/edgeai_ws_card05b/src/edgeai_mission_interpreter/scripts/predict_frozen.sh CASES.yaml PREDICTIONS.jsonl
 ```
 
-独立评分窗口在同一入口的两项路径前加 `--scoring-window`，每份隔离集各跑一次。输入、输出和评分明细均由评分窗口保管，只回传汇总。脚本在仅有 loopback 的网络命名空间中校验权重，等待服务就绪，完成后只留下预测 JSONL。本机默认 Python、权重、服务程序分别位于上例的 Pixi 环境、`~/Downloads/edgeai-05a`、`~/edgeai_llm_models/build/bin/llama-server`。其他机器可用上述路径变量指定本机副本。
+独立评分窗口在同一入口的两项路径前加 `--scoring-window`，每份隔离集各跑一次。输入、输出和评分明细均由评分窗口保管，只回传汇总。脚本在仅有 loopback 的网络命名空间中校验权重，等待服务就绪，完成后只留下预测 JSONL 和记录参数与哈希的 `.meta.json`（不含用例内容和模型原文）。本机默认 Python、权重、服务程序分别位于上例的 Pixi 环境、`~/Downloads/edgeai-05a`、`~/edgeai_llm_models/build/bin/llama-server`。其他机器可用上述路径变量指定本机副本。
 
 开发评测可在已启动服务的另一个终端切到同一包目录，用 `"$EDGEAI_PYTHON" scripts/predict_cases.py CASES.yaml PREDICTIONS.jsonl --mode model` 单测模型。这个入口额外保存 `.trace.jsonl`（路由、耗时、token 和原文）及 `.meta.json`（参数和哈希）。卡 08 的 `tools/score_report.py` 可以直接读取预测 JSONL。
 
