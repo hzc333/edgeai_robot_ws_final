@@ -18,6 +18,17 @@ models:
     sha256:
       - dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db
       - 539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a
+  # 卡 05d 在 L4 上和 B 对比用；官方 GGUF 分三片，sha256 取自 Hugging Face 文件列表。
+  C:
+    name: qwen2.5-14b-instruct-q4_k_m
+    files:
+      - qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf
+      - qwen2.5-14b-instruct-q4_k_m-00002-of-00003.gguf
+      - qwen2.5-14b-instruct-q4_k_m-00003-of-00003.gguf
+    sha256:
+      - a09ea5e7b1eafb1b30b241726c3cc3c905c96f14ad41e246ffa5f44e53904f68
+      - 21b9457d079680d284e90ef69607c4b2d8ef64a09d4729cb7b5e1357bdba41ae
+      - c8d37006760a387a35216e070e6664d7da927f10be8eb870fef2e3d4833d9976
   A:
     name: qwen2.5-1.5b-instruct-q4_k_m
     files:

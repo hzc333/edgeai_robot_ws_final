@@ -197,11 +197,12 @@ def test_prompt_is_english_and_carries_the_active_policy(policy):
     assert '{{' not in text
 
 
-def test_default_config_is_stacked_with_b_and_keeps_a(monkeypatch):
+def test_default_config_is_stacked_with_b_and_keeps_a_and_c(monkeypatch):
     for var in ('EDGEAI_MODEL_MODE', 'EDGEAI_MODEL', 'EDGEAI_N_GPU_LAYERS'):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
-    assert config.mode == 'stacked' and config.model == 'B' and set(config.models) == {'A', 'B'}
+    assert config.mode == 'stacked' and config.model == 'B'
+    assert set(config.models) == {'A', 'B', 'C'}
     assert config.backend() == 'CPU'
 
 
@@ -218,7 +219,7 @@ def test_environment_switches_backend_and_model(monkeypatch):
 
 
 @pytest.mark.parametrize('overrides', [
-    {'mode': 'cloud'}, {'model': 'C'}, {'endpoint': 'http://10.0.0.5:18085'},
+    {'mode': 'cloud'}, {'model': 'D'}, {'endpoint': 'http://10.0.0.5:18085'},
     {'endpoint': 'https://api.example.com'},
 ], ids=['mode', 'model', 'remote host', 'cloud url'])
 def test_bad_settings_are_refused(overrides):
