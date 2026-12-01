@@ -36,18 +36,23 @@ Intermediate format (one JSON object)::
   have no order between them. ``after`` lists other group numbers; every
   target of the group then waits for every target of those groups. The
   numbers are only labels, so a group may wait for one written after it;
-  groups that wait for each other in a cycle are rejected.
+  groups that wait for each other in a cycle are rejected. When the
+  instruction has no word for order at all (``ORDER_WORDS``), every
+  ``after`` is dropped: priority words alone make no order (card 05d; the
+  7B model kept turning "T3 is most urgent" into "T3 first").
 - ``priority`` lists tiers from highest to lowest. An empty list means the
   instruction expresses no priority, so every step gets 0. Otherwise every
-  target must be in exactly one tier; a partial ranking is rejected rather
-  than completed by guessing. The lowest tier is 0 and each higher tier
-  adds 1 (schemas/mission_plan.schema.json: larger is higher, 0 means not
+  target is in at most one tier, and targets the model left unranked join
+  the lowest tier, the dev sets' convention for targets an instruction does
+  not rank (card 05d). The lowest tier is 0 and each higher tier adds 1
+  (schemas/mission_plan.schema.json: larger is higher, 0 means not
   expressed).
 - ``time_limits`` and ``named_robots`` keep what the plan format cannot
   express, so nothing the instruction said is lost: the time-limit wording
   as written, with the targets it applies to (none means the whole
   mission), and the robots the instruction names. Both must be quoted from
-  the instruction. What happens to them is the policy table's decision
+  the instruction; case, spaces, ``_`` and ``-`` are ignored when comparing,
+  so "robot_1" quotes "robot 1". What happens to them is the policy table's decision
   (config/policy.yaml), exactly as for the rule: ``time_limit=raise_priority``
   puts those targets above every other tier and records the wording in the
   notes; ``named_robot=drop_robot`` leaves robots out of the steps and the
@@ -57,12 +62,32 @@ Intermediate format (one JSON object)::
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
 from .interpreter import _TARGET, ACTION_RESCUE, normalize
 from .policy import Policy
 
 INTERMEDIATE_CODES = (12, 13)
+# Words that can express an order between targets. Without any of them the model's
+# "after" links are dropped. Broad on purpose: a false hit only keeps the model's answer.
+ORDER_WORDS = re.compile(
+    r'\b(?:first|1st|then|next|after|afterwards?|before|b4|finally|last|lastly|once|until|'
+    r'wait(?:s|ing)?\s+(?:for|on|until)|follow(?:s|ed|ing)?|preced\w*|prior|ahead|'
+    r'sequen\w*|order(?:ed)?|in\s+turn|start(?:ing)?\s+with|begin(?:ning)?\s+with|'
+    r'end(?:ing)?\s+with|finish(?:ing)?\s+(?:on|with)|as\s+soon\s+as|when|later|into|chain\w*|'
+    r'subsequent\w*|earlier|second|third)\b|->|=>|→|>|先|然后|之后|以后|再|最后|接着|等', re.I)
+# A skip or cancel that leaves the targets after it out of the mission, e.g. "except T5",
+# "skip TC1 and TC2", "scratch T3", "don't touch t3 or t4". A clause with a condition
+# ("skip T3 if you have to") ranks the target low instead, so it is not an exclusion.
+_EXCLUDE = re.compile(
+    r'\b(?:except(?:\s+for)?|excluding|other\s+than|but\s+not|skip(?:ping)?|scratch|'
+    r'cancel|forget(?:\s+about)?|leave\s+out|leaving\s+out|without|'
+    r"(?:don'?t|do\s+not)\s+(?:touch|do|need|bother\s+with))\b", re.I)
+_CLAUSE_END = re.compile(
+    r'[,;.!?]|\b(?:then|start|first|instead|but|so|do|rescue|hit|grab|check|handle|go|'
+    r'get|take|clear|focus)\b', re.I)
+_CONDITION = re.compile(r'\b(?:if|when|unless|in\s+case|have\s+to|need\s+to|short)\b', re.I)
 ACCEPTED_KEYS = {'ok', 'groups', 'priority', 'time_limits', 'named_robots'}
 
 
@@ -79,6 +104,26 @@ def targets_in_text(instruction: str) -> list[str]:
     text = normalize(instruction)
     found = ('T' + m.group(1).upper() + m.group(2) for m in _TARGET.finditer(text))
     return list(dict.fromkeys(found))
+
+
+def has_order_words(instruction: str) -> bool:
+    """Return True if the instruction has any word that can express an order."""
+    return bool(ORDER_WORDS.search(normalize(instruction)))
+
+
+def excluded_in_text(instruction: str) -> set[str]:
+    """Return the targets the instruction skips or cancels outright (see ``_EXCLUDE``)."""
+    text = normalize(instruction)
+    out: set[str] = set()
+    for cue in _EXCLUDE.finditer(text):
+        clause_start = max(text.rfind(p, 0, cue.start()) for p in ',;.!?')
+        rest = text[cue.end():]
+        end = _CLAUSE_END.search(rest)
+        span = rest[:end.start()] if end else rest
+        if _CONDITION.search(text[clause_start + 1:cue.end() + len(span) + 40]):
+            continue
+        out.update(targets_in_text(span))
+    return out
 
 
 def step_id_for(target: str) -> str:
@@ -149,8 +194,11 @@ def to_steps(value: Mapping[str, Any]) -> list[dict]:
             listed.add(t)
         ranked.append(tier)
     if ranked and listed != seen:
-        raise ConversionError('priority must put every target in a tier: missing '
-                              + ', '.join(sorted(seen - listed)))
+        unranked = [t for group in members for t in group if t not in listed]
+        if len(ranked) == 1:
+            ranked.append(unranked)
+        else:
+            ranked[-1] = ranked[-1] + unranked
     priority = {t: len(ranked) - 1 - i for i, tier in enumerate(ranked) for t in tier}
 
     steps = []
@@ -166,10 +214,14 @@ def to_steps(value: Mapping[str, Any]) -> list[dict]:
     return steps
 
 
+def _squash(text: str) -> str:
+    return re.sub(r'[\s_\-]+', '', text).lower()
+
+
 def _quoted(text: Any, instruction: str, what: str) -> str:
     if not isinstance(text, str) or not text.strip():
         raise ConversionError(f'{what} must be a non-empty string')
-    if ' '.join(text.split()).lower() not in ' '.join(normalize(instruction).split()).lower():
+    if _squash(text) not in _squash(normalize(instruction)):
         raise ConversionError(f'{what} {text!r} is not quoted from the instruction')
     return text.strip()
 
@@ -179,8 +231,14 @@ def convert(value: Mapping[str, Any], instruction: str,
     """Return (steps, notes) for an accepted intermediate object, applying the policy table."""
     if set(value) != ACCEPTED_KEYS:
         raise ConversionError(f'an accepted answer needs exactly {sorted(ACCEPTED_KEYS)}')
-    steps = to_steps(value)
     notes: list[str] = []
+    groups = value['groups']
+    if (not has_order_words(instruction) and isinstance(groups, list)
+            and any(isinstance(g, Mapping) and g.get('after') for g in groups)):
+        value = dict(value, groups=[dict(g, after=[]) if isinstance(g, Mapping) else g
+                                    for g in groups])
+        notes.append('指令里没有表示先后的词，模型给的先后关系已去掉')
+    steps = to_steps(value)
     robots = value['named_robots']
     if not isinstance(robots, list):
         raise ConversionError('named_robots must be a list')
@@ -213,10 +271,15 @@ def convert(value: Mapping[str, Any], instruction: str,
 
 
 def semantic_problem(instruction: str, steps: list[dict]) -> str:
-    """Return why the plan's targets differ from the instruction's, or '' if they match."""
+    """
+    Return why the plan's targets differ from the instruction's, or '' if they match.
+
+    Targets the instruction skips or cancels outright may be missing from the plan.
+    """
     written = set(targets_in_text(instruction))
     planned = {s['target_id'] for s in steps}
-    if planned == written:
+    if planned == written or (planned < written
+                              and written - planned <= excluded_in_text(instruction)):
         return ''
     parts = []
     if planned - written:

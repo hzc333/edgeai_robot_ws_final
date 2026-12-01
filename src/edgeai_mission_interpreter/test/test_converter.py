@@ -17,8 +17,9 @@
 import json
 
 from conftest import relations
-from edgeai_mission_interpreter.converter import (ConversionError, convert, PolicyRefusal,
-                                                  semantic_problem,
+from edgeai_mission_interpreter.converter import (ConversionError, convert,
+                                                  excluded_in_text, has_order_words,
+                                                  PolicyRefusal, semantic_problem,
                                                   targets_in_text, to_steps)
 import pytest
 from test_testset_v1 import FORBIDDEN
@@ -83,12 +84,12 @@ def test_priority_tiers_count_down_to_zero(step_validator):
     assert relations(steps) == {'T1': [], 'T2': [], 'T3': []}, 'priority makes no order'
 
 
-def test_a_partial_ranking_is_rejected_not_completed():
-    with pytest.raises(ConversionError):
-        to_steps({'ok': True, 'groups': [g(['T2', 'T4', 'T5'])], 'priority': [['T2']]})
-    steps = to_steps({'ok': True, 'groups': [g(['T2', 'T4', 'T5'])],
-                      'priority': [['T2'], ['T4', 'T5']]})
+def test_unranked_targets_join_the_lowest_tier():
+    steps = to_steps({'ok': True, 'groups': [g(['T2', 'T4', 'T5'])], 'priority': [['T2']]})
     assert prio(steps) == {'T2': 1, 'T4': 0, 'T5': 0}
+    steps = to_steps({'ok': True, 'groups': [g(['T1']), g(['T4', 'T5'], [1])],
+                      'priority': [['T4'], ['T5']]})
+    assert prio(steps) == {'T4': 1, 'T1': 0, 'T5': 0}
 
 
 def test_equal_tier_gets_equal_numbers():
@@ -139,6 +140,50 @@ def test_semantic_check(planned, problem):
     assert (problem in found) if problem else found == ''
 
 
+@pytest.mark.parametrize('instruction,excluded', [
+    ('clear all normal targets T1 thru T5, skip TC1 and TC2 this run', {'TC1', 'TC2'}),
+    ('start with TC1 then T3 no scratch T3 start with TC1 then T2', {'T3'}),
+    ('do t5 & t1 simultaneously, then t2, dont touch t3 or t4', {'T3', 'T4'}),
+    ('Address all targets except TC2; treat T2 as critical', {'TC2'}),
+    ('skip T3 if you have to, main goal is T1 and TC2', set()),
+    ('if time runs short skip T5 and T2 and make sure T1 gets done', set()),
+    ('Rescue T1 and T2.', set()),
+], ids=['skip', 'scratch', "don't touch", 'except', 'conditional skip', 'if ... skip', 'none'])
+def test_excluded_targets(instruction, excluded):
+    assert excluded_in_text(instruction) == excluded
+
+
+def test_excluded_targets_may_be_missing_but_others_may_not():
+    text = 'do t5 & t1 simultaneously, then t2, dont touch t3 or t4'
+    assert semantic_problem(text, to_steps({'ok': True, 'priority': [],
+                                            'groups': [g(['T5', 'T1']), g(['T2'], [1])]})) == ''
+    assert '没有' in semantic_problem(text, to_steps({'ok': True, 'priority': [],
+                                                    'groups': [g(['T5', 'T1'])]}))
+
+
+@pytest.mark.parametrize('instruction,expected', [
+    ('t3 t4 and t5 all need hits, t3 is most urgent, t5 can wait', False),
+    ('Rescue T1 and T2; T2 is top priority.', False),
+    ('check T3 and T4 together then T1', True),
+    ('t2 -> t1 -> t5', True),
+    ('T2 waits for T1.', True),
+    ('先救 T2，然后救 T1。', True),
+], ids=['priority only', 'top priority', 'then', 'arrow', 'waits for', 'chinese'])
+def test_order_words(instruction, expected):
+    assert has_order_words(instruction) is expected
+
+
+def test_without_order_words_the_model_order_is_dropped(policy):
+    text = 't3 t4 and t5 all need hits, t3 is most urgent, t5 can wait'
+    steps, notes = convert(full([g(['T3']), g(['T4', 'T5'], [1])],
+                                priority=[['T3'], ['T4'], ['T5']]), text, policy)
+    assert relations(steps) == {'T3': [], 'T4': [], 'T5': []}
+    assert prio(steps) == {'T3': 2, 'T4': 1, 'T5': 0}
+    assert any('先后关系已去掉' in n for n in notes)
+    steps, notes = convert(full([g(['T3']), g(['T4'], [1])]), 'Rescue T3, then T4.', policy)
+    assert relations(steps) == {'T3': [], 'T4': ['T3']} and not notes
+
+
 def test_converted_output_has_no_robots_coordinates_paths_or_speeds():
     steps = to_steps({'ok': True, 'priority': [['TC1'], ['T2', 'T1', 'T3']],
                       'groups': [g(['T2']), g(['T1', 'T3'], [1]), g(['TC1'], [2])]})
@@ -168,6 +213,12 @@ def test_time_limit_without_targets_covers_the_whole_mission(policy):
                             time_limits=[{'targets': [], 'text': 'within 3 minutes'}]),
                        TIMED, policy)
     assert set(prio(steps).values()) == {2}
+
+
+def test_quotes_ignore_case_spaces_and_underscores(policy):
+    _, notes = convert(full([g(['T5']), g(['T3'])], named_robots=['robot_1', 'Robot 2']),
+                       'robot 1 takes T5, robot_2 takes T3, both right away', policy)
+    assert any('named_robot=drop_robot' in n for n in notes)
 
 
 def test_named_robot_is_dropped_and_not_copied_into_steps_or_notes(policy):
