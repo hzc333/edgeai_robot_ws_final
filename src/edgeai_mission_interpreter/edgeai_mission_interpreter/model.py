@@ -77,6 +77,10 @@ RULE_NOT_UNDERSTOOD = '没有被任何规则用上，不猜'
 # Code 13 details (interpreter._Parser) where the rule could not tell which targets a
 # reference such as "the first two" or "the others" means; the model reads those (card 05d).
 RULE_UNRESOLVED_REFERENCES = ('前置条件没有指明是哪些目标', '先后关系没有指明目标')
+# Trial in card 05d, kept or withdrawn on the dev numbers: conditions and fallbacks the plan
+# format cannot express ("if time runs short skip T3" ranks T3 low); the model may still
+# refuse them with 13.
+RULE_CONDITION = '指令含条件或备选，计划格式表达不了'
 
 
 def rule_did_not_understand(result: InterpretationResult) -> bool:
@@ -86,7 +90,7 @@ def rule_did_not_understand(result: InterpretationResult) -> bool:
     issue = result.issues[0]
     return (issue.detail.endswith(RULE_NOT_UNDERSTOOD)
             or (issue.code == CODE_INSTRUCTION_AMBIGUOUS
-                and issue.detail in RULE_UNRESOLVED_REFERENCES))
+                and issue.detail in RULE_UNRESOLVED_REFERENCES + (RULE_CONDITION,)))
 
 
 class ModelConfigError(ValueError):
