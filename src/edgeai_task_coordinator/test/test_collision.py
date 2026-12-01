@@ -39,6 +39,15 @@ def test_no_data_is_unknown_not_zero_collisions():
     assert state.snapshot(1, 2.1)['state'] == 'UNKNOWN'
 
 
+def test_feed_ahead_of_a_lagging_node_clock_stays_clear():
+    state = CollisionState(ROBOTS)
+    state.ingest(10.3, 5.0, dict.fromkeys(ROBOTS, 9), ROBOTS, ())
+    assert state.snapshot(10.0, 5.0)['state'] == 'CLEAR'    # /clock not taken yet
+    state.ingest(10.6, 5.1, dict.fromkeys(ROBOTS, 9), ROBOTS, ())
+    assert state.snapshot(10.0, 5.1)['state'] == 'UNKNOWN'
+    assert state.snapshot(10.6, 6.2)['state'] == 'UNKNOWN'  # received too long ago
+
+
 @pytest.mark.parametrize('coverage,alive', [
     ({'robot_1': 9}, ROBOTS),
     (dict.fromkeys(ROBOTS, 9), ('robot_1',)),
