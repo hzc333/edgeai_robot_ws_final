@@ -27,10 +27,12 @@ Modes (``mode`` in the config):
   it returns a plan, whatever the validator later says about that plan (a
   cycle or an unknown target is a problem the rule found, not one it missed).
   A rule failure goes to the model only when the rule did not understand the
-  instruction, i.e. a constraint word no rule used (``不猜``). Every other
-  rule failure is a problem the rule recognised (no mission, injection,
-  low-level motion, condition or fallback, vague or unnamed targets, "or"
-  choice, contradiction, a policy set to reject) and is returned as is.
+  instruction: a constraint word no rule used (``不猜``), or a prerequisite or
+  "before" that points at targets by a pronoun or short name the rule cannot
+  resolve ("the first two", "the others"). Every other rule failure is a
+  problem the rule recognised (no mission, injection, low-level motion,
+  condition or fallback, vague or unnamed targets, "or" choice,
+  contradiction, a policy set to reject) and is returned as is.
 
 The model answers in the intermediate format of ``converter.py``; a JSON
 schema built per instruction constrains the output and limits target ids to
@@ -72,12 +74,19 @@ ALLOWED_HOSTS = ('127.0.0.1', 'localhost')
 # End of the rule's detail when a constraint word was left unused (interpreter.interpret);
 # test_model_layer.py checks that the rule still words it this way.
 RULE_NOT_UNDERSTOOD = '没有被任何规则用上，不猜'
+# Code 13 details (interpreter._Parser) where the rule could not tell which targets a
+# reference such as "the first two" or "the others" means; the model reads those (card 05d).
+RULE_UNRESOLVED_REFERENCES = ('前置条件没有指明是哪些目标', '先后关系没有指明目标')
 
 
 def rule_did_not_understand(result: InterpretationResult) -> bool:
     """Return True only for a rule failure that the model may try again."""
-    return (not result.ok and len(result.issues) == 1
-            and result.issues[0].detail.endswith(RULE_NOT_UNDERSTOOD))
+    if result.ok or len(result.issues) != 1:
+        return False
+    issue = result.issues[0]
+    return (issue.detail.endswith(RULE_NOT_UNDERSTOOD)
+            or (issue.code == CODE_INSTRUCTION_AMBIGUOUS
+                and issue.detail in RULE_UNRESOLVED_REFERENCES))
 
 
 class ModelConfigError(ValueError):
