@@ -189,6 +189,21 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 
 **ROS 节点**：解释在一个后台线程里做，一次一条，模型那几秒不会卡住提交服务和验证。规则答的，intake 的 `model_name` 仍是 `rule-baseline`；模型答的，写模型名、`llama.cpp-a7a98e0` 和提示词版本，`raw_model_output` 是模型原文。没有起模型服务时，规则能答的照常走，需要调模型的请求返回 10，规则识别出的问题保留原错误码。
 
+### 部署时要注意
+
+下面几条来自报告 06r（11/23 在 R1 测试容器上从新目录照本节装一遍）和报告 05c（12/01 接正式任务分配器的整链）。照上面几步做到一半会卡住的地方：
+
+1. **llama.cpp 源码包**：用卡 05a 下载的 `llama.cpp-a7a98e0.tar.gz`，sha256 `4d78e6aa4a9124b58dff994416525294fbab2990fe905a640d4cbd26bf563a31`。R1 测试容器上系统自带的 GNU tar 1.35 解包会报 `Cannot open: Function not implemented`，改用 Python：`python -c "import tarfile,sys; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter='data')" 源码包 目标目录`。
+2. **没有 sudo 时的 CUDA 12.6 和 GCC 13**：在自己的目录里用 conda-forge 装一套（`cuda-nvcc 12.6`、`cuda-cudart-dev 12.6`、`libcublas-dev 12.6`、`gxx_linux-64 13`，约 1.8 GB，要联网）。系统 GCC 15 不能给 CUDA 12.6 当主机编译器。
+3. **起 CUDA 版服务前**：把装 cudart、cuBLAS 的目录加进库路径，比如 `export LD_LIBRARY_PATH=<那套 conda 环境>/lib`，否则 llama-server 找不到库。
+4. **离线时的 Python 环境**：`pixi install` 要联网。离线时可以借一个现成的、Python 版本相同（3.12）且带 PyYAML 的环境起模型服务；ROS 节点要用带 rclpy 的 Jazzy 环境。
+5. **借现成的 ROS 环境编工作区**：在仓库根目录 `export CONDA_PREFIX=<那个环境>; export PATH="$CONDA_PREFIX/bin:$PATH" ROS_DISTRO=jazzy; source tools/pixi_activate.sh; source "$CONDA_PREFIX/setup.bash"; colcon build --symlink-install`（12 个包约 40 秒）。
+6. **`tools/task2b/env.sh` 的 `CONDA_PREFIX`**：没设时它默认用工作区自己的 `.pixi/envs/default`；那个目录不存在时 `setup.bash` 报 No such file，后面所有节点都起不来。用借来的环境时先 `export CONDA_PREFIX=...`。
+7. **`set -u`**：Jazzy 的 `setup.bash` 引用未定义变量，在 `set -u` 的脚本里 source 会直接失败；source 前先 `set +u`。
+8. **模型服务要单独起**：`tools/task2b/launch_mock.sh` 和正式启动都不会起 `model_server`。叠加模式下先起它，且和解释器节点在同一个网络命名空间（两边都只用 127.0.0.1）。没起时，规则能答的照常走，要交模型的请求得到问题码 10。
+9. **预热**：服务刚起来时第一条模型调用要先处理整段提示词。L4 上第一条 1.27 s，先发一条预热请求后第一条 0.81 s（报告 06r）；笔记本 CPU 上第一条实测 56.6 s（报告 05c），离 60 s 超时只差 3 s 多。服务起来后先发一条与比赛无关的指令预热，再开始比赛。
+10. **超时 `timeout_s: 60`**：L4 上最慢一条 4.8 s，足够；笔记本 CPU 上 05b 评测里最慢一条 52.9 s（报告 05b；那次每轮新起服务，最慢的可能就是没预热的第一条，未核实）。换到 CPU 节点时按实测调大，并且一定先预热。
+
 ## 局限
 
 - 规则是对着 60 条难例和 420 条 dev 写的，这两份都是开发集；dev 上的分数不能说明没见过的说法会怎样。没见过的说法用另外保留的测试集（held-out，不在仓库里）评估。

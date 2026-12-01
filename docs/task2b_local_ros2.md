@@ -1,6 +1,6 @@
-# Task 2B 本地 ROS 2 链路（规则解释器、验证器、Mock）
+# Task 2B 本地 ROS 2 链路（解释器、验证器、Mock）
 
-Task 2B 的自然语言指令在本机经 ROS 2 走完：提交、规则解释、验证、发布计划，再由测试替身调度 Mock 机器人执行。接口、配置、规则书和 Mock 都来自本仓库，不需要模型和网络。下面的命令都在仓库根目录执行。
+Task 2B 的自然语言指令在本机经 ROS 2 走完：提交、解释、验证、发布计划，再调度 Mock 机器人执行。解释器默认是叠加模式：规则先答，规则因为不认识约束词而拒绝的指令才交给本地模型（见 `src/edgeai_mission_interpreter/README.md` 的「本地模型」一节）。下面的 Mock 验收提交的两句都由规则回答，不需要模型和网络。下面的命令都在仓库根目录执行。
 
 ## 构建
 
@@ -64,12 +64,12 @@ exit
 
 ## 实现和边界
 
-- `ros_node.py`：规则 `rescue` 映射 `MissionStep.ACTION_RESCUE`；每次提交新建 UUID；单线程 timer 驱动解释与异步验证；只发布 intake，不发布 plan 或 state。
+- `ros_node.py`：`rescue` 映射 `MissionStep.ACTION_RESCUE`；每次提交新建 UUID；解释在一个后台线程里一次一条（模型调用不卡住 timer 和提交服务），验证异步；只发布 intake，不发布 plan 或 state。
 - `validator_node.py`：加载显式 frozen_targets 文件，订阅比赛状态和机器人聚合状态，检查上下文新鲜度，复用 `validate_mission`；候选 steps 不改动，成功时只把 valid 改成 true 并先 publish 后 return。
-- notes 与 steps/issues 一起序列化到 raw_model_output。rule-baseline 没有模型调用；不把 notes 冒充验证错误，不新增共享字段。
+- 规则回答时，notes 与 steps/issues 一起序列化到 raw_model_output，`model_name` 是 `rule-baseline`；模型回答时，raw_model_output 是模型原文，`model_name`、`model_version`、`prompt_version` 写模型、运行库和提示词版本。不把 notes 冒充验证错误，不新增共享字段。
 - 验证服务超时使用 CODE_UNKNOWN=0 并说明远端结果未知；现有接口没有取消验证事务的能力。此时不能推断远端一定没有发布计划。超时/迟到响应端到端测试未运行。
 - `task2b_mock_allocator_TEST_ONLY` 是测试替身，兼任测试比赛状态与机器人状态聚合。只支持一个活动任务；重放同 ID 不重复调度。依赖库仅在单线程 executor 内调用，start 先于 complete，task_id 和 robot_ids 保持一致。步骤超时 60 秒注入失败。
 - 替身调用仓库原始 ExecuteRescueTask 动作，普通目标顺序执行；T1、T3 同时 READY，但本次没有并行执行。TC1 同时派两台机器人。Mock 只报告到达/保持；替身在参与者都 HOLDING 时注入**测试验证完成事件**并取消动作释放机器人，不把动作取消当成救援成功。
-- 这不是正式 rescue_verifier 的区占用/停留判定，也没有碰撞规划。测试速度为 2 m/s 和 3 rad/s，仅用于运动学 Mock。尚未与 Gazebo、真机和正式的任务分配器、救援验证联调。
-- 中期救援协调 `edgeai_task_coordinator` 尚未接入 MissionPlan/DependencyScheduler/MissionExecutionState。正式 mission_state 权威仍是 `/edge/task_allocator`；不要与此测试替身同时启动。
+- 这不是正式 rescue_verifier 的区占用/停留判定，也没有碰撞规划。测试速度为 2 m/s 和 3 rad/s，仅用于运动学 Mock。尚未与 Gazebo、真机联调。
+- 正式的 `/edge/task_allocator`（`edgeai_task_coordinator`，PR #3）已经订阅 `/edge/mission_plan`，用 `DependencyScheduler` 调度并发布 `/edge/mission_state`，是 mission_state 的权威发布者；不要与此测试替身同时启动。「解释器 → 验证器 → 正式分配器 → Mock 机器人 → `/edge/rescue_verifier` 停留判定」整条链由 `src/edgeai_task_coordinator/test/test_mission_execution.py` 覆盖（比如 `test_rulebook_dependencies_dispatch_independent_steps_in_parallel`、`test_frozen_targets_use_real_dwell_and_rescore_in_task2b`），它用测试自己的比赛状态和仿真时钟，不用本测试替身。
 - 没有改动共享的 msg/srv/action/schema/config 和其他包。问题码 103 的字段限制仍待团队澄清。
