@@ -117,6 +117,13 @@ def test_priority_tiers(policy):
     assert prio['T3'] > prio['T1'] == prio['T2'] == 0
 
 
+def test_a_target_named_only_after_than_stays_in_the_plan(policy):
+    # Card 05d, dev_gemini tc-019: one run-on clause, T4 appears only after "than".
+    result = interpret('uh get T1 and T4 done within 3 minutes T1 is way more urgent than T4',
+                       DEFAULT_REGISTRY, policy)
+    assert result.ok and {s['target_id'] for s in result.steps} == {'T1', 'T4'}
+
+
 def test_no_priority_is_invented(policy):
     result = interpret('救援 T1 和 T2,谁先谁后都行,没有优先级偏好。', DEFAULT_REGISTRY, policy)
     assert [s['priority'] for s in result.steps] == [0, 0]

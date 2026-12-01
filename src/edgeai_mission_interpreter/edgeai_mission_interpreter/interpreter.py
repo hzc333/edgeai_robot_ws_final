@@ -893,10 +893,11 @@ class _Parser:
             if level is None and continuing and then:
                 self._use(seg, then.start(), then.end())
                 level = 'next'
-            if level is None:
-                continue
+            # A target the clause names without a level ("... than T4") is still in the
+            # mission, unranked; skipping it dropped T4 from the plan (card 05d, tc-019).
             self._ref(target)
-            self.priority_marks.append((target, level))
+            if level is not None:
+                self.priority_marks.append((target, level))
         return True
 
     def _strip_time_limit(self, clause: _Seg) -> _Seg:
