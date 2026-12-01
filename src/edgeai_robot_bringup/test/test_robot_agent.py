@@ -35,6 +35,7 @@ from edgeai_robot_bringup.robot_agent import (
     select_mode,
     straight_line_move,
     travelled_along,
+    WALL_TIMEOUT_FACTOR,
     within_tolerance,
 )
 from edgeai_robot_interfaces.action import ExecuteNavigationGoal, ExecuteRescueTask
@@ -59,6 +60,8 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time as RosTime
+from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import LaserScan, PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header
@@ -166,8 +169,9 @@ def _config_dir():
 class FakeRobot(Node):
     """Nav2 navigate_to_pose, lifecycle is_active, TF, odometry, AMCL pose and scan."""
 
-    def __init__(self):
-        super().__init__('fake_robot', namespace='robot_1')
+    def __init__(self, use_sim_time=False):
+        super().__init__('fake_robot', namespace='robot_1', parameter_overrides=[
+            Parameter('use_sim_time', value=use_sim_time)])
         group = ReentrantCallbackGroup()
         self.pose = [0.0, 0.0, 0.0]
         self.behaviour = 'succeed'      # succeed | fail | hang
@@ -309,14 +313,26 @@ class FakeRobot(Node):
 
 class Harness:
 
-    def __init__(self, **params):
+    def __init__(self, clock_rate=None, **params):
         config_dir = _config_dir()
         values = {'robot_id': 'robot_1', 'config_dir': config_dir}
         values.update(params)
+        sim = clock_rate is not None
+        if sim:
+            values['use_sim_time'] = True
         self.agent = RobotAgent(namespace='robot_1', parameter_overrides=[
             Parameter(k, value=v) for k, v in values.items()])
-        self.robot = FakeRobot()
+        self.robot = FakeRobot(use_sim_time=sim)
         self.edge = Node('edge_harness')
+        if sim:
+            # A simulation clock running at clock_rate times real time, from 100 s.
+            self.sim_time, self.clock_rate = 100.0, clock_rate
+            clock_pub = self.edge.create_publisher(Clock, '/clock', 10)
+
+            def tick():
+                self.sim_time += 0.01 * self.clock_rate
+                clock_pub.publish(Clock(clock=RosTime(seconds=self.sim_time).to_msg()))
+            self.edge.create_timer(0.01, tick)
         qos = qos_from_contract(load_runtime_contract(config_dir), 'control_state')
         self.state_pub = self.edge.create_publisher(CompetitionState, '/competition/state', qos)
         self.estop_pub = self.edge.create_publisher(EmergencyStop, '/competition/estop', qos)
@@ -545,6 +561,29 @@ def test_navigation_timeout(harness_factory):
     outcome = h.result(goal)
     assert outcome.result.terminal_state == Result.TERMINAL_FAILED
     assert outcome.result.reason.code == TaskReason.NAVIGATION_TIMEOUT
+
+
+def test_navigation_timeout_counts_simulation_time(harness_factory):
+    # At a quarter of real time, a 1 s limit lasts about 4 s of wall time.
+    h = harness_factory(clock_rate=0.25)
+    h.robot.behaviour = 'hang'
+    goal = h.send(1.0, 0.0, timeout=Duration(sec=1))
+    future = goal.get_result_async()
+    time.sleep(2.0)
+    assert not future.done()
+    outcome = h.result(goal, timeout=10.0)
+    assert outcome.result.reason.code == TaskReason.NAVIGATION_TIMEOUT
+
+
+def test_navigation_timeout_still_ends_when_the_clock_stalls(harness_factory):
+    h = harness_factory(clock_rate=0.25)
+    h.robot.behaviour = 'hang'
+    goal = h.send(1.0, 0.0, timeout=Duration(sec=1))
+    started = time.monotonic()
+    h.clock_rate = 0.0      # the simulation clock stops
+    outcome = h.result(goal, timeout=10.0)
+    assert outcome.result.reason.code == TaskReason.NAVIGATION_TIMEOUT
+    assert time.monotonic() - started <= WALL_TIMEOUT_FACTOR + 2.0
 
 
 def test_no_standstill_raises_command_timeout_fault(harness_factory):

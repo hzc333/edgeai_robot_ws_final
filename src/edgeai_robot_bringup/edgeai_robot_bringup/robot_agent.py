@@ -113,6 +113,10 @@ FACE_MIN_TURN_RAD = 0.2
 # After clearing the local costmap: several scan and peer_footprints updates (10 Hz) and a
 # costmap update mark the current obstacles again before the next move is checked.
 COSTMAP_REMARK_S = 1.0
+# Navigation timeouts count ROS time (simulation time in simulation, where a loaded machine
+# runs slower than real time). A stalled clock still times out after this many times the
+# limit in wall time.
+WALL_TIMEOUT_FACTOR = 4.0
 
 # Nav2 error codes that mean the robot could not make progress along a valid path.
 BLOCKED_ERROR_CODES = (FollowPath.Result.PATIENCE_EXCEEDED,
@@ -377,6 +381,7 @@ class RobotAgent(Node):
         self.relocalize_failed = False
         self.holding = False
         self.started = time.monotonic()
+        self.clock_starts = {}           # wall start of a timed step -> ROS time then
         self.pose = None                 # (x, y, yaw, stamp_seconds)
         self.nav_distance_remaining = 0.0
 
@@ -509,6 +514,22 @@ class RobotAgent(Node):
     # ------------------------------------------------------------ derived
     def _now_s(self):
         return self.get_clock().now().nanoseconds * 1e-9
+
+    def _goal_start(self):
+        """Wall time a timed step starts at; its ROS time is kept for the timeout."""
+        start = time.monotonic()
+        self.clock_starts[start] = self._now_s()
+        while len(self.clock_starts) > 16:
+            del self.clock_starts[next(iter(self.clock_starts))]
+        return start
+
+    def _spent(self, start, elapsed):
+        """ROS seconds since start, or wall seconds when no usable clock reading exists."""
+        clock_start = self.clock_starts.get(start, 0.0)
+        now = self._now_s()
+        if clock_start <= 0.0 or now < clock_start:
+            return elapsed          # no /clock yet when it started, or the clock went back
+        return max(now - clock_start, elapsed / WALL_TIMEOUT_FACTOR)
 
     def _update_pose(self, wait=True):
         """Refresh the map pose from TF; timers pass wait=False and never block."""
@@ -674,7 +695,7 @@ class RobotAgent(Node):
                 raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.LOCALIZATION_LOST,
                                'localization lost during navigation')
             elapsed = time.monotonic() - start
-            if elapsed > timeout:
+            if self._spent(start, elapsed) > timeout:
                 raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.NAVIGATION_TIMEOUT,
                                f'navigation timeout after {timeout:.0f} s')
             # The collision monitor reports state changes only, so a stop that began
@@ -714,7 +735,7 @@ class RobotAgent(Node):
         timeout = duration_seconds(goal.timeout) or self.navigation_default_s
         target = (goal.goal_pose.pose.position.x, goal.goal_pose.pose.position.y,
                   yaw_from_quaternion(goal.goal_pose.pose.orientation))
-        start = time.monotonic()
+        start = self._goal_start()
         self.nav_distance_remaining = 0.0
         nav_handle = None
         escaped = False
@@ -814,7 +835,7 @@ class RobotAgent(Node):
         if handle is None:
             return False
         try:
-            outcome = self._follow(goal_handle, handle, time.monotonic(), timeout,
+            outcome = self._follow(goal_handle, handle, self._goal_start(), timeout,
                                    cancel_reason,
                                    lambda elapsed: feedback(time.monotonic() - start))
         except _GoalEnd:
@@ -907,7 +928,7 @@ class RobotAgent(Node):
                 math.hypot(x, y) <= SPIN_CLEAR_RADIUS_M for x, y in points):
             return
         try:
-            if self._spin(goal_handle, turn, target, time.monotonic()):
+            if self._spin(goal_handle, turn, target, self._goal_start()):
                 self._settle()
         except _GoalEnd as end:
             if end.terminal_state != NavResult.TERMINAL_BLOCKED:
@@ -1021,14 +1042,14 @@ class RobotAgent(Node):
 
     def _approach(self, goal_handle, pose, target, tolerance):
         """Navigate until within the arrival tolerance; position only (rule 3.3)."""
-        start = time.monotonic()
+        start = self._goal_start()
         self._update_pose()
         if self.pose is not None and self._distance_to(target) > tolerance:
             aim = target
             for retry in range(self.straight_retries + 1):
                 # Each entry gets the whole time budget: a back-out and re-entry takes
                 # long in wall time when the simulation runs slowly.
-                start = time.monotonic()
+                start = self._goal_start()
                 origin = self.pose[:2]
                 if not self._enter_straight(goal_handle, aim, target, tolerance, start):
                     break
@@ -1046,7 +1067,7 @@ class RobotAgent(Node):
                 if not self._drive_straight(goal_handle, -back, target, start):
                     break
                 self._settle()
-            start = time.monotonic()
+            start = self._goal_start()
 
         def feedback(_elapsed):
             self._rescue_feedback(goal_handle, ExecuteRescueTask.Feedback.STATE_NAVIGATING,
@@ -1093,7 +1114,7 @@ class RobotAgent(Node):
             if not entered and self._distance_to(target) <= self.straight_max_m:
                 entered = True
                 if (self._enter_straight(goal_handle, target, target, tolerance,
-                                         time.monotonic())
+                                         self._goal_start())
                         and self._distance_to(target) <= tolerance):
                     return attempt
         raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.NAVIGATION_FAILED,
