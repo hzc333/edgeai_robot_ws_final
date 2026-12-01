@@ -55,8 +55,11 @@ Intermediate format (one JSON object)::
   as written, with the targets it applies to (none means the whole
   mission), and the robots the instruction names. Both must be quoted from
   the instruction; case, spaces, ``_`` and ``-`` are ignored when comparing,
-  so "robot_1" quotes "robot 1". What happens to them is the policy table's decision
-  (config/policy.yaml), exactly as for the rule: ``time_limit=raise_priority``
+  so "robot_1" quotes "robot 1". A robot the instruction does not name
+  ("two bots" turned into robot_1, robot_2) is ignored with a note: robots
+  never reach the steps, so it cannot change the plan (card 05d). What
+  happens to them is the policy table's decision (config/policy.yaml),
+  exactly as for the rule: ``time_limit=raise_priority``
   puts those targets above every other tier and records the wording in the
   notes; ``named_robot=drop_robot`` leaves robots out of the steps and the
   notes (choosing robots belongs to the coordinator); ``reject`` refuses
@@ -255,9 +258,16 @@ def convert(value: Mapping[str, Any], instruction: str,
     robots = value['named_robots']
     if not isinstance(robots, list):
         raise ConversionError('named_robots must be a list')
+    named = []
     for robot in robots:
-        _quoted(robot, instruction, 'named robot')
-    if robots:
+        try:
+            named.append(_quoted(robot, instruction, 'named robot'))
+        except ConversionError:
+            if not isinstance(robot, str):
+                raise
+    if len(named) < len(robots):
+        notes.append('模型列出了指令没点名的机器人，已忽略')
+    if named:
         if policy.named_robot == 'reject':
             raise PolicyRefusal('指令点名了机器人（策略 named_robot=reject）')
         notes.append('已去掉指令里点名的机器人，选机器人归协调器（策略 named_robot=drop_robot）')

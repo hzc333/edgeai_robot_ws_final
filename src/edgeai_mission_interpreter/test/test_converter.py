@@ -259,6 +259,14 @@ def test_quotes_ignore_case_spaces_and_underscores(policy):
     assert any('named_robot=drop_robot' in n for n in notes)
 
 
+def test_a_robot_the_instruction_does_not_name_is_ignored(policy):
+    steps, notes = convert(full([g(['T1', 'T2'])], named_robots=['robot_7']), TIMED, policy)
+    assert len(steps) == 2 and any('没点名的机器人' in n for n in notes)
+    assert not any('named_robot=drop_robot' in n for n in notes)
+    convert(full([g(['T1', 'T2'])], named_robots=['robot_7']), TIMED,
+            policy.with_changes(named_robot='reject'))
+
+
 def test_named_robot_is_dropped_and_not_copied_into_steps_or_notes(policy):
     steps, notes = convert(full([g(['T1']), g(['T2'], [1])], named_robots=['robot_2']),
                            TIMED, policy)
@@ -278,12 +286,12 @@ def test_policy_reject_refuses(policy, change, value):
 
 
 @pytest.mark.parametrize('value', [
-    full([g(['T1', 'T2'])], named_robots=['robot_7']),
+    full([g(['T1', 'T2'])], named_robots=[7]),
     full([g(['T1', 'T2'])], time_limits=[{'targets': ['T1'], 'text': 'within 9 minutes'}]),
     full([g(['T1', 'T2'])], time_limits=[{'targets': ['T5'], 'text': 'within 3 minutes'}]),
     full([g(['T1', 'T2'])], time_limits=[{'text': 'within 3 minutes'}]),
     {'ok': True, 'groups': [g(['T1', 'T2'])], 'priority': []},
-], ids=['robot not in text', 'time limit not in text', 'time limit target not planned',
+], ids=['robot not a string', 'time limit not in text', 'time limit target not planned',
         'time limit without targets key', 'missing new keys'])
 def test_recorded_items_must_be_quoted_and_complete(policy, value):
     with pytest.raises(ConversionError):

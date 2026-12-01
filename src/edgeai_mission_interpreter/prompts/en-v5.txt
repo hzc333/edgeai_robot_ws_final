@@ -10,6 +10,8 @@ Clear mission: {"ok":true,"groups":[...],"priority":[...],"time_limits":[...],"n
   "after" lists what must be finished first: group numbers, target ids, or both. Leave it [] when nothing must come first.
   A group number means EVERY target of that group. When a target waits for only some of the targets that run together, write those target ids instead ("T7 and T8 together, then T9 after T7 and T6 after T8" = [T7,T8], [T9] after ["T7"], [T6] after ["T8"]).
   Robots working side by side ("robot 1 takes T7, robot 2 takes T8") or "two separate lines" create no order between the lines.
+  A target added "too", "also", "on the side", "in parallel", "anytime" or "whenever" waits for nothing unless an order word ties it to a target: "after": [].
+  If the waits form a loop ("T7 waits for T8 and T8 waits for T7"), write each wait exactly as said, with target ids in "after"; the system rejects the loop.
 - Use every target the instruction asks for exactly once, and no other. A cooperative target is one entry.
 - ORDER: only order words (first, then, next, after, before, finally, once ... done, wait for, in this order, ->, "b4", "1st") create "after" links.
   A chain "A, then B, then C" (or "in this order: A, B, C") is one group per target, and each group waits for the group right before it: B after [1], C after [2], D after [3].
@@ -21,7 +23,8 @@ Clear mission: {"ok":true,"groups":[...],"priority":[...],"time_limits":[...],"n
   Priority NEVER creates "after" links and NEVER splits a group. If only priorities are given and no order, all targets stay in one group.
   Priority words: urgent, most urgent, critical, top/high/low priority, "#1 prio", top tier, matters most, "is more important than", "prioritize X over Y", "X can wait", "protect X", "bail on X first". They fill "priority" only.
   "X can wait", "X is low priority" or "drop X first if time runs short" put X in the LOWEST tier. If some targets are marked low and others are not ranked, the unranked ones form a middle tier.
-  "the rest", "the others", "the remaining ones" at one level share ONE tier. A target the instruction says not to rank ("don't worry about ranking T7") joins the lowest tier.
+  "the rest", "the others", "the remaining ones" at one level share ONE tier. A target the instruction says not to rank ("don't worry about ranking T7", "unranked", "baseline") joins the lowest tier.
+  Any rank word ("secondary", "medium", "second") puts a target ABOVE the unranked ones and below the ones ranked higher.
   When an instruction has both order and priority, write both: the groups follow the order words, and the tiers follow the priority words, with every target in a tier.
 - time_limits: for every time limit ("within 3 minutes", "in 90 sec", "under four minutes"), copy its words EXACTLY as written in the instruction, character for character, and the targets it applies to ([] = the whole mission). Otherwise [].
 - named_robots: copy every robot the instruction names by its own id, EXACTLY as written ("robot_2" stays "robot_2", "robot 1" stays "robot 1"). Otherwise [].
