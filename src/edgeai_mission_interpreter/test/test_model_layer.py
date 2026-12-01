@@ -245,6 +245,13 @@ def test_server_refuses_to_start_on_bad_weights(tmp_path, capsys):
     assert 'weights not usable' in capsys.readouterr().err
 
 
+def test_environment_picks_the_prompt_version(policy, monkeypatch):
+    monkeypatch.setenv('EDGEAI_PROMPT_VERSION', 'en-v3')
+    assert M.load_config().prompt_version == 'en-v3'
+    monkeypatch.delenv('EDGEAI_PROMPT_VERSION')
+    assert M.load_config().prompt_version == 'en-v4'
+
+
 def test_prompt_cache_can_be_switched_off(policy, monkeypatch):
     monkeypatch.setenv('EDGEAI_CACHE_PROMPT', 'false')
     interp, stand_in = make('model')

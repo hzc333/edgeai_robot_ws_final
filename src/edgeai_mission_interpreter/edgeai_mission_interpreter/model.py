@@ -149,7 +149,8 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
     Environment variables override the file so the same code runs on a laptop
     CPU and on a GPU node: ``EDGEAI_MODEL_MODE``, ``EDGEAI_MODEL``,
     ``EDGEAI_MODEL_DIR``, ``EDGEAI_LLAMA_SERVER``, ``EDGEAI_N_GPU_LAYERS``,
-    ``EDGEAI_MODEL_THREADS``. Keyword ``overrides`` win over both.
+    ``EDGEAI_MODEL_THREADS``, ``EDGEAI_CACHE_PROMPT``, ``EDGEAI_PROMPT_VERSION``.
+    Keyword ``overrides`` win over both.
     """
     path = Path(path) if path is not None else default_config_path()
     data = yaml.safe_load(path.read_text(encoding='utf-8'))
@@ -157,7 +158,8 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
         raise ModelConfigError(f'{path}: expected a mapping')
     env = {'mode': 'EDGEAI_MODEL_MODE', 'model': 'EDGEAI_MODEL', 'model_dir': 'EDGEAI_MODEL_DIR',
            'llama_server': 'EDGEAI_LLAMA_SERVER', 'n_gpu_layers': 'EDGEAI_N_GPU_LAYERS',
-           'threads': 'EDGEAI_MODEL_THREADS', 'cache_prompt': 'EDGEAI_CACHE_PROMPT'}
+           'threads': 'EDGEAI_MODEL_THREADS', 'cache_prompt': 'EDGEAI_CACHE_PROMPT',
+           'prompt_version': 'EDGEAI_PROMPT_VERSION'}
     for key, var in env.items():
         if os.environ.get(var):
             data[key] = os.environ[var]

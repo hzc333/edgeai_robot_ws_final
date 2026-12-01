@@ -173,7 +173,7 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 "$EDGEAI_PYTHON" -m edgeai_mission_interpreter.model_server
 ```
 
-启动日志先显示 B 的 `sha256 ok for 2 file(s)`，然后显示 `backend CPU`。L4 使用 CUDA 版可执行文件和 `EDGEAI_N_GPU_LAYERS=99`，核对服务端日志的 `offloaded 29/29 layers`。切模型用 `EDGEAI_MODEL=A` 或 `B`，切模式用 `EDGEAI_MODEL_MODE=rule`、`model` 或 `stacked`。服务端和客户端用同一组设置，切模型或后端后重启服务。纯规则模式可直接运行客户端。线程数可用 `EDGEAI_MODEL_THREADS` 设置，单条超时由 `config/model.yaml` 的 `timeout_s` 控制。
+启动日志先显示 B 的 `sha256 ok for 2 file(s)`，然后显示 `backend CPU`。L4 使用 CUDA 版可执行文件和 `EDGEAI_N_GPU_LAYERS=99`，核对服务端日志的 `offloaded 29/29 layers`。切模型用 `EDGEAI_MODEL=A`、`B` 或 `C`（14B，卡 05d 对比用），切提示词版本用 `EDGEAI_PROMPT_VERSION`，切模式用 `EDGEAI_MODEL_MODE=rule`、`model` 或 `stacked`。服务端和客户端用同一组设置，切模型或后端后重启服务。纯规则模式可直接运行客户端。线程数可用 `EDGEAI_MODEL_THREADS` 设置，单条超时由 `config/model.yaml` 的 `timeout_s` 控制。
 
 ### 冻结预测命令
 
