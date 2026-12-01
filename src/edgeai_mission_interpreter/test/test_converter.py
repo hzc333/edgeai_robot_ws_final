@@ -202,11 +202,14 @@ def test_excluded_targets_may_be_missing_but_others_may_not():
 @pytest.mark.parametrize('instruction,expected', [
     ('t3 t4 and t5 all need hits, t3 is most urgent, t5 can wait', False),
     ('Rescue T1 and T2; T2 is top priority.', False),
+    ('Save T2, T3 and T1. T1 is less urgent. No order is required.', False),
+    ('Rescue in this order: T3, T1, T2.', True),
     ('check T3 and T4 together then T1', True),
     ('t2 -> t1 -> t5', True),
     ('T2 waits for T1.', True),
     ('先救 T2，然后救 T1。', True),
-], ids=['priority only', 'top priority', 'then', 'arrow', 'waits for', 'chinese'])
+], ids=['priority only', 'top priority', 'no order', 'in this order', 'then', 'arrow',
+        'waits for', 'chinese'])
 def test_order_words(instruction, expected):
     assert has_order_words(instruction) is expected
 

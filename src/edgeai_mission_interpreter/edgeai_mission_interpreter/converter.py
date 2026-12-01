@@ -80,7 +80,8 @@ INTERMEDIATE_CODES = (12, 13)
 ORDER_WORDS = re.compile(
     r'\b(?:first|1st|then|next|after|afterwards?|before|b4|finally|last|lastly|once|until|'
     r'wait(?:s|ing)?\s+(?:for|on|until)|follow(?:s|ed|ing)?|preced\w*|prior|ahead|'
-    r'sequen\w*|order(?:ed)?|in\s+turn|start(?:ing)?\s+with|begin(?:ning)?\s+with|'
+    r'sequen\w*|in\s+(?:this|that|the\s+(?:following|given|listed|same))\s+order|'
+    r'in\s+turn|start(?:ing)?\s+with|begin(?:ning)?\s+with|'
     r'end(?:ing)?\s+with|finish(?:ing)?\s+(?:on|with)|as\s+soon\s+as|when|later|into|chain\w*|'
     r'subsequent\w*|earlier|second|third)\b|->|=>|→|>|先|然后|之后|以后|再|最后|接着|等', re.I)
 # A skip or cancel that leaves the targets after it out of the mission, e.g. "except T5",
@@ -248,13 +249,10 @@ def convert(value: Mapping[str, Any], instruction: str,
     if set(value) != ACCEPTED_KEYS:
         raise ConversionError(f'an accepted answer needs exactly {sorted(ACCEPTED_KEYS)}')
     notes: list[str] = []
-    groups = value['groups']
-    if (not has_order_words(instruction) and isinstance(groups, list)
-            and any(isinstance(g, Mapping) and g.get('after') for g in groups)):
-        value = dict(value, groups=[dict(g, after=[]) if isinstance(g, Mapping) else g
-                                    for g in groups])
-        notes.append('指令里没有表示先后的词，模型给的先后关系已去掉')
     steps = to_steps(value)
+    if not has_order_words(instruction) and any(g['after'] for g in value['groups']):
+        steps = to_steps(dict(value, groups=[dict(g, after=[]) for g in value['groups']]))
+        notes.append('指令里没有表示先后的词，模型给的先后关系已去掉')
     robots = value['named_robots']
     if not isinstance(robots, list):
         raise ConversionError('named_robots must be a list')
