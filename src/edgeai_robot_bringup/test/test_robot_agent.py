@@ -663,6 +663,16 @@ def test_rescue_straight_entry_backs_out_and_compensates_drift(harness_factory):
     h.result(handle)
 
 
+def test_rescue_already_within_tolerance_holds_without_moving(harness_factory):
+    h = harness_factory()
+    handle = h.send_rescue(0.05, 0.0, tolerance=0.08)
+    assert wait_for(lambda: holding(h), 10.0)
+    assert h.robot.nav_goals == 0 and h.robot.straight_goals == 0
+    assert h.robot.pose[:2] == pytest.approx([0.0, 0.0])
+    handle.cancel_goal_async()
+    h.result(handle)
+
+
 def test_rescue_repeats_an_alignment_turn_that_overshot(harness_factory):
     # The slot 0.5 m ahead lies 0.1 m to the left: one turn lines it up, but this turn
     # overshoots by 0.15 rad (0.075 m off at the slot). A second turn fixes it instead

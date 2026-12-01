@@ -55,6 +55,7 @@ class ScriptedRobot(MockRobotAgent):
         self.rescue_failure_state = ExecuteRescueTask.Result.TERMINAL_FAILED
         self.rescue_starts = []
         self.navigation_goals = []
+        self.rescue_goals = []
         self.yield_ends = []
         self.navigation_delay = 0.0
 
@@ -68,6 +69,7 @@ class ScriptedRobot(MockRobotAgent):
 
     def _execute_rescue(self, goal_handle):
         self.rescue_starts.append((time.monotonic(), self.robot_id))
+        self.rescue_goals.append(goal_handle.request)
         failures = self.rescue_failures.get(goal_handle.request.target_id)
         if failures:
             result = ExecuteRescueTask.Result(terminal_state=self.rescue_failure_state)
@@ -227,6 +229,11 @@ def mission_harness(tmp_path, request):
     keep = options.pop('targets', None)
     if keep:
         targets['targets'] = [t for t in targets['targets'] if t['target_id'] in keep]
+    for target in targets['targets']:
+        for zone, (x, y) in zip(target['rescue_zones'],
+                                options.get('zones', {}).get(target['target_id'], ())):
+            zone['pose']['position'].update(x=x, y=y)
+    options.pop('zones', None)
     targets_path = tmp_path / 'targets.json'
     targets_path.write_text(json.dumps(targets))
     rclpy.init(args=['--ros-args', '-p', f'frozen_targets:={targets_path}'])
@@ -406,6 +413,26 @@ def test_blocked_robot_gets_idle_peers_moved_off_its_route(mission_harness):
     yields = [e for e in map(json.loads, events.splitlines()) if e['type'] == 'YIELD']
     assert sorted(e['robot_id'] for e in yields) == sorted(m.robot_id for m in moved)
     assert {e['for_robot_id'] for e in yields} == {blocked}
+
+
+# robot_1 starts at (0.5, 0.5): 0.09 m from the zone, past the 0.08 m arrival tolerance but
+# well inside the 0.15 m zone, as after a relocalization at the Task 2B start.
+@pytest.mark.parametrize('mission_harness', [{'targets': ['T2'], 'zones': {'T2': [(0.59, 0.5)]}}],
+                         indirect=True)
+def test_robot_parked_just_past_the_arrival_tolerance_holds_in_place(mission_harness):
+    h = mission_harness
+    h.submit([('T2', [])])
+    assert wait_for(lambda: h.holding('T2'))
+    robot = h.mocks[0]
+    assert list(h.tasks['T2'].assigned_robot_ids) == ['robot_1']
+    rules = h.coordinator.mission.rules
+    assert rules.arrival < 0.09 <= rules.tolerance - mission_execution.PARKED_MARGIN_M
+    assert robot.rescue_goals[0].arrival_xy_tolerance_m == pytest.approx(
+        rules.tolerance - mission_execution.PARKED_MARGIN_M)
+    assert robot.pose[:2] == pytest.approx([0.5, 0.5])
+    h.outcome('T2')
+    h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    h.wait_released()
 
 
 def test_blocked_robot_without_a_map_moves_no_peer(mission_harness):

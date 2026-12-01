@@ -53,6 +53,10 @@ RETRY_BACKOFF_S = 5.0
 # A robot whose navigation failed within this distance of where it started could not leave
 # that spot (pinned by walls, a stand or a parked partner); it ranks last while back there.
 STUCK_RADIUS_M = 0.15
+# A stationary robot this far inside its rescue zone's edge counts as parked there and holds
+# in place: relocalization (for example at the Task 2B start) can move its estimate just past
+# the arrival tolerance, and creeping a few centimetres beside a partner gets it stopped.
+PARKED_MARGIN_M = 0.05
 PEER_NAV_ERROR = re.compile(r'\bNav2 (?:status \d+ )?error (?:104|208)\b')
 # A robot standing in a blocked robot's way without an action of its own is moved aside to
 # the nearest spot within this path length that keeps clear of that robot's route.
@@ -522,7 +526,7 @@ class MissionExecution:
         # sideways to the neighbouring zone is a tight manoeuvre and makes its partner squeeze
         # in from the other side.
         avoid = self.retry_avoid.get(target.target_id, ())
-        tolerance = self.rules.arrival
+        tolerance = self._parked_radius()
         choices = []
         for group in combinations(sorted(available), target.required):
             for robots in permutations(group):
@@ -545,6 +549,9 @@ class MissionExecution:
                 choices.append((penalty, stuck, displaced, max(distances), sum(distances),
                                 robots))
         return min(choices)[5] if choices else None
+
+    def _parked_radius(self):
+        return max(self.rules.arrival, self.rules.tolerance - PARKED_MARGIN_M)
 
     def _stuck(self, rid, robot):
         return any(math.dist((robot.x, robot.y), spot) <= STUCK_RADIUS_M
@@ -605,7 +612,7 @@ class MissionExecution:
             robot = robots[rid]
             slot = assignment.target.slots[ids.index(rid)]
             here = (robot.x, robot.y)
-            return (math.dist(here, slot[:2]) > self.rules.arrival,
+            return (math.dist(here, slot[:2]) > self._parked_radius(),
                     sum(self._near_route(robot, slot, robots[p]) for p in ids if p != rid),
                     -cost(here, slot[:2]), rid)
 
@@ -832,11 +839,15 @@ class MissionExecution:
 
     def _dispatch(self, assignment, index, rid, stop_pose):
         task = assignment.task
+        robot = self.node.robots[rid]
+        stop = (stop_pose.pose.position.x, stop_pose.pose.position.y)
+        arrival = self.rules.arrival
+        if robot.stationary() and math.dist((robot.x, robot.y), stop) <= self._parked_radius():
+            arrival = self._parked_radius()
         goal = ExecuteRescueTask.Goal(
             run_id=task.run_id, map_id=task.map_id, map_revision=task.map_revision,
             task_id=task.task_id, target_id=task.target_id, target_type=task.task_type,
-            rescue_zone_index=index, rescue_pose=stop_pose,
-            arrival_xy_tolerance_m=self.rules.arrival)
+            rescue_zone_index=index, rescue_pose=stop_pose, arrival_xy_tolerance_m=arrival)
         client = self.node.action_clients[(rid, 'rescue')]
         future = client.send_goal_async(goal, goal_uuid=UUID(uuid=assignment.goals[rid].uuid))
         future.add_done_callback(

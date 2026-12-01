@@ -167,6 +167,7 @@ def test_robot_that_could_not_leave_its_spot_ranks_last(config):
         last_grid=None, valid_parking={}, retry_avoid={}, stuck_spots={},
         rules=SimpleNamespace(tolerance=0.15, arrival=0.075))
     execution._stuck = lambda rid, robot: MissionExecution._stuck(execution, rid, robot)
+    execution._parked_radius = lambda: MissionExecution._parked_radius(execution)
 
     def choose():
         return MissionExecution._choose(execution, target, dict(robots), [], 1.0)

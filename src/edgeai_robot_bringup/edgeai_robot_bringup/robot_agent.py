@@ -1044,7 +1044,9 @@ class RobotAgent(Node):
         """Navigate until within the arrival tolerance; position only (rule 3.3)."""
         start = self._goal_start()
         self._update_pose()
-        if self.pose is not None and self._distance_to(target) > tolerance:
+        if self.pose is not None and self._distance_to(target) <= tolerance:
+            return 0            # already parked there: hold without moving
+        if self.pose is not None:
             aim = target
             for retry in range(self.straight_retries + 1):
                 # Each entry gets the whole time budget: a back-out and re-entry takes
