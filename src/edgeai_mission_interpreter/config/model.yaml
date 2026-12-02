@@ -7,8 +7,9 @@
 # rule：只用规则；model：只用模型（单独评测模型用）；stacked：规则先答，规则拒绝的交模型。
 mode: stacked
 
-# Yueer 2026-11-22 拍板：用 B，保留切到 A 的配置。
-model: B
+# Yueer 2026-11-22 拍板用 B；2026-12-02 冻结改用 C（14B），EDGEAI_MODEL=B 切回 7B。
+# 14B 要放 GPU（n_gpu_layers 99）；笔记本 CPU 上用 B。
+model: C
 
 models:
   B:
@@ -19,7 +20,7 @@ models:
     sha256:
       - dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db
       - 539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a
-  # 卡 05d 在 L4 上和 B 对比用；官方 GGUF 分三片，sha256 取自 Hugging Face 文件列表。
+  # 卡 05d 在 L4 上和 B 对比后选定；官方 GGUF 分三片，sha256 取自 Hugging Face 文件列表。
   C:
     name: qwen2.5-14b-instruct-q4_k_m
     files:

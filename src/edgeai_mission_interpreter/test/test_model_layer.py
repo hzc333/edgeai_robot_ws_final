@@ -212,13 +212,15 @@ def test_prompt_is_english_and_carries_the_active_policy(policy):
     assert '{{' not in text
 
 
-def test_default_config_is_stacked_with_b_and_keeps_a_and_c(monkeypatch):
+def test_default_config_is_stacked_with_c_and_keeps_a_and_b(monkeypatch):
     for var in ('EDGEAI_MODEL_MODE', 'EDGEAI_MODEL', 'EDGEAI_N_GPU_LAYERS'):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
-    assert config.mode == 'stacked' and config.model == 'B'
+    assert config.mode == 'stacked' and config.model == 'C'
     assert set(config.models) == {'A', 'B', 'C'}
     assert config.backend() == 'CPU'
+    monkeypatch.setenv('EDGEAI_MODEL', 'B')
+    assert M.load_config().spec.name.startswith('qwen2.5-7b')
 
 
 def test_environment_switches_backend_and_model(monkeypatch):

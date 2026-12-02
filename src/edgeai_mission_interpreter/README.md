@@ -1,6 +1,6 @@
 # edgeai_mission_interpreter
 
-Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`MissionStep` 的五项）。**规则基线先答**；规则遇到未理解的约束词时才交给**本地模型**（llama.cpp 跑的 Qwen2.5，默认 7B）；规则识别出的问题直接返回，两边给出的计划都过验证器。模型层见下面「本地模型」一节。
+Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`MissionStep` 的五项）。**规则基线先答**；规则遇到未理解的约束词时才交给**本地模型**（llama.cpp 跑的 Qwen2.5，默认 14B，`EDGEAI_MODEL=B` 切回 7B）；规则识别出的问题直接返回，两边给出的计划都过验证器。模型层见下面「本地模型」一节。
 
 `mission_interpreter` ROS 节点提供异步提交服务 `/edge/submit_mission`；验证由独立的验证器执行。
 本地启动和验收见仓库 `docs/task2b_local_ros2.md`。
@@ -179,11 +179,11 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 "$EDGEAI_PYTHON" -m edgeai_mission_interpreter.model_server
 ```
 
-启动日志先显示 B 的 `sha256 ok for 2 file(s)`，然后显示 `backend CPU`。L4 使用 CUDA 版可执行文件和 `EDGEAI_N_GPU_LAYERS=99`，核对服务端日志的 `offloaded 29/29 layers`。切模型用 `EDGEAI_MODEL=A`、`B` 或 `C`（14B，卡 05d 对比用），切提示词版本用 `EDGEAI_PROMPT_VERSION`，切模式用 `EDGEAI_MODEL_MODE=rule`、`model` 或 `stacked`。服务端和客户端用同一组设置，切模型或后端后重启服务。纯规则模式可直接运行客户端。线程数可用 `EDGEAI_MODEL_THREADS` 设置，单条超时由 `config/model.yaml` 的 `timeout_s` 控制。
+启动日志先显示 B 的 `sha256 ok for 2 file(s)`，然后显示 `backend CPU`。L4 使用 CUDA 版可执行文件和 `EDGEAI_N_GPU_LAYERS=99`，核对服务端日志的 `offloaded 29/29 layers`。配置默认模型是 C（14B，卡 05d 冻结时选定），要放 GPU；笔记本 CPU 上像上例一样设 `EDGEAI_MODEL=B`。切模型用 `EDGEAI_MODEL=A`、`B` 或 `C`，切提示词版本用 `EDGEAI_PROMPT_VERSION`，切模式用 `EDGEAI_MODEL_MODE=rule`、`model` 或 `stacked`。服务端和客户端用同一组设置，切模型或后端后重启服务。纯规则模式可直接运行客户端。线程数可用 `EDGEAI_MODEL_THREADS` 设置，单条超时由 `config/model.yaml` 的 `timeout_s` 控制。
 
 ### 冻结预测命令
 
-在 Linux 上从源码运行。以下命令自动启动和关闭服务，只需提供一个 v1 YAML 用例文件和一个尚不存在的输出文件。它固定用提示词 en-v5、叠加模式和真实验证器，保留输入顺序并开启提示词缓存。模型和后端默认是 B、CPU 8 线程；在 GPU 上用 `EDGEAI_MODEL`、`EDGEAI_N_GPU_LAYERS=99` 和 CUDA 版 `EDGEAI_LLAMA_SERVER` 指定，所用参数写进输出旁边的 `.meta.json`。卡 05d 冻结时用的命令见报告 05d。需要 Bash、unshare（允许用户和网络命名空间）、ip、curl 和上述 Python 环境。
+在 Linux 上从源码运行。以下命令自动启动和关闭服务，只需提供一个 v1 YAML 用例文件和一个尚不存在的输出文件。它固定用提示词 en-v5、叠加模式和真实验证器，保留输入顺序并开启提示词缓存。模型默认是 C（14B），后端默认是 CPU 8 线程；在 GPU 上用 `EDGEAI_N_GPU_LAYERS=99` 和 CUDA 版 `EDGEAI_LLAMA_SERVER` 指定，在 CPU 上用 `EDGEAI_MODEL=B` 切回 7B，所用参数写进输出旁边的 `.meta.json`。卡 05d 冻结时用的命令见报告 05d。需要 Bash、unshare（允许用户和网络命名空间）、ip、curl 和上述 Python 环境。
 
 ```bash
 ~/edgeai_ws_card05b/src/edgeai_mission_interpreter/scripts/predict_frozen.sh CASES.yaml PREDICTIONS.jsonl

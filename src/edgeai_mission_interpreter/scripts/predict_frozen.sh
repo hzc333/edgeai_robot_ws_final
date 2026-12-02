@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Frozen scoring entry point (card 05b, prompt en-v5 since card 05d). Starts a fresh server for
-# each case file. Model and GPU layers come from EDGEAI_MODEL / EDGEAI_N_GPU_LAYERS (default B on
-# the CPU); everything else is fixed here.
+# each case file. Model and GPU layers come from EDGEAI_MODEL / EDGEAI_N_GPU_LAYERS (default C, the
+# 14B, with 0 GPU layers: set EDGEAI_N_GPU_LAYERS=99 on the GPU, or EDGEAI_MODEL=B for the 7B on a
+# CPU); everything else is fixed here.
 set -euo pipefail
 flags=()
 if [[ ${1:-} == --scoring-window ]]; then
@@ -19,7 +20,7 @@ if [[ -e $output || -L $output ]]; then
     exit 2
 fi
 pkg=$(cd -- "$(dirname -- "$0")/.." && pwd)
-export EDGEAI_MODEL=${EDGEAI_MODEL:-B} EDGEAI_N_GPU_LAYERS=${EDGEAI_N_GPU_LAYERS:-0}
+export EDGEAI_MODEL=${EDGEAI_MODEL:-C} EDGEAI_N_GPU_LAYERS=${EDGEAI_N_GPU_LAYERS:-0}
 export EDGEAI_MODEL_MODE=stacked EDGEAI_PROMPT_VERSION=en-v5
 export EDGEAI_MODEL_THREADS=8 EDGEAI_CACHE_PROMPT=true PYTHONDONTWRITEBYTECODE=1
 export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
