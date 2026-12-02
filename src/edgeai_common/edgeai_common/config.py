@@ -41,6 +41,10 @@ import yaml
 
 RUN_MODES = ('development', 'rehearsal', 'competition')
 CONFIG_DIR_ENV = 'EDGEAI_CONFIG_DIR'
+# A practice arena's marker ID table (tools/generate_practice_arena.py id_mapping.yaml).
+# It replaces the development aruco.id_mapping only, so official values still win and
+# competition runs never use it.
+DEVELOPMENT_ID_MAPPING_ENV = 'EDGEAI_DEVELOPMENT_ID_MAPPING'
 PARAMETERS_FILE = 'competition_parameters.yaml'
 RUNTIME_FILE = 'interface_runtime.yaml'
 
@@ -191,6 +195,10 @@ def resolve_parameters(run_mode: str,
     document = load_yaml(path)
     official = document.get('official') or {}
     development = document.get('development') or {}
+    if os.environ.get(DEVELOPMENT_ID_MAPPING_ENV):
+        development = copy.deepcopy(development)
+        development.setdefault('aruco', {})['id_mapping'] = load_yaml(
+            Path(os.environ[DEVELOPMENT_ID_MAPPING_ENV]))
     required = (document.get('run_modes') or {}).get('required_for_motion') or []
 
     fallbacks: list[str] = []

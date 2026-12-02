@@ -264,6 +264,8 @@ pixi run practice --arena runs/practice-arenas/seed-7    # 无界面跑 Task 1 �
 pixi run practice --arena runs/practice-arenas/seed-7 --gui
 ```
 
+目标默认用 `config/competition_parameters.yaml` 里 development 的 `aruco.id_mapping`（中期的 S1、C1）。`--targets` 换成别的目标，标记 ID 按给出的顺序编为 1、2、…，例如规则书 3.2 和 6.8 的示例目标：`--targets T1:normal,T2:normal,T3:normal,TC1:cooperative`。每个场地目录里都写一份 `id_mapping.yaml`（这个场地的标记 ID 表），`rehearse_frozen_rescue.py` 用它代替 development 的表。
+
 生成的目录里有 `arena.sdf`（Gazebo 场地）、`ground_truth.json`（墙、障碍物和标记的真实位姿，**只用于打分**，机器人永远不读它）和 `truth_map.pgm/.yaml`（真实几何的占据栅格）。标记 ID 取自 `config/competition_parameters.yaml` 中开发用的 `aruco.id_mapping`；`--distractors N` 另加 N 个不在映射里的标记，它们不应成为目标。
 
 `practice` 只跑 Task 1，冻结地图和目标列表后就结束（救援配置只适用于中期场地），然后运行 `tools/score_task1.py` 打分，结果写到 `runs/practice/<run_id>.task1_score.json`：

@@ -23,7 +23,9 @@ import subprocess
 import sys
 import time
 
-from edgeai_common.config import load_runtime_contract, resolve_parameters
+from edgeai_common.config import (
+    DEVELOPMENT_ID_MAPPING_ENV, load_runtime_contract, resolve_parameters,
+)
 from edgeai_common.qos import qos_from_contract
 from edgeai_rescue_coordinator.ros_support import to_dict
 from edgeai_robot_interfaces.msg import (
@@ -55,6 +57,12 @@ class Rehearsal:
         self.intakes = {}
         self.missing_targets = []
         self.failed_task2a_targets = []
+        # The arena's marker ID table replaces the development one for every process.
+        table = options.arena / 'id_mapping.yaml'
+        if table.is_file():
+            os.environ[DEVELOPMENT_ID_MAPPING_ENV] = str(table)
+        else:
+            os.environ.pop(DEVELOPMENT_ID_MAPPING_ENV, None)
         self.contract = load_runtime_contract()
         os.environ['GZ_PARTITION'] = 'edgeai-' + self.run_id
         os.environ['ROS_DOMAIN_ID'] = str(options.domain)
@@ -201,14 +209,20 @@ class Rehearsal:
         self.wait(lambda: self.rescue_status().get('status') == 'WAITING_FOR_MISSION',
                   30, 'allocator not ready for Task 2B')
         response = self.call(self.submit, SubmitMission.Request(
-            run_id=self.run_id, original_instruction='Rescue all targets.'))
+            run_id=self.run_id, original_instruction=self.options.instruction))
         if not response.accepted:
             raise RuntimeError(f'mission intake rejected: {response.message}')
         mid = response.mission_id
-        self.wait(lambda: mid in self.intakes, 15, 'missing mission intake result')
-        if self.intakes[mid].outcome != MissionIntakeResult.OUTCOME_ACCEPTED:
-            raise RuntimeError(f'mission rejected: {to_dict(self.intakes[mid])}')
-        self.say('Task 2B started', mission_id=mid)
+        self.wait(lambda: mid in self.intakes, self.options.intake_timeout,
+                  'missing mission intake result')
+        intake = self.intakes[mid]
+        if intake.outcome != MissionIntakeResult.OUTCOME_ACCEPTED:
+            raise RuntimeError(f'mission rejected: {to_dict(intake)}')
+        steps = {s.step_id: s for s in intake.candidate_plan.steps}
+        planned = {s.target_id for s in steps.values()}
+        self.say('Task 2B started', mission_id=mid, model=intake.model_name,
+                 plan={i: {'target_id': s.target_id, 'priority': s.priority,
+                           'after': list(s.predecessor_step_ids)} for i, s in steps.items()})
 
         def terminal():
             s = self.samples.get('mission')
@@ -217,13 +231,18 @@ class Rehearsal:
 
         self.wait(terminal, self.options.rescue_timeout, 'Task 2B did not reach a terminal state')
         if (self.samples['mission'].state != MissionExecutionState.STATE_COMPLETED
-                or self.completed(RescueEvent.STAGE_TASK2B) != targets):
+                or self.completed(RescueEvent.STAGE_TASK2B) != planned):
             raise RuntimeError(f'Task 2B did not complete: {to_dict(self.samples["mission"])}')
+        order = self.order_violations(mid, steps)
+        if order:
+            raise RuntimeError(f'Task 2B steps started before their predecessors: {order}')
         self.wait(lambda: all(self.ready(r) and not self.samples[r].active_task_id
                               for r in self.robots), 20, 'robots did not release rescue actions')
         self.phase(CompetitionState.PHASE_FINISHED)
         result = {'audit': audit(self.directory, ROOT / 'schemas', require_finished=True),
-                  'mission_id': mid, 'targets': sorted(targets)}
+                  'mission_id': mid, 'targets': sorted(targets),
+                  'instruction': self.options.instruction, 'model': intake.model_name,
+                  'planned_targets': sorted(planned)}
         if self.failed_task2a_targets:
             result['error'] = 'Task 2A did not complete all frozen targets; Task 2B completed'
         return result
@@ -231,6 +250,23 @@ class Rehearsal:
     def completed(self, stage):
         return {e.target_id for e in self.events
                 if e.scoring_stage == stage and e.event_type == RescueEvent.EVENT_COMPLETED}
+
+    def order_violations(self, mission_id, steps):
+        """Return the steps assigned before every predecessor completed (event stamps)."""
+        def stamp(event):
+            return event.header.stamp.sec + event.header.stamp.nanosec * 1e-9
+        events = [e for e in self.events if e.mission_id == mission_id
+                  and e.scoring_stage == RescueEvent.STAGE_TASK2B]
+        completed = {e.step_id: stamp(e) for e in events
+                     if e.event_type == RescueEvent.EVENT_COMPLETED}
+        violations = []
+        for step_id, step in steps.items():
+            started = [stamp(e) for e in events if e.step_id == step_id and e.event_type in (
+                RescueEvent.EVENT_ASSIGNED, RescueEvent.EVENT_NAVIGATION_STARTED)]
+            for before in step.predecessor_step_ids:
+                if not started or before not in completed or min(started) < completed[before]:
+                    violations.append(f'{step_id} after {before}')
+        return violations
 
     def rescue_status(self):
         msg = self.samples.get('rescue')
@@ -277,6 +313,11 @@ def main():
     parser.add_argument('--domain', type=int, default=77)
     parser.add_argument('--task1-timeout', type=float, default=780)
     parser.add_argument('--rescue-timeout', type=float, default=600)
+    parser.add_argument('--instruction', default='Rescue all targets.',
+                        help='Task 2B instruction, submitted unchanged to /edge/submit_mission')
+    parser.add_argument('--intake-timeout', type=float, default=90,
+                        help='seconds to wait for the intake result (a model call on a CPU '
+                             'takes up to the interpreter timeout of 60 s)')
     harness = Rehearsal(parser.parse_args())
     try:
         try:

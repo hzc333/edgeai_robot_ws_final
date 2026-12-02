@@ -447,5 +447,19 @@ pixi run bash -c 'source install/setup.bash &&
     --arena runs/frozen-rescue-arenas/seed-7 --robots 4 --domain 78'
 ```
 
-演练报告和进程日志写入 `runs/frozen-rehearsal/`。官方几何、时限和重摆流程按组织方
+Task 2B 默认提交 `Rescue all targets.`；`--instruction` 换成别的指令，原样交给 `/edge/submit_mission`，
+验收按通过验证的计划：计划里的目标都完成，每一步在它的前置步骤都完成后才分配。规则书 6.8 的例句要用
+带 T1、T2、T3、TC1 的练习场：
+
+```bash
+pixi run practice-arena runs/practice-arenas/t4-seed-7 --seed 7 --depth 0 --obstacles 0 0 \
+  --targets T1:normal,T2:normal,T3:normal,TC1:cooperative
+pixi run bash -c 'source install/setup.bash &&
+  python src/edgeai_task_coordinator/tools/rehearse_frozen_rescue.py \
+    --arena runs/practice-arenas/t4-seed-7 --domain 78 --instruction "First rescue T2. After T2 is completed, rescue T1 and T3. Finally, after both T1 and T3 are completed, use two robots to cooperatively rescue TC1."'
+```
+
+场地目录里有 `id_mapping.yaml` 时，脚本设 `EDGEAI_DEVELOPMENT_ID_MAPPING` 指向它，系统各节点用这张表代替
+development 的 `aruco.id_mapping`（official 的值仍然优先，competition 模式不受影响）。
+等解释结果默认 90 s（`--intake-timeout`），够 CPU 上一次模型调用。演练报告和进程日志写入 `runs/frozen-rehearsal/`。官方几何、时限和重摆流程按组织方
 确认后的参数及队伍联调方案执行。

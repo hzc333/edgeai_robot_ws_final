@@ -30,11 +30,19 @@ Output directory:
   arena.sdf           Gazebo world (task1.launch.py scenario:=midterm world:=...)
   ground_truth.json   walls, obstacles and marker poses, for scoring only
                       (tools/score_task1.py); never an input to the robots
+  id_mapping.yaml     the arena's marker ID table, the part of the setup the organizers
+                      announce in advance (aruco.id_mapping)
   truth_map.pgm/.yaml occupancy of the true geometry at the LiDAR height
 
     python tools/generate_practice_arena.py --seed 7 runs/practice-arenas/seed-7
 
 Markers use the IDs of the development aruco.id_mapping (config/competition_parameters.yaml);
+--targets replaces them with other targets, numbered 1, 2, ... in the given order, e.g. the
+rulebook's example targets for Task 2B instructions:
+
+    python tools/generate_practice_arena.py --seed 7 \
+        --targets T1:normal,T2:normal,T3:normal,TC1:cooperative runs/practice-arenas/t4-seed-7
+
 --distractors adds markers with IDs outside the mapping, which must never become targets.
 """
 
@@ -321,10 +329,27 @@ def load_handover_spots():
             if name.startswith('handover_')]
 
 
-def load_markers(distractors):
+def parse_targets(text):
+    """'T1:normal,TC1:cooperative' -> id_mapping {1: {target_id, type}, 2: ...}."""
+    mapping = {}
+    for index, item in enumerate(text.split(','), start=1):
+        target_id, _, kind = item.strip().partition(':')
+        if not target_id or kind not in ('normal', 'cooperative'):
+            raise argparse.ArgumentTypeError(f'expected ID:normal or ID:cooperative, got {item!r}')
+        if any(e['target_id'] == target_id for e in mapping.values()):
+            raise argparse.ArgumentTypeError(f'duplicate target {target_id}')
+        mapping[index] = {'target_id': target_id, 'type': kind}
+    return mapping
+
+
+def development_mapping():
+    """Development aruco.id_mapping from config/competition_parameters.yaml."""
     parameters = yaml.safe_load(
         (REPOSITORY / 'config/competition_parameters.yaml').read_text())
-    mapping = parameters['development']['aruco']['id_mapping']
+    return parameters['development']['aruco']['id_mapping']
+
+
+def load_markers(distractors, mapping):
     markers = [(entry['target_id'], int(marker_id), entry['target_id'], entry['type'])
                for marker_id, entry in sorted(mapping.items())]
     spare = [i for i in range(10, 50) if i not in mapping]
@@ -447,9 +472,14 @@ def write_truth_map(output, boxes, markers):
     }, sort_keys=False))
 
 
-def generate(output, seed, distractors=0, obstacles=(1, 3), depth=2):
-    boxes, markers, starts = layout(seed, load_markers(distractors), obstacles, depth)
+def generate(output, seed, distractors=0, obstacles=(1, 3), depth=2, mapping=None):
+    mapping = mapping or development_mapping()
+    boxes, markers, starts = layout(seed, load_markers(distractors, mapping), obstacles, depth)
     output.mkdir(parents=True, exist_ok=True)
+    (output / 'id_mapping.yaml').write_text(
+        '# Marker ID table of this arena (aruco.id_mapping); tools that run the system on\n'
+        '# the arena use it in place of the development table.\n'
+        + yaml.safe_dump({int(k): dict(v) for k, v in mapping.items()}, sort_keys=True))
     write_world(output / 'arena.sdf', boxes, markers)
     write_truth_map(output, boxes, markers)
     truth = {
@@ -474,6 +504,10 @@ def main():
     parser.add_argument('--seed', type=int, default=None, help='default: random')
     parser.add_argument('--distractors', type=int, default=0,
                         help='extra markers with IDs outside the id_mapping')
+    parser.add_argument('--targets', type=parse_targets, default=None,
+                        metavar='ID:TYPE,...',
+                        help='targets instead of the development aruco.id_mapping, marker IDs '
+                             '1, 2, ... in this order (TYPE normal or cooperative)')
     parser.add_argument('--obstacles', type=int, nargs=2, default=(1, 3),
                         metavar=('MIN', 'MAX'), help='number of free obstacles')
     parser.add_argument('--depth', type=int, default=2,
@@ -481,7 +515,8 @@ def main():
     options = parser.parse_args()
     seed = options.seed if options.seed is not None else random.SystemRandom().randrange(10**6)
     output = options.output or Path('runs/practice-arenas') / f'seed-{seed}'
-    truth = generate(output, seed, options.distractors, tuple(options.obstacles), options.depth)
+    truth = generate(output, seed, options.distractors, tuple(options.obstacles), options.depth,
+                     options.targets)
     walls = sum(b['kind'] == 'wall' for b in truth['boxes']) - 4
     obstacles = sum(b['kind'] == 'obstacle' for b in truth['boxes'])
     print(f'seed {seed}: {walls} interior wall pieces, {obstacles} obstacles, markers '

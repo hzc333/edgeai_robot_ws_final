@@ -82,6 +82,23 @@ def test_development_allows_missing_required_values(tmp_path):
         resolve_parameters('rehearsal', tmp_path)
 
 
+def test_arena_id_mapping_replaces_only_the_development_table(tmp_path, monkeypatch):
+    table = tmp_path / 'id_mapping.yaml'
+    table.write_text(yaml.safe_dump({1: {'target_id': 'T2', 'type': 'normal'},
+                                     2: {'target_id': 'TC1', 'type': 'cooperative'}}))
+    monkeypatch.setenv('EDGEAI_DEVELOPMENT_ID_MAPPING', str(table))
+    config = _write(tmp_path, SYNTHETIC)
+    resolved = resolve_parameters('development', config)
+    assert resolved.get('aruco.id_mapping') == {1: {'target_id': 'T2', 'type': 'normal'},
+                                                2: {'target_id': 'TC1', 'type': 'cooperative'}}
+    assert resolved.get('motion.max_linear_speed_mps') == 0.15
+    official = {1: {'target_id': 'T9', 'type': 'normal'}}
+    document = dict(SYNTHETIC, official=dict(SYNTHETIC['official'],
+                                             aruco={'id_mapping': official}))
+    assert resolve_parameters('development', _write(tmp_path, document)).get(
+        'aruco.id_mapping') == official
+
+
 def test_unknown_run_mode_is_rejected(tmp_path):
     with pytest.raises(ConfigurationError):
         resolve_parameters('race', _write(tmp_path, SYNTHETIC))

@@ -168,6 +168,10 @@ def main():
     if options.arena:
         options.arena = options.arena.resolve()
         truth = json.loads((options.arena / 'ground_truth.json').read_text())
+        # The arena's marker ID table replaces the development aruco.id_mapping
+        # (edgeai_common.config); older arenas have none and use the development table.
+        if (options.arena / 'id_mapping.yaml').is_file():
+            os.environ['EDGEAI_DEVELOPMENT_ID_MAPPING'] = str(options.arena / 'id_mapping.yaml')
     options.runs_root = options.runs_root or ('runs/practice' if options.arena
                                               else 'runs/midterm-rehearsal')
     os.environ['ROS_DOMAIN_ID'] = str(options.domain)
