@@ -163,6 +163,22 @@ def test_one_target_picked_by_type_is_not_guessed(policy):
     assert named.ok and relations(named.steps) == {'TC1': ['T2'], 'T2': []}
 
 
+@pytest.mark.parametrize('instruction,relations_', [
+    ('Rescue T1 first, then the cooperative targets.',
+     {'T1': [], 'TC1': ['T1'], 'TC2': ['T1']}),
+    ('Rescue T1 first, then the other cooperative targets.',
+     {'T1': [], 'TC1': ['T1'], 'TC2': ['T1']}),
+    ('Rescue TC1 and TC2, the cooperative targets, after T1.',
+     {'TC1': ['T1'], 'TC2': ['T1'], 'T1': []}),
+], ids=['the type', 'the other type', 'named alongside'])
+def test_the_targets_of_a_type_are_all_of_them(policy, instruction, relations_):
+    # Card 05e: without "all", the cooperative targets were dropped from the plan.
+    result = interpret(instruction, LARGE, policy)
+    assert result.ok and relations(result.steps) == relations_
+    without_list = interpret('Rescue T1 first, then the cooperative targets.', None, policy)
+    assert not without_list.ok and not without_list.steps
+
+
 def test_no_priority_is_invented(policy):
     result = interpret('救援 T1 和 T2,谁先谁后都行,没有优先级偏好。', DEFAULT_REGISTRY, policy)
     assert [s['priority'] for s in result.steps] == [0, 0]

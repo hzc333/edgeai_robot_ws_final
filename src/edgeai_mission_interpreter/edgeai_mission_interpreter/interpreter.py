@@ -136,6 +136,10 @@ _VAGUE = re.compile(
 _SINGULAR_TYPE = re.compile(
     r'\b(?:the|a|an|one)\s+(?:other\s+)?(cooperative|co-?op|normal)\s+(?:target|one)\b(?!s)',
     re.I)
+# "the cooperative targets" without "all": every target of that type, read as "all the ..."
+# when the instruction names none of that type itself (card 05e).
+_PLURAL_TYPE = re.compile(
+    r'(?<!all )(?<!every )\bthe\s+(?:other\s+)?(cooperative|normal)\s+targets\b', re.I)
 # Texting shorthand for "before" (card 05e: "tc1 b4 tc2").
 _B4 = re.compile(r'\bb4\b', re.I)
 # A step the rule made wait for itself although the instruction never says so: the rule
@@ -996,10 +1000,10 @@ def interpret(instruction: str, registry: Mapping[str, str] | None = None,
         return _fail(CODE_INSTRUCTION_AMBIGUOUS, '指令含条件或备选，计划格式表达不了')
     if _VAGUE.search(text):
         return _fail(CODE_INSTRUCTION_AMBIGUOUS, '指令没有明确指出目标')
+    written = {'T' + t.group(1).upper() + t.group(2) for t in _TARGET.finditer(text)}
     m = _SINGULAR_TYPE.search(text)
     if m:
         kind = COOPERATIVE if m.group(1).lower().startswith('co') else NORMAL
-        written = {'T' + t.group(1).upper() + t.group(2) for t in _TARGET.finditer(text)}
         if not any(registry.get(t) == kind for t in written):
             # One target of a type with several to choose from is as vague as "the target";
             # with one or none known, the rule cannot resolve it either, so it does not guess.
@@ -1007,6 +1011,11 @@ def interpret(instruction: str, registry: Mapping[str, str] | None = None,
                 return _fail(CODE_INSTRUCTION_AMBIGUOUS, '指令没有明确指出目标')
             return _fail(CODE_INSTRUCTION_AMBIGUOUS,
                          f'指令里的「{m.group(0)}」没有被任何规则用上，不猜')
+
+    def every_of_type(m: re.Match) -> str:
+        kind = m.group(1).lower()
+        return m.group(0) if any(registry.get(t) == kind for t in written) else 'all ' + m.group(0)
+    text = _PLURAL_TYPE.sub(every_of_type, text)
 
     if _NAMED_ROBOT.search(text):
         if policy.named_robot == 'reject':
