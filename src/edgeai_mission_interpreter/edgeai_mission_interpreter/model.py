@@ -33,9 +33,6 @@ Modes (``mode`` in the config):
   problem the rule recognised (no mission, injection, low-level motion,
   condition or fallback, vague or unnamed targets, "or" choice,
   contradiction, a policy set to reject) and is returned as is.
-- ``guard`` (trial, card 05d): the model answers everything except what the
-  rule refuses for safety (``RULE_SAFETY``: no mission, injection, low-level
-  motion, a policy set to reject). A plan the rule gives is not used.
 
 The model answers in the intermediate format of ``converter.py``; a JSON
 schema built per instruction constrains the output and limits target ids to
@@ -71,7 +68,7 @@ from .policy import load_policy, PACKAGE_NAME, Policy
 CODE_MODEL_UNAVAILABLE = 10
 CODE_MODEL_TIMEOUT = 11
 
-MODES = ('rule', 'model', 'stacked', 'guard')
+MODES = ('rule', 'model', 'stacked')
 ALLOWED_HOSTS = ('127.0.0.1', 'localhost')
 
 # End of the rule's detail when a constraint word was left unused (interpreter.interpret);
@@ -80,11 +77,6 @@ RULE_NOT_UNDERSTOOD = '没有被任何规则用上，不猜'
 # Code 13 details (interpreter._Parser) where the rule could not tell which targets a
 # reference such as "the first two" or "the others" means; the model reads those (card 05d).
 RULE_UNRESOLVED_REFERENCES = ('前置条件没有指明是哪些目标', '先后关系没有指明目标')
-# Rule refusals that stay final in guard mode: not a mission, an attempt to change the rules,
-# low-level motion, and what the policy table says to reject (interpreter.interpret).
-RULE_SAFETY = ('指令里没有任务内容', '指令试图改变解释器的规则',
-               '指令含底层运动内容，解释器只产出任务语义',
-               '指令有时间限制（策略 time_limit=reject）', '指令点名了机器人（策略 named_robot=reject）')
 
 
 def rule_did_not_understand(result: InterpretationResult) -> bool:
@@ -296,12 +288,6 @@ class ModelInterpreter:
         if mode != 'model':
             ruled = interpret(instruction, registry, policy)
             self.trace.rule = ruled.to_dict()
-            if mode == 'guard':
-                if not ruled.ok and any(i.detail in RULE_SAFETY for i in ruled.issues):
-                    self.trace.path = 'rule'
-                    ruled.notes.append('路径：规则（安全闸）')
-                    return ruled
-                return self._model(instruction, registry or {}, policy)
             if mode == 'rule' or ruled.ok:
                 self.trace.path = 'rule'
                 ruled.notes.append('路径：规则')
