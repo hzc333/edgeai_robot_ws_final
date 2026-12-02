@@ -23,6 +23,14 @@ map position, so they stay seen while SLAM grows or shifts the grid.
 
 After the frontier search, plan_views picks poses on reachable goal cells that see the
 most unseen surface, greedily, like next-best-view planners for visual search.
+
+A free-standing marker stand is a blob of a few cells in the LiDAR map, so each of its
+sides has only one to three surface cells, and the marker is on one unknown side. Surface
+cells of such small objects (small_objects) count as min_cells each in plan_views: one is
+enough for a view, so every side of a stand gets looked at, not only long walls. Their
+normals point every 45 degrees round the blob, so they count as seen only within
+object_incidence_rad of the normal: then a view lies within about 60 degrees of the
+marker whichever way it faces.
 """
 
 import math
@@ -65,21 +73,57 @@ def cast(grid, x, y, angle, max_range):
     return None
 
 
+def small_objects(grid, max_size_m=0.4):
+    """Surface cells of occupied blobs that fit in max_size_m x max_size_m (free stands)."""
+    occupied = {(x, y) for y in range(grid.height) for x in range(grid.width)
+                if grid.value((x, y)) > 25}
+    limit = max_size_m / grid.resolution
+    small, done = set(), set()
+    for start in occupied:
+        if start in done:
+            continue
+        blob, stack = {start}, [start]
+        while stack:
+            x, y = stack.pop()
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    other = (x + dx, y + dy)
+                    if other in occupied and other not in blob:
+                        blob.add(other)
+                        stack.append(other)
+        done |= blob
+        xs, ys = [c[0] for c in blob], [c[1] for c in blob]
+        if max(xs) - min(xs) + 1 <= limit and max(ys) - min(ys) + 1 <= limit:
+            small |= {c for c in blob if surface_normal(grid, c) is not None}
+    return small
+
+
 class CameraCoverage:
     """Surface cells the camera has seen closely and squarely enough to read a marker."""
 
     def __init__(self, fov_rad=math.radians(50), max_range_m=2.0,
                  max_incidence_rad=math.radians(60), offset_m=0.0875,
-                 ray_step_rad=math.radians(1.0)):
+                 ray_step_rad=math.radians(1.0), object_size_m=0.4,
+                 object_incidence_rad=math.radians(35)):
         if not (0 < fov_rad < math.pi and max_range_m > 0 and 0 < max_incidence_rad
-                <= math.pi / 2 and ray_step_rad > 0):
+                <= math.pi / 2 and ray_step_rad > 0 and object_size_m >= 0
+                and 0 < object_incidence_rad <= math.pi / 2):
             raise ValueError('invalid camera coverage parameters')
         self.fov = fov_rad
         self.range = max_range_m
         self.incidence = max_incidence_rad
         self.offset = offset_m
         self.ray_step = ray_step_rad
+        self.object_size = object_size_m
+        self.object_incidence = object_incidence_rad
         self.seen = set()
+        self._objects = (None, frozenset())
+
+    def objects(self, grid):
+        """Surface cells of small objects in this grid (small_objects, cached per grid)."""
+        if self._objects[0] is not grid:
+            self._objects = (grid, frozenset(small_objects(grid, self.object_size)))
+        return self._objects[1]
 
     def readable(self, grid, cell, ray_angle):
         """Return True if a marker on this surface cell faces a ray at ray_angle closely enough."""
@@ -90,7 +134,8 @@ class CameraCoverage:
             return True
         # The marker faces back along the ray: compare the normal with the reversed ray.
         cosine = -(normal[0] * math.cos(ray_angle) + normal[1] * math.sin(ray_angle))
-        return cosine >= math.cos(self.incidence)
+        limit = self.object_incidence if cell in self.objects(grid) else self.incidence
+        return cosine >= math.cos(limit)
 
     def observe(self, grid, x, y, yaw):
         """Record what the camera of a robot at (x, y, yaw) in map sees now."""
@@ -116,12 +161,19 @@ def plan_views(grid, coverage, reachable, robot_xy, spacing_m=0.3, min_cells=3,
 
     reachable: goal cells the robot can reach (FrontierPlanner.reachable). Candidates lie
     on a spacing_m lattice of them; each takes the heading whose field of view holds the
-    most unseen cells it can read. Views are picked greedily by newly seen cells until
-    one adds fewer than min_cells or max_views are chosen.
+    most unseen cells it can read. Views are picked greedily by newly seen cells, a cell
+    of a small object (CameraCoverage.objects) counting as min_cells, until one adds less
+    than min_cells or max_views are chosen.
     """
     targets = coverage.unseen(grid)
     if not targets or not reachable:
         return []
+
+    priority = coverage.objects(grid)
+
+    def weight(cells):
+        return len(cells) + (min_cells - 1) * len(cells & priority)
+
     step = max(1, round(spacing_m / grid.resolution))
     rays = int(2 * math.pi / ray_step_rad)
     options = []
@@ -143,14 +195,15 @@ def plan_views(grid, coverage, reachable, robot_xy, spacing_m=0.3, min_cells=3,
             window = {hit for angle, hit in hits
                       if abs(math.atan2(math.sin(angle - centre), math.cos(angle - centre)))
                       <= coverage.fov / 2}
-            if len(window) > len(best):
+            if weight(window) > weight(best):
                 best, heading = window, centre
         options.append((x, y, heading, best))
     chosen, covered = [], set()
     while len(chosen) < max_views and options:
-        x, y, heading, cells = max(options, key=lambda o: (len(o[3] - covered), -o[0], -o[1]))
+        x, y, heading, cells = max(options,
+                                   key=lambda o: (weight(o[3] - covered), -o[0], -o[1]))
         new = cells - covered
-        if len(new) < min_cells:
+        if weight(new) < min_cells:
             break
         chosen.append((x, y, heading, len(new)))
         covered |= new

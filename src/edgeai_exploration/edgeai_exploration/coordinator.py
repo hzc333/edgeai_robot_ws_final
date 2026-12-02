@@ -50,7 +50,8 @@ class ExplorationCoordinator(Node):
                             ('return_pose_id', ''), ('return_retries', 3),
                             ('camera_coverage', True), ('coverage_fov_deg', 50.0),
                             ('coverage_range_m', 2.0), ('coverage_max_views', 10),
-                            ('coverage_min_cells', 3), ('coverage_reserve_s', 90.0)]:
+                            ('coverage_min_cells', 3), ('coverage_reserve_s', 90.0),
+                            ('coverage_rounds', 4), ('coverage_spacing_m', 0.15)]:
             self.declare_parameter(name, value)
         # After the frontier search: optionally look at every marker not yet detected from
         # given viewpoints (viewpoints_file, empty by default), then drive back to the start
@@ -98,6 +99,7 @@ class ExplorationCoordinator(Node):
         self.extra_goal = None
         self.dwell_until = None
         self.home_retries = 0
+        self.coverage_rounds = 0
         control = qos_from_contract(self.contract, 'control_state')
         self.status_pub = self.create_publisher(
             ExplorationStatus, '/edge/exploration_status',
@@ -157,6 +159,7 @@ class ExplorationCoordinator(Node):
         self.extra_goal = None
         self.dwell_until = None
         self.home_retries = 0
+        self.coverage_rounds = 0
         self.coverage = CameraCoverage(
             math.radians(self.get_parameter('coverage_fov_deg').value),
             self.get_parameter('coverage_range_m').value)
@@ -284,6 +287,7 @@ class ExplorationCoordinator(Node):
                     self.extra += [('view', target_id, v['x'], v['y'], v['yaw'])
                                    for v in marker['viewpoints']]
                 self.extra += self.coverage_views()
+                self.coverage_rounds = 1
             home_id = self.get_parameter('return_pose_id').value
             if home_id:
                 home = self.resolved.require('localization.start_poses')[home_id]
@@ -308,6 +312,14 @@ class ExplorationCoordinator(Node):
                 self.get_logger().warning(
                     f'Task 1 time nearly up: skipping {len(skipped)} coverage viewpoints')
                 self.extra = [e for e in self.extra if not e[1].startswith('coverage-')]
+        # Another round once a batch is done: its views change what is still unseen, and
+        # one batch of coverage_max_views rarely faces every side of every free stand.
+        elif (0 < self.coverage_rounds < self.get_parameter('coverage_rounds').value
+              and not any(e[1].startswith('coverage-') for e in self.extra)):
+            views = self.coverage_views()
+            self.coverage_rounds = (self.coverage_rounds + 1 if views
+                                    else self.get_parameter('coverage_rounds').value)
+            self.extra = views + self.extra
         if not self.extra:
             return False
         stale = self.contract['timeouts_s']['robot_state_stale']
@@ -346,12 +358,14 @@ class ExplorationCoordinator(Node):
         _, goal_safe, distances = self.planner.reachable(self.grid, (xy.x, xy.y))
         views = plan_views(self.grid, self.coverage, goal_safe & distances.keys(),
                            (xy.x, xy.y),
+                           spacing_m=self.get_parameter('coverage_spacing_m').value,
                            min_cells=self.get_parameter('coverage_min_cells').value,
                            max_views=self.get_parameter('coverage_max_views').value)
+        round_ = self.coverage_rounds + 1
         self.get_logger().info(
-            f'camera coverage: {len(self.coverage.unseen(self.grid))} surface cells unseen; '
-            f'{len(views)} viewpoints')
-        return [('view', f'coverage-{index + 1}', x, y, yaw)
+            f'camera coverage round {round_}: {len(self.coverage.unseen(self.grid))} surface '
+            f'cells unseen; {len(views)} viewpoints')
+        return [('view', f'coverage-{round_}.{index + 1}', x, y, yaw)
                 for index, (x, y, yaw, _) in enumerate(views)]
 
     def accepted(self, future):

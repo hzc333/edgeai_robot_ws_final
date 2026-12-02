@@ -63,12 +63,13 @@ def test_failed_viewpoint_is_not_retried():
 
 
 def test_coverage_viewpoints_are_dropped_when_task1_time_runs_short():
-    view = ('view', 'coverage-1', 2.0, 2.0, 0.0)
-    parameters = {'coverage_reserve_s': 90.0}
+    view = ('view', 'coverage-1.1', 2.0, 2.0, 0.0)
+    parameters = {'coverage_reserve_s': 90.0, 'coverage_rounds': 4}
 
     def coordinator(elapsed_s):
         return SimpleNamespace(
             reason='no_reachable_frontiers', extra=[view, HOME], pending=False,
+            coverage_rounds=1, coverage_views=Mock(return_value=[]),
             goal_handle=None, dwell_until=None, detected=set(), start_ns=0,
             progress=SimpleNamespace(time_limit=600.0), robot=None, publish=Mock(),
             contract={'timeouts_s': {'robot_state_stale': 1.0}}, get_logger=Mock,
@@ -82,3 +83,31 @@ def test_coverage_viewpoints_are_dropped_when_task1_time_runs_short():
     late = coordinator(520.0)
     assert ExplorationCoordinator.after_exploration(late)
     assert late.extra == [HOME]                 # time left only for the way home
+    assert not late.coverage_views.called       # and no further coverage round
+
+
+def test_coverage_is_replanned_after_each_batch_while_time_remains():
+    view = ('view', 'coverage-2.1', 2.0, 2.0, 0.0)
+    parameters = {'coverage_reserve_s': 90.0, 'coverage_rounds': 3}
+    coordinator = SimpleNamespace(
+        reason='no_reachable_frontiers', extra=[HOME], pending=False, goal_handle=None,
+        dwell_until=None, detected=set(), start_ns=0, coverage_rounds=1,
+        coverage_views=Mock(return_value=[view]),
+        progress=SimpleNamespace(time_limit=600.0), robot=None, publish=Mock(),
+        contract={'timeouts_s': {'robot_state_stale': 1.0}}, get_logger=Mock,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(200e9))),
+        get_parameter=lambda name: SimpleNamespace(value=parameters[name]))
+    assert ExplorationCoordinator.after_exploration(coordinator)
+    assert coordinator.extra == [view, HOME] and coordinator.coverage_rounds == 2
+    ExplorationCoordinator.after_exploration(coordinator)     # the batch is not done yet
+    assert coordinator.coverage_views.call_count == 1
+    coordinator.extra = [HOME]                                # batch done: round 3
+    ExplorationCoordinator.after_exploration(coordinator)
+    assert coordinator.extra == [view, HOME] and coordinator.coverage_rounds == 3
+    coordinator.extra = [HOME]                                # coverage_rounds reached
+    ExplorationCoordinator.after_exploration(coordinator)
+    assert coordinator.extra == [HOME] and coordinator.coverage_views.call_count == 2
+    coordinator.coverage_rounds = 1                           # a round without views ends it
+    coordinator.coverage_views.return_value = []
+    ExplorationCoordinator.after_exploration(coordinator)
+    assert coordinator.extra == [HOME] and coordinator.coverage_rounds == 3

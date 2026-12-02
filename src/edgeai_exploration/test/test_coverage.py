@@ -16,7 +16,9 @@
 
 import math
 
-from edgeai_exploration.coverage import CameraCoverage, plan_views, surface_normal
+from edgeai_exploration.coverage import (
+    CameraCoverage, cell_key, plan_views, small_objects, surface_normal,
+)
 from edgeai_exploration.frontier import Grid
 import pytest
 
@@ -90,3 +92,41 @@ def test_views_look_at_the_unseen_walls():
                          y - coverage.offset * math.sin(heading), heading)
     assert seen_walls(grid, coverage) == {'west', 'east', 'south', 'north'}
     assert all(view[3] >= 3 for view in plan_views(grid, coverage, reachable, (1.0, 1.0)))
+
+
+def stand_room():
+    """Return room() with a free-standing 3 x 3 cell stand in the middle (cells 19-21)."""
+    grid = room()
+    data = list(grid.data)
+    for x in range(19, 22):
+        for y in range(19, 22):
+            data[y * grid.width + x] = 100
+    return Grid(grid.width, grid.height, 0.05, 0.0, 0.0, 0.0, tuple(data))
+
+
+def test_small_objects_are_the_free_stands_not_the_walls():
+    grid = stand_room()
+    stand = small_objects(grid)
+    assert stand and all(19 <= x <= 21 and 19 <= y <= 21 for x, y in stand)
+
+
+def test_every_side_of_a_stand_gets_a_view():
+    grid = stand_room()
+    coverage = CameraCoverage(max_range_m=2.5)
+    coverage.seen = {cell_key(grid, cell) for cell in coverage.unseen(grid)  # walls seen
+                     if not (19 <= cell[0] <= 21 and 19 <= cell[1] <= 21)}
+    reachable = {(x, y) for x in range(4, 36) for y in range(4, 36)
+                 if max(abs(x - 20), abs(y - 20)) >= 10}
+    views = plan_views(grid, coverage, reachable, (1.0, 1.0), spacing_m=0.15, min_cells=3)
+    # One or two cells per view: walls alone would stop the planner at min_cells.
+    assert views and min(view[3] for view in views) < 3
+    for x, y, heading, _ in views:
+        coverage.observe(grid, x - coverage.offset * math.cos(heading),
+                         y - coverage.offset * math.sin(heading), heading)
+    assert not coverage.unseen(grid)
+    # Whichever way a marker on the stand faces, a view looked at it within 60 degrees.
+    for facing in range(0, 360, 5):
+        assert any(math.degrees(abs(math.atan2(
+            math.sin(math.atan2(y - 1.025, x - 1.025) - math.radians(facing)),
+            math.cos(math.atan2(y - 1.025, x - 1.025) - math.radians(facing)))))
+            <= 60 for x, y, _, _ in views), facing
