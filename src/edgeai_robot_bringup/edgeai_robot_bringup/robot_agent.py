@@ -258,23 +258,43 @@ def escape_direction(points, distance=ESCAPE_M):
     return next((sign for sign in (away, -away) if straight_clear(points, sign, distance)), 0)
 
 
+def turn_zone_clear(points, shift=0.0):
+    """Return True if no point is in the turning polygon after a straight move of shift m."""
+    return not any(TURN_ZONE_REAR_X <= x - shift <= TURN_ZONE_FRONT_X
+                   and abs(y) <= TURN_ZONE_HALF_WIDTH for x, y in points)
+
+
+def spin_clear(points, shift=0.0):
+    """Return True if a turn on the spot after a straight move of shift m sweeps no point."""
+    return all(math.hypot(x - shift, y) > SPIN_CLEAR_RADIUS_M for x, y in points)
+
+
 def escape_move(points, steps=ESCAPE_STEPS_M):
     """
-    Signed straight move in metres out of a collision-monitor stop, or 0.0.
+    Signed straight move in metres out of a stop or a blocked turn, or 0.0.
 
-    The direction is escape_direction's; the length is the shortest step after which no
-    point is left in the turning polygon, so that Nav2 can turn the robot on the spot.
-    If no step empties it, the shortest step.
+    The shortest step, away from escape_direction's side first, after which neither the
+    turning polygon (collision monitor) nor the circle a turn on the spot sweeps (Nav2's
+    controller refuses such a turn) holds a point. Failing that, the shortest step in
+    escape_direction that empties the turning polygon, else its shortest step: driving
+    away from the nearest point alone once took a robot forward into a corner where it
+    could not turn at all (practice arena, start of Task 2A).
     """
     sign = escape_direction(points, steps[0])
     if sign == 0:
         return 0.0
-    for step in steps:
-        if not straight_clear(points, sign, step):
-            break
-        if not any(TURN_ZONE_REAR_X <= x - sign * step <= TURN_ZONE_FRONT_X
-                   and abs(y) <= TURN_ZONE_HALF_WIDTH for x, y in points):
-            return sign * step
+    moves = []
+    for direction in (sign, -sign):
+        for step in steps:
+            if not straight_clear(points, direction, step):
+                break
+            moves.append(direction * step)
+    for move in moves:
+        if turn_zone_clear(points, move) and spin_clear(points, move):
+            return move
+    for move in moves:
+        if move * sign > 0 and turn_zone_clear(points, move):
+            return move
     return sign * steps[0]
 
 
@@ -754,10 +774,8 @@ class RobotAgent(Node):
                             outcome.result.error_msg))
                 except _GoalEnd as end:
                     # Held by the collision monitor (robot_agent's blocked timer, or Nav2
-                    # giving up first): one straight move out, then replan.
-                    seen = self.collision_stop_seen
-                    if (escaped or end.terminal_state != NavResult.TERMINAL_BLOCKED
-                            or seen is None or seen < start):
+                    # giving up first) or unable to turn: one straight move out, replan.
+                    if escaped or not self._escape_needed(end, start):
                         raise
                     self._cancel_nav2(nav_handle)
                     nav_handle = None
@@ -813,6 +831,22 @@ class RobotAgent(Node):
         if peers is not None and time.monotonic() - peers[0] <= PEER_POINTS_MAX_AGE_S:
             points = points + peers[1]
         return points
+
+    def _escape_needed(self, end, start):
+        """
+        Return True if a blocked goal end calls for a straight move out.
+
+        Held by the collision monitor since the goal started, or Nav2 gave up with an
+        obstacle inside the circle a turn on the spot sweeps: its controller then refuses
+        every turn (PATIENCE_EXCEEDED) and the robot would stay where it is.
+        """
+        if end.terminal_state != NavResult.TERMINAL_BLOCKED:
+            return False
+        seen = self.collision_stop_seen
+        if seen is not None and seen >= start:
+            return True
+        points = self._obstacle_points()
+        return points is not None and not spin_clear(points)
 
     def _escape(self, goal_handle, start, timeout, cancel_reason, feedback):
         """Drive straight away from the obstacle holding the robot; True if it moved."""
@@ -1091,11 +1125,9 @@ class RobotAgent(Node):
             except _GoalEnd as end:
                 self._cancel_nav2(nav_handle)
                 # Held by the collision monitor, e.g. beside the partner of the previous
-                # cooperative rescue: one straight move out, then plan again. The escape
-                # does not use up an approach attempt.
-                seen = self.collision_stop_seen
-                if (escaped or end.terminal_state != NavResult.TERMINAL_BLOCKED
-                        or seen is None or seen < start):
+                # cooperative rescue, or unable to turn: one straight move out, then plan
+                # again. The escape does not use up an approach attempt.
+                if escaped or not self._escape_needed(end, start):
                     raise
                 escaped = True
                 if not self._escape(goal_handle, start, self.navigation_default_s,

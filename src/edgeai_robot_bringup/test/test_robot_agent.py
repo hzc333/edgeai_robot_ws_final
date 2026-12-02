@@ -829,6 +829,39 @@ def test_escape_move_empties_the_turning_zone():
     assert escape_move([]) == 0.0
 
 
+def test_escape_backs_out_far_enough_to_turn():
+    # Wedged facing a wall 0.27 m ahead, a side wall 0.45 m to the right (a corner of the
+    # start area). The turning polygon is already empty, but a turn on the spot sweeps the
+    # wall ahead until the robot has backed up 0.25 m, not just 0.15 m.
+    wall = [(0.27, y / 100) for y in range(-100, 101, 5)]
+    side = [(x / 100, -0.45) for x in range(-100, 27, 5)]
+    assert escape_direction(wall + side) == -1
+    assert escape_move(wall + side) == pytest.approx(-0.25)
+    # A wall behind leaves only 0.15 m: the shortest step that empties the turning polygon.
+    behind = [(-0.52, y / 100) for y in range(-100, 101, 5)]
+    assert escape_move(wall + side + behind) == pytest.approx(-0.15)
+    # Without a spot to turn in either way, the old choice: away from the nearest point.
+    along = [(x / 100, 0.21) for x in range(-100, 100, 2)]
+    assert abs(escape_move(along)) == pytest.approx(0.15)
+
+
+def test_navigation_backs_out_when_nav2_cannot_turn(harness_factory):
+    # Wedged with a wall 0.30 m ahead (peer_footprints stand in for the scan here): no
+    # collision-monitor stop, but Nav2's controller refuses every turn (PATIENCE_EXCEEDED).
+    # One straight move back out, then Nav2 reaches the goal.
+    h = harness_factory()
+    h.robot.peer_points = [(0.30, y / 100) for y in range(-40, 41, 5)]
+    h.robot.behaviour, h.robot.error_code = 'fail', 104
+
+    def released():
+        h.robot.peer_points, h.robot.behaviour = [], 'succeed'
+
+    h.robot.on_straight = released
+    outcome = h.result(h.send(1.0, 0.0))
+    assert h.robot.straight_distances and h.robot.straight_distances[0] < 0
+    assert outcome.result.terminal_state == Result.TERMINAL_SUCCEEDED
+
+
 def test_rescue_drives_out_when_held_by_the_collision_monitor(harness_factory):
     # A partner's grown outline (peer_footprints, not the scan) at the rear left keeps
     # the collision monitor stopping Nav2; the robot backs away from it forward, by the
