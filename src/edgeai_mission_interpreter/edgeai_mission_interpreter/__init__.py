@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Task 2B mission interpreter: rule baseline (no model, no ROS node yet)."""
+"""Task 2B mission interpreter: rule baseline first, local model for what it rejects."""
 
 from .interpreter import (
     ACTION_RESCUE,
@@ -24,16 +24,30 @@ from .interpreter import (
     registry_from_target_list,
     STEP_FIELDS,
 )
+from .model import (
+    CODE_MODEL_TIMEOUT,
+    CODE_MODEL_UNAVAILABLE,
+    load_config,
+    ModelConfig,
+    ModelConfigError,
+    ModelInterpreter,
+)
 from .policy import load_policy, Policy, PolicyError
 
 __all__ = [
     'ACTION_RESCUE',
     'CODE_INSTRUCTION_AMBIGUOUS',
+    'CODE_MODEL_TIMEOUT',
+    'CODE_MODEL_UNAVAILABLE',
     'CODE_OUTPUT_UNSTRUCTURED',
     'interpret',
     'InterpretationResult',
     'Issue',
+    'load_config',
     'load_policy',
+    'ModelConfig',
+    'ModelConfigError',
+    'ModelInterpreter',
     'Policy',
     'PolicyError',
     'registry_from_target_list',

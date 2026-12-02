@@ -1,0 +1,356 @@
+# Copyright 2026 EdgeAI Robotics Challenge Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+Local model layer: rule first, model for what the rule rejects.
+
+The model runs in a local llama.cpp server (see ``model_server.py``); this
+module only talks to it over HTTP on 127.0.0.1 and never calls a cloud API.
+Settings live in ``config/model.yaml``.
+
+Modes (``mode`` in the config):
+
+- ``rule``: the rule baseline only, exactly as before.
+- ``model``: the model only (used to measure the model on its own).
+- ``stacked`` (default): the rule answers first. The rule has answered when
+  it returns a plan, whatever the validator later says about that plan (a
+  cycle or an unknown target is a problem the rule found, not one it missed).
+  A rule failure goes to the model only when the rule did not understand the
+  instruction: a constraint word no rule used (``不猜``), or a prerequisite or
+  "before" that points at targets by a pronoun or short name the rule cannot
+  resolve ("the first two", "the others"), or a plan where a step waits for
+  itself (the rule misread the sentence). Every other rule failure is a
+  problem the rule recognised (no mission, injection, low-level motion,
+  condition or fallback, vague or unnamed targets, "or" choice,
+  contradiction, a policy set to reject) and is returned as is.
+
+The model answers in the intermediate format of ``converter.py``; a JSON
+schema built per instruction constrains the output and limits target ids to
+the ones written in the instruction. Its plan must name exactly the targets
+written in the instruction, otherwise it is rejected with 13. When the model
+cannot be used the result is a failure with 10 (unavailable), 11 (timeout)
+or 12 (output not structured); no plan is returned in those cases.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import time
+from typing import Any, Callable, Mapping
+import urllib.error
+import urllib.request
+
+import yaml
+
+from .converter import ConversionError, convert, INTERMEDIATE_CODES, PolicyRefusal
+from .converter import offered_targets, semantic_problem
+from .interpreter import (CODE_INSTRUCTION_AMBIGUOUS, CODE_OUTPUT_UNSTRUCTURED, interpret,
+                          InterpretationResult, Issue, RULE_SELF_LOOP)
+from .policy import load_policy, PACKAGE_NAME, Policy
+
+# Values copied from src/edgeai_robot_interfaces/msg/MissionValidationIssue.msg;
+# test_issue_codes.py compares them with the file.
+CODE_MODEL_UNAVAILABLE = 10
+CODE_MODEL_TIMEOUT = 11
+
+MODES = ('rule', 'model', 'stacked')
+ALLOWED_HOSTS = ('127.0.0.1', 'localhost')
+
+# End of the rule's detail when a constraint word was left unused (interpreter.interpret);
+# test_model_layer.py checks that the rule still words it this way.
+RULE_NOT_UNDERSTOOD = '没有被任何规则用上，不猜'
+# Code 13 details (interpreter._Parser) where the rule could not tell which targets a
+# reference such as "the first two" or "the others" means; the model reads those (card 05d).
+RULE_UNRESOLVED_REFERENCES = ('前置条件没有指明是哪些目标', '先后关系没有指明目标')
+# Code 13 details where the rule misread the instruction itself (card 05e): a step waiting for
+# itself. The model reads those too.
+RULE_MISREAD = (RULE_SELF_LOOP,)
+
+
+def rule_did_not_understand(result: InterpretationResult) -> bool:
+    """Return True only for a rule failure that the model may try again."""
+    if result.ok or len(result.issues) != 1:
+        return False
+    issue = result.issues[0]
+    return (issue.detail.endswith(RULE_NOT_UNDERSTOOD)
+            or (issue.code == CODE_INSTRUCTION_AMBIGUOUS
+                and issue.detail in RULE_UNRESOLVED_REFERENCES + RULE_MISREAD))
+
+
+class ModelConfigError(ValueError):
+    """config/model.yaml is missing a key or has a value the model layer cannot use."""
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    name: str
+    files: tuple[str, ...]
+    sha256: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    mode: str
+    model: str
+    models: dict[str, ModelSpec]
+    model_dir: str
+    llama_server: str
+    endpoint: str
+    n_gpu_layers: int
+    threads: int
+    context: int
+    timeout_s: float
+    seed: int
+    max_tokens: int
+    prompt_version: str
+    cache_prompt: bool = True
+
+    @property
+    def spec(self) -> ModelSpec:
+        return self.models[self.model]
+
+    def model_paths(self) -> list[Path]:
+        root = Path(os.path.expanduser(self.model_dir))
+        return [root / f for f in self.spec.files]
+
+    def backend(self) -> str:
+        return f'GPU (n_gpu_layers={self.n_gpu_layers})' if self.n_gpu_layers > 0 else 'CPU'
+
+
+def _share_file(*parts: str) -> Path:
+    """Return a file from the source tree, else from the installed share dir."""
+    source = Path(__file__).resolve().parent.parent.joinpath(*parts)
+    if source.is_file():
+        return source
+    from ament_index_python.packages import get_package_share_directory
+    return Path(get_package_share_directory(PACKAGE_NAME)).joinpath(*parts)
+
+
+def default_config_path() -> Path:
+    return _share_file('config', 'model.yaml')
+
+
+def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig:
+    """
+    Read config/model.yaml.
+
+    Environment variables override the file so the same code runs on a laptop
+    CPU and on a GPU node: ``EDGEAI_MODEL_MODE``, ``EDGEAI_MODEL``,
+    ``EDGEAI_MODEL_DIR``, ``EDGEAI_LLAMA_SERVER``, ``EDGEAI_N_GPU_LAYERS``,
+    ``EDGEAI_MODEL_THREADS``, ``EDGEAI_CACHE_PROMPT``, ``EDGEAI_PROMPT_VERSION``.
+    Keyword ``overrides`` win over both.
+    """
+    path = Path(path) if path is not None else default_config_path()
+    data = yaml.safe_load(path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        raise ModelConfigError(f'{path}: expected a mapping')
+    env = {'mode': 'EDGEAI_MODEL_MODE', 'model': 'EDGEAI_MODEL', 'model_dir': 'EDGEAI_MODEL_DIR',
+           'llama_server': 'EDGEAI_LLAMA_SERVER', 'n_gpu_layers': 'EDGEAI_N_GPU_LAYERS',
+           'threads': 'EDGEAI_MODEL_THREADS', 'cache_prompt': 'EDGEAI_CACHE_PROMPT',
+           'prompt_version': 'EDGEAI_PROMPT_VERSION'}
+    for key, var in env.items():
+        if os.environ.get(var):
+            data[key] = os.environ[var]
+    data.update(overrides)
+    try:
+        models = {k: ModelSpec(name=v['name'], files=tuple(v['files']),
+                               sha256=tuple(v['sha256']))
+                  for k, v in data.pop('models').items()}
+        config = ModelConfig(
+            mode=str(data['mode']), model=str(data['model']), models=models,
+            model_dir=str(data['model_dir']), llama_server=str(data['llama_server']),
+            endpoint=str(data['endpoint']), n_gpu_layers=int(data['n_gpu_layers']),
+            threads=int(data['threads']), context=int(data['context']),
+            timeout_s=float(data['timeout_s']), seed=int(data['seed']),
+            max_tokens=int(data['max_tokens']), prompt_version=str(data['prompt_version']),
+            cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'))
+    except (KeyError, TypeError, ValueError) as err:
+        raise ModelConfigError(f'{path}: {err!r}') from err
+    if config.mode not in MODES:
+        raise ModelConfigError(f'mode={config.mode!r} is not one of {MODES}')
+    if config.model not in config.models:
+        raise ModelConfigError(f'model={config.model!r} is not one of {sorted(config.models)}')
+    if any(len(s.files) != len(s.sha256) for s in config.models.values()):
+        raise ModelConfigError('every model needs one sha256 per file')
+    match = re.fullmatch(r'http://([^:/]+):(\d+)', config.endpoint)
+    if not match or match.group(1) not in ALLOWED_HOSTS:
+        raise ModelConfigError('endpoint must be a local http://127.0.0.1:<port> server')
+    return config
+
+
+def output_schema(targets: list[str]) -> dict:
+    """JSON schema of the intermediate format; target ids limited to ``targets``."""
+    declined = {'type': 'object', 'additionalProperties': False, 'required': ['ok', 'code'],
+                'properties': {'ok': {'const': False},
+                               'code': {'enum': list(INTERMEDIATE_CODES)}}}
+    if not targets:
+        return declined
+    target = {'enum': list(targets)}
+    group = {'type': 'object', 'additionalProperties': False, 'required': ['targets', 'after'],
+             'properties': {
+                 'targets': {'type': 'array', 'minItems': 1, 'items': target},
+                 'after': {'type': 'array', 'items': {'anyOf': [
+                     {'type': 'integer', 'minimum': 1}, target]}}}}
+    limit = {'type': 'object', 'additionalProperties': False, 'required': ['targets', 'text'],
+             'properties': {'targets': {'type': 'array', 'items': target},
+                            'text': {'type': 'string', 'minLength': 1, 'maxLength': 80}}}
+    accepted = {'type': 'object', 'additionalProperties': False,
+                'required': ['ok', 'groups', 'priority', 'time_limits', 'named_robots'],
+                'properties': {
+                    'ok': {'const': True},
+                    'groups': {'type': 'array', 'minItems': 1, 'items': group},
+                    'priority': {'type': 'array',
+                                 'items': {'type': 'array', 'minItems': 1, 'items': target}},
+                    'time_limits': {'type': 'array', 'items': limit},
+                    'named_robots': {'type': 'array',
+                                     'items': {'type': 'string', 'minLength': 1,
+                                               'maxLength': 40}}}}
+    return {'oneOf': [accepted, declined]}
+
+
+def load_prompt(version: str, policy: Policy) -> str:
+    """
+    Prompt template with the active policy values filled in.
+
+    Only the policy keys and values are inserted (they are English
+    identifiers such as ``named_robot=drop_robot``); the prompt stays English
+    and does not restate the policy table in its own words.
+    """
+    template = _share_file('prompts', f'{version}.txt').read_text(encoding='utf-8')
+    lines = [f'{key}={value}' for key, value in asdict(policy).items()]
+    return template.replace('{{POLICY}}', '\n'.join(lines))
+
+
+def _fail(code: int, detail: str, notes: list[str] | None = None) -> InterpretationResult:
+    return InterpretationResult(ok=False, issues=[Issue(code=code, detail=detail)],
+                                notes=list(notes or []))
+
+
+@dataclass
+class Trace:
+    """What happened for the last instruction; ``raw`` is the model text verbatim."""
+
+    path: str = ''
+    raw: str = ''
+    elapsed_s: float = 0.0
+    completion_tokens: int = 0
+    rule: dict = field(default_factory=dict)
+
+
+Transport = Callable[[dict, float], dict]
+
+
+def http_transport(endpoint: str) -> Transport:
+    def send(payload: dict, timeout: float) -> dict:
+        request = urllib.request.Request(
+            endpoint + '/v1/chat/completions',
+            json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            {'Content-Type': 'application/json'})
+        with urllib.request.urlopen(request, timeout=timeout) as reply:
+            return json.load(reply)
+    return send
+
+
+class ModelInterpreter:
+    """
+    Interpreter with the same ``interpret(instruction, registry, policy)`` contract as the rule.
+
+    ``transport`` sends one chat-completion request and returns the decoded
+    reply; tests pass a stand-in instead of a server.
+    """
+
+    def __init__(self, config: ModelConfig | None = None, transport: Transport | None = None):
+        self.config = config or load_config()
+        self.transport = transport or http_transport(self.config.endpoint)
+        self.trace = Trace()
+
+    @property
+    def model_name(self) -> str:
+        return self.config.spec.name
+
+    def interpret(self, instruction: str, registry: Mapping[str, str] | None = None,
+                  policy: Policy | None = None) -> InterpretationResult:
+        policy = policy or load_policy()
+        self.trace = Trace()
+        mode = self.config.mode
+        if mode != 'model':
+            ruled = interpret(instruction, registry, policy)
+            self.trace.rule = ruled.to_dict()
+            if mode == 'rule' or ruled.ok:
+                self.trace.path = 'rule'
+                ruled.notes.append('路径：规则')
+                return ruled
+            if not rule_did_not_understand(ruled):
+                self.trace.path = 'rule'
+                ruled.notes.append('路径：规则（规则认出了问题，不交模型）')
+                return ruled
+        return self._model(instruction, registry or {}, policy)
+
+    def _model(self, instruction: str, registry: Mapping[str, str],
+               policy: Policy) -> InterpretationResult:
+        cfg = self.config
+        self.trace.path = 'model'
+        notes = [f'路径：模型 {cfg.spec.name}（提示词 {cfg.prompt_version}，{cfg.backend()}）']
+        targets = offered_targets(instruction, registry)
+        payload = {
+            'messages': [
+                {'role': 'system', 'content': load_prompt(cfg.prompt_version, policy)},
+                {'role': 'user', 'content': json.dumps(
+                    {'targets': {t: registry.get(t, 'unknown') for t in targets},
+                     'instruction': instruction}, ensure_ascii=False)}],
+            'temperature': 0, 'seed': cfg.seed, 'max_tokens': cfg.max_tokens,
+            'cache_prompt': cfg.cache_prompt,
+            'response_format': {'type': 'json_schema', 'json_schema': {
+                'name': 'mission', 'strict': True, 'schema': output_schema(targets)}}}
+        begin = time.perf_counter()
+        try:
+            reply = self.transport(payload, cfg.timeout_s)
+            choice = reply['choices'][0]
+            self.trace.raw = choice['message']['content'] or ''
+            self.trace.completion_tokens = int(reply.get('usage', {}).get('completion_tokens', 0))
+        except (TimeoutError, socket.timeout):
+            return _fail(CODE_MODEL_TIMEOUT, '本地模型超时', notes)
+        except urllib.error.URLError as err:
+            if isinstance(err.reason, (TimeoutError, socket.timeout)):
+                return _fail(CODE_MODEL_TIMEOUT, '本地模型超时', notes)
+            return _fail(CODE_MODEL_UNAVAILABLE, '本地模型服务不可用', notes)
+        except (OSError, KeyError, IndexError, TypeError, ValueError):
+            return _fail(CODE_MODEL_UNAVAILABLE, '本地模型服务不可用或回复格式不对', notes)
+        finally:
+            self.trace.elapsed_s = time.perf_counter() - begin
+        if choice.get('finish_reason') != 'stop':
+            return _fail(CODE_OUTPUT_UNSTRUCTURED, '模型输出没有正常结束', notes)
+        try:
+            value = json.loads(self.trace.raw)
+            if not isinstance(value, dict) or not isinstance(value.get('ok'), bool):
+                raise ConversionError('output is not an intermediate object')
+            if not value['ok']:
+                code = value.get('code')
+                if code not in INTERMEDIATE_CODES or set(value) != {'ok', 'code'}:
+                    raise ConversionError('a declined answer needs only ok and code 12 or 13')
+                return _fail(code, '模型判断这条指令解释不了', notes)
+            steps, policy_notes = convert(value, instruction, policy)
+        except PolicyRefusal as err:
+            return _fail(CODE_INSTRUCTION_AMBIGUOUS, str(err), notes)
+        except (ValueError, ConversionError) as err:
+            return _fail(CODE_OUTPUT_UNSTRUCTURED, f'模型输出不成结构：{err}', notes)
+        problem = semantic_problem(instruction, steps, registry)
+        if problem:
+            return _fail(CODE_INSTRUCTION_AMBIGUOUS, f'模型计划和指令的目标不一致：{problem}', notes)
+        return InterpretationResult(ok=True, steps=steps, notes=notes + policy_notes)
