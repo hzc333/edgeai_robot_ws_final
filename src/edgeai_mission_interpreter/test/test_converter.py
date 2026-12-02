@@ -204,11 +204,16 @@ def test_excluded_targets_may_be_missing_but_others_may_not():
     ('Rescue T1 and T2; T2 is top priority.', False),
     ('Save T2, T3 and T1. T1 is less urgent. No order is required.', False),
     ('Rescue in this order: T3, T1, T2.', True),
+    ('Go and rescue T1, T2 and T3 in exactly this order.', True),
+    ('Rescue T1 and T2; the order is irrelevant, T2 is most urgent.', False),
+    ('Attend to T1 and T3 without fixed ordering constraints; T1 is high priority.', False),
+    ('Rescue T1 and T2 in any order; T1 matters most.', False),
     ('check T3 and T4 together then T1', True),
     ('t2 -> t1 -> t5', True),
     ('T2 waits for T1.', True),
     ('先救 T2，然后救 T1。', True),
-], ids=['priority only', 'top priority', 'no order', 'in this order', 'then', 'arrow',
+], ids=['priority only', 'top priority', 'no order', 'in this order', 'in exactly this order',
+        'order is irrelevant', 'without fixed ordering', 'any order', 'then', 'arrow',
         'waits for', 'chinese'])
 def test_order_words(instruction, expected):
     assert has_order_words(instruction) is expected

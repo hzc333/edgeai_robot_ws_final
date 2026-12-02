@@ -80,10 +80,18 @@ INTERMEDIATE_CODES = (12, 13)
 ORDER_WORDS = re.compile(
     r'\b(?:first|1st|then|next|after|afterwards?|before|b4|finally|last|lastly|once|until|'
     r'wait(?:s|ing)?\s+(?:for|on|until)|follow(?:s|ed|ing)?|preced\w*|prior|ahead|'
-    r'sequen\w*|in\s+(?:this|that|the\s+(?:following|given|listed|same))\s+order|'
-    r'in\s+turn|start(?:ing)?\s+with|begin(?:ning)?\s+with|'
+    r'sequen\w*|order\w*|in\s+turn|start(?:ing)?\s+with|begin(?:ning)?\s+with|'
     r'end(?:ing)?\s+with|finish(?:ing)?\s+(?:on|with)|as\s+soon\s+as|when|later|into|chain\w*|'
     r'subsequent\w*|earlier|second|third)\b|->|=>|→|>|先|然后|之后|以后|再|最后|接着|等', re.I)
+# Phrases that use "order" to say there is none; removed before looking for ORDER_WORDS, so
+# "no order is required" counts as no order while "in exactly this order" still counts.
+_NO_ORDER = re.compile(
+    r'\b(?:in\s+)?(?:any|no\s+(?:particular|specific|fixed|set|required)?)\s*order\w*|'
+    r'\bno\s+(?:required\s+)?order\w*|'
+    r'\bwithout\s+(?:a\s+|any\s+)?(?:fixed\s+|set\s+|particular\s+)?order\w*'
+    r'(?:\s+constraints?)?|\bregardless\s+of\s+(?:the\s+)?order|\bunordered|'
+    r'\b(?:the\s+)?order(?:ing)?\s+(?:is\s+(?:not\s+(?:required|important|needed)|irrelevant'
+    r"|free|up\s+to\s+you|flexible)|does\s*n[o']?t\s+matter|doesn't\s+matter)", re.I)
 # A skip or cancel that leaves the targets after it out of the mission, e.g. "except T5",
 # "skip TC1 and TC2", "scratch T3", "don't touch t3 or t4". A clause with a condition
 # ("skip T3 if you have to") ranks the target low instead, so it is not an exclusion.
@@ -121,7 +129,7 @@ def targets_in_text(instruction: str) -> list[str]:
 
 def has_order_words(instruction: str) -> bool:
     """Return True if the instruction has any word that can express an order."""
-    return bool(ORDER_WORDS.search(normalize(instruction)))
+    return bool(ORDER_WORDS.search(_NO_ORDER.sub(' ', normalize(instruction))))
 
 
 def excluded_in_text(instruction: str) -> set[str]:
