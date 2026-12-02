@@ -132,6 +132,18 @@ _VAGUE = re.compile(
     r'那个目标|这个目标|该目标|某个目标|(?<!这)一个(?:普通|协同)?目标|另一个|另外一个|最近|最远'
     r'|\b(?:closest|nearest|farthest)\b'
     r'|\b(?:a|another|some|that|this|the\s+other|the)\s+target\b', re.I)
+# "the cooperative target", "a normal target": one target picked by type (card 05d/05e).
+_SINGULAR_TYPE = re.compile(
+    r'\b(?:the|a|an|one)\s+(?:other\s+)?(cooperative|co-?op|normal)\s+(?:target|one)\b(?!s)',
+    re.I)
+# Texting shorthand for "before" (card 05e: "tc1 b4 tc2").
+_B4 = re.compile(r'\bb4\b', re.I)
+# A step the rule made wait for itself although the instruction never says so: the rule
+# misread the sentence (card 05e). Like an unused constraint word, the stacked model layer
+# gives such an instruction to the model. An instruction that does say it ("save T8 only
+# after T8 itself is finished") keeps its plan, and the validator rejects the cycle (105).
+RULE_SELF_LOOP = '规则得出了等待自己的步骤，没读懂，不猜'
+_ITSELF = re.compile(r'\b(?:itself|its\s+own|themselves)\b|自己|自身|本身', re.I)
 _MISSION_WORDS = re.compile(r'救|目标|\brescue|\bsave\b|\btargets?\b', re.I)
 
 # The "no guessing" lexicon: words that express order, conditions, priority or
@@ -310,9 +322,10 @@ _REFERENCE = re.compile(
 
 
 def normalize(text: str) -> str:
-    """NFKC (full-width to ASCII), upper-case target ids, collapse whitespace."""
+    """NFKC (full-width to ASCII), upper-case target ids, "b4" -> "before", collapse whitespace."""
     text = unicodedata.normalize('NFKC', text or '')
     text = _TARGET.sub(lambda m: 'T' + m.group(1).upper() + m.group(2), text)
+    text = _B4.sub('before', text)
     return re.sub(r'\s+', ' ', text).strip()
 
 
@@ -894,7 +907,7 @@ class _Parser:
                 self._use(seg, then.start(), then.end())
                 level = 'next'
             # A target the clause names without a level ("... than T4") is still in the
-            # mission, unranked; skipping it dropped T4 from the plan (card 05d, tc-019).
+            # mission, unranked; skipping it dropped T4 from the plan (card 05d).
             self._ref(target)
             if level is not None:
                 self.priority_marks.append((target, level))
@@ -983,6 +996,17 @@ def interpret(instruction: str, registry: Mapping[str, str] | None = None,
         return _fail(CODE_INSTRUCTION_AMBIGUOUS, '指令含条件或备选，计划格式表达不了')
     if _VAGUE.search(text):
         return _fail(CODE_INSTRUCTION_AMBIGUOUS, '指令没有明确指出目标')
+    m = _SINGULAR_TYPE.search(text)
+    if m:
+        kind = COOPERATIVE if m.group(1).lower().startswith('co') else NORMAL
+        written = {'T' + t.group(1).upper() + t.group(2) for t in _TARGET.finditer(text)}
+        if not any(registry.get(t) == kind for t in written):
+            # One target of a type with several to choose from is as vague as "the target";
+            # with one or none known, the rule cannot resolve it either, so it does not guess.
+            if sum(k == kind for k in registry.values()) >= 2:
+                return _fail(CODE_INSTRUCTION_AMBIGUOUS, '指令没有明确指出目标')
+            return _fail(CODE_INSTRUCTION_AMBIGUOUS,
+                         f'指令里的「{m.group(0)}」没有被任何规则用上，不猜')
 
     if _NAMED_ROBOT.search(text):
         if policy.named_robot == 'reject':
@@ -1058,6 +1082,8 @@ def interpret(instruction: str, registry: Mapping[str, str] | None = None,
     edges = [(a, b) for a, b in edges if a in node_target and b in node_target]
     if not node_target:
         return _fail(CODE_INSTRUCTION_AMBIGUOUS, '排除之后没有剩下要救援的目标', notes)
+    if any(a == b for a, b in edges) and not _ITSELF.search(text):
+        return _fail(CODE_INSTRUCTION_AMBIGUOUS, RULE_SELF_LOOP, notes)
 
     by_target = _priorities(parser.priority_marks, list(dict.fromkeys(node_target.values())))
     priority = {key: by_target.get(target, 0) for key, target in node_target.items()}

@@ -84,15 +84,16 @@ def test_rule_rejection_goes_to_the_model(policy, step_validator):
     ('Rescue T1. When it is done, rescue T2.', '前置条件没有指明是哪些目标'),
     ('Rescue T1, T2 and T3. T1 must happen before the other two.', '先后关系没有指明目标'),
     ('Rescue T2 and T3 together; T1 goes before them both.', '先后关系没有指明目标'),
+    ('quick run: just T1 & T5, T1 1st then T5, no coop targets', M.RULE_SELF_LOOP),
 ], ids=['prerequisite by count', 'prerequisite by pronoun', 'before the other two',
-        'before them both'])
+        'before them both', 'step waits for itself'])
 def test_references_the_rule_cannot_resolve_go_to_the_model(policy, instruction, detail):
     interp, stand_in = make()
     interp.interpret(instruction, None, policy)
     assert len(stand_in.calls) == 1 and interp.trace.path == 'model'
     assert [(i['code'], i['detail']) for i in interp.trace.rule['issues']] == [(13, detail)], \
         'the rule still words this refusal the way RULE_UNRESOLVED_REFERENCES expects'
-    assert detail in M.RULE_UNRESOLVED_REFERENCES
+    assert detail in M.RULE_UNRESOLVED_REFERENCES + M.RULE_MISREAD
 
 
 @pytest.mark.parametrize('instruction,code', [

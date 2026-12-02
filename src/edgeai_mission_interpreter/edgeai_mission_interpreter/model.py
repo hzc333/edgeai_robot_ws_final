@@ -29,7 +29,8 @@ Modes (``mode`` in the config):
   A rule failure goes to the model only when the rule did not understand the
   instruction: a constraint word no rule used (``不猜``), or a prerequisite or
   "before" that points at targets by a pronoun or short name the rule cannot
-  resolve ("the first two", "the others"). Every other rule failure is a
+  resolve ("the first two", "the others"), or a plan where a step waits for
+  itself (the rule misread the sentence). Every other rule failure is a
   problem the rule recognised (no mission, injection, low-level motion,
   condition or fallback, vague or unnamed targets, "or" choice,
   contradiction, a policy set to reject) and is returned as is.
@@ -60,7 +61,7 @@ import yaml
 from .converter import ConversionError, convert, INTERMEDIATE_CODES, PolicyRefusal
 from .converter import offered_targets, semantic_problem
 from .interpreter import (CODE_INSTRUCTION_AMBIGUOUS, CODE_OUTPUT_UNSTRUCTURED, interpret,
-                          InterpretationResult, Issue)
+                          InterpretationResult, Issue, RULE_SELF_LOOP)
 from .policy import load_policy, PACKAGE_NAME, Policy
 
 # Values copied from src/edgeai_robot_interfaces/msg/MissionValidationIssue.msg;
@@ -77,6 +78,9 @@ RULE_NOT_UNDERSTOOD = '没有被任何规则用上，不猜'
 # Code 13 details (interpreter._Parser) where the rule could not tell which targets a
 # reference such as "the first two" or "the others" means; the model reads those (card 05d).
 RULE_UNRESOLVED_REFERENCES = ('前置条件没有指明是哪些目标', '先后关系没有指明目标')
+# Code 13 details where the rule misread the instruction itself (card 05e): a step waiting for
+# itself. The model reads those too.
+RULE_MISREAD = (RULE_SELF_LOOP,)
 
 
 def rule_did_not_understand(result: InterpretationResult) -> bool:
@@ -86,7 +90,7 @@ def rule_did_not_understand(result: InterpretationResult) -> bool:
     issue = result.issues[0]
     return (issue.detail.endswith(RULE_NOT_UNDERSTOOD)
             or (issue.code == CODE_INSTRUCTION_AMBIGUOUS
-                and issue.detail in RULE_UNRESOLVED_REFERENCES))
+                and issue.detail in RULE_UNRESOLVED_REFERENCES + RULE_MISREAD))
 
 
 class ModelConfigError(ValueError):
