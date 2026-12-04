@@ -13,17 +13,24 @@
 # limitations under the License.
 
 """
-Local model layer: rule first, model for what the rule rejects.
+Local model layer: every instruction goes to the model; the rule only checks afterwards.
 
 The model runs in a local llama.cpp server (see ``model_server.py``); this
 module only talks to it over HTTP on 127.0.0.1 and never calls a cloud API.
 Settings live in ``config/model.yaml``.
 
-Modes (``mode`` in the config):
+Modes (``mode`` in the config). The final rulebook (Stage 3, 4.1 and 5.3) wants every
+instruction understood by the LLM, so only ``model`` and ``model_veto`` are for the final;
+``rule`` and ``stacked`` are kept for comparison (card 10a).
 
+- ``model``: the model answers every instruction; only the converter's checks below can
+  stop its plan.
+- ``model_veto``: the model answers every instruction first. When it gives a plan, the rule
+  reads the instruction too, and a problem the rule recognised (the refusals ``stacked``
+  returns as is, see below) vetoes that plan. The rule never gives a plan and never refuses
+  before the model; a rule that did not understand the instruction vetoes nothing.
 - ``rule``: the rule baseline only, exactly as before.
-- ``model``: the model only (used to measure the model on its own).
-- ``stacked`` (default): the rule answers first. The rule has answered when
+- ``stacked``: the rule answers first. The rule has answered when
   it returns a plan, whatever the validator later says about that plan (a
   cycle or an unknown target is a problem the rule found, not one it missed).
   A rule failure goes to the model only when the rule did not understand the
@@ -69,12 +76,16 @@ from .policy import load_policy, PACKAGE_NAME, Policy
 CODE_MODEL_UNAVAILABLE = 10
 CODE_MODEL_TIMEOUT = 11
 
-MODES = ('rule', 'model', 'stacked')
+MODES = ('rule', 'model', 'stacked', 'model_veto')
+# Modes where every instruction goes to the model first (card 10a).
+MODEL_FIRST = ('model', 'model_veto')
 ALLOWED_HOSTS = ('127.0.0.1', 'localhost')
 
 # End of the rule's detail when a constraint word was left unused (interpreter.interpret);
 # test_model_layer.py checks that the rule still words it this way.
 RULE_NOT_UNDERSTOOD = '没有被任何规则用上，不猜'
+# Start of the detail when the rule vetoes the model's plan (mode model_veto).
+RULE_VETO = '规则检查否决了模型的计划：'
 # Code 13 details (interpreter._Parser) where the rule could not tell which targets a
 # reference such as "the first two" or "the others" means; the model reads those (card 05d).
 RULE_UNRESOLVED_REFERENCES = ('前置条件没有指明是哪些目标', '先后关系没有指明目标')
@@ -289,18 +300,34 @@ class ModelInterpreter:
         policy = policy or load_policy()
         self.trace = Trace()
         mode = self.config.mode
-        if mode != 'model':
-            ruled = interpret(instruction, registry, policy)
-            self.trace.rule = ruled.to_dict()
-            if mode == 'rule' or ruled.ok:
-                self.trace.path = 'rule'
-                ruled.notes.append('路径：规则')
-                return ruled
-            if not rule_did_not_understand(ruled):
-                self.trace.path = 'rule'
-                ruled.notes.append('路径：规则（规则认出了问题，不交模型）')
-                return ruled
+        if mode in MODEL_FIRST:
+            result = self._model(instruction, registry or {}, policy)
+            if mode == 'model_veto' and result.ok:
+                return self._veto(result, instruction, registry, policy)
+            return result
+        ruled = interpret(instruction, registry, policy)
+        self.trace.rule = ruled.to_dict()
+        if mode == 'rule' or ruled.ok:
+            self.trace.path = 'rule'
+            ruled.notes.append('路径：规则')
+            return ruled
+        if not rule_did_not_understand(ruled):
+            self.trace.path = 'rule'
+            ruled.notes.append('路径：规则（规则认出了问题，不交模型）')
+            return ruled
         return self._model(instruction, registry or {}, policy)
+
+    def _veto(self, result: InterpretationResult, instruction: str,
+              registry: Mapping[str, str] | None, policy: Policy) -> InterpretationResult:
+        """Keep the model's plan unless the rule recognised a problem in the instruction."""
+        ruled = interpret(instruction, registry, policy)
+        self.trace.rule = ruled.to_dict()
+        if ruled.ok or rule_did_not_understand(ruled):
+            result.notes.append('规则检查：没有否决')
+            return result
+        issues = [Issue(code=i.code, detail=RULE_VETO + i.detail) for i in ruled.issues]
+        return InterpretationResult(ok=False, issues=issues,
+                                    notes=result.notes + ['规则检查：否决'])
 
     def _model(self, instruction: str, registry: Mapping[str, str],
                policy: Policy) -> InterpretationResult:

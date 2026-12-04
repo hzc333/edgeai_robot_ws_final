@@ -17,7 +17,9 @@ Run the interpreter on a v1 case file and write one prediction per case.
 
 Usage::
 
-    python scripts/predict_cases.py CASES.yaml PREDICTIONS.jsonl [--mode stacked|model|rule]
+    python scripts/predict_cases.py CASES.yaml PREDICTIONS.jsonl [--mode MODE]
+
+MODE is model, model_veto, stacked or rule; without it the config's mode is used.
 
 Each prediction is ``{"id", "outcome", "codes", "steps"}`` as read by the
 card 08 score report. Accepted plans go through the validator of
@@ -91,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Predict a v1 case file.')
     parser.add_argument('cases', type=Path)
     parser.add_argument('out', type=Path)
-    parser.add_argument('--mode', choices=['rule', 'model', 'stacked'])
+    parser.add_argument('--mode', choices=['rule', 'model', 'stacked', 'model_veto'])
     parser.add_argument('--scoring-window', action='store_true',
                         help='only the scoring window may run an isolated (held-out) set')
     args = parser.parse_args(argv)
