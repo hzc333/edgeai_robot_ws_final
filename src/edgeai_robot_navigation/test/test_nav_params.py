@@ -1,0 +1,53 @@
+# Copyright 2026 EdgeAI Robotics Challenge Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Nav2 parameter rendering: the simulation template and the real-robot overlay."""
+
+import importlib.util
+from pathlib import Path
+
+import yaml
+
+PACKAGE = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('nav_robot_launch',
+                                              PACKAGE / 'launch' / 'nav_robot.launch.py')
+nav_robot = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(nav_robot)
+
+
+def render(overlay=''):
+    template = (PACKAGE / 'config' / 'nav2_sim.yaml').read_text()
+    return yaml.safe_load(nav_robot.render_params(template, 'robot_2', 0.3, 0.8, '/bt',
+                                                  overlay))['robot_2']
+
+
+def test_merge_replaces_leaves_and_keeps_the_rest():
+    base = {'a': {'b': 1, 'c': {'d': 2, 'e': 3}}, 'f': [1, 2]}
+    assert nav_robot.merge(base, {'a': {'c': {'d': 9}}, 'f': [3]}) == {
+        'a': {'b': 1, 'c': {'d': 9, 'e': 3}}, 'f': [3]}
+    assert base['a']['c']['d'] == 2
+
+
+def test_real_overlay_changes_only_the_real_robot_values():
+    sim = render()
+    real = render((PACKAGE / 'config' / 'nav2_real.yaml').read_text())
+    amcl_sim, amcl_real = sim['amcl']['ros__parameters'], real['amcl']['ros__parameters']
+    assert (amcl_sim['sigma_hit'], amcl_real['sigma_hit']) == (0.08, 0.2)
+    assert amcl_real['alpha1'] == 0.2 and amcl_real['scan_topic'] == '/robot_2/scan'
+    assert real['localization']['ros__parameters']['scan_match_min_ratio'] == 0.7
+    changed = {node for node in sim if sim[node] != real[node]}
+    assert changed == {'amcl', 'localization'}
+    # Placeholders are filled in the overlay's base as well.
+    assert real['controller_server']['ros__parameters']['FollowPath'][
+        'desired_linear_vel'] == 0.3

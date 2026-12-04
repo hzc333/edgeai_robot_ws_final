@@ -62,7 +62,7 @@
 | 摄像头覆盖模型 | 视场 50°、距离 2.0 m | `edgeai_exploration/coverage.py` | 按实际能稳定识别标记的距离和视场设定 |
 | 检测参数 | ArUco 字典、标记边长来自配置 | `config/competition_parameters.yaml` | 官方公布后填入；在比赛照明下测识别距离和误检 |
 
-导航参数文件叫 `nav2_sim.yaml`；实机建议复制成单独的参数文件，用 `nav_robot.launch.py params_file:=...` 选择，仿真的值保持不动。
+导航参数文件叫 `nav2_sim.yaml`；实机的值在 `edgeai_robot_navigation/config/nav2_real.yaml` 里逐项覆盖它（`robot_stack.launch.py nav_profile:=real`）。现在放的是第一次上机的起始值：AMCL 运动噪声和激光模型回到 Nav2 默认值，`scan_match_min_ratio` 0.7，收敛标准差 0.15。上表其余项（StopZone、SLAM、扫描频率相关的超时）仍是仿真值，上机测完再写进这个文件，仿真的值保持不动。
 
 ## 4. 官方参数（`config/competition_parameters.yaml` 的 `official`）
 

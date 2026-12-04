@@ -48,7 +48,14 @@ ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1 hardware
 python tools/robot_preflight.py --robot robot_1      # 另开终端；相机项会失败（未接入）
 ```
 
-`real_robot.launch.py` 启动 `robot_state_publisher` 和 `base_driver`，自动读取 `config/real_robot/robot_1_base_driver.yaml`（有的话）。之后软件栈用 `robot_stack.launch.py robot_id:=robot_1 use_sim_time:=false` 启动。第一次运动前按清单第 6 节把限速调低。
+`real_robot.launch.py` 启动 `robot_state_publisher` 和 `base_driver`，自动读取 `config/real_robot/robot_1_base_driver.yaml`（有的话）。之后软件栈用下面的命令启动（`nav_profile:=real` 加上实机导航参数 `nav2_real.yaml`）。第一次运动前按清单第 6 节把限速调低。
+
+```bash
+ros2 launch edgeai_robot_bringup robot_stack.launch.py robot_id:=robot_1 use_sim_time:=false \
+  nav_mode:=amcl nav_profile:=real
+```
+
+比赛用的整套启动 `task1.launch.py` 目前只支持仿真（机器人一侧在 Gazebo 里启动、`use_sim_time` 固定为 true），实机的整套启动还没做；单台机器人的建图、定位和导航测试按上面分开启动。
 
 ## 5. 底盘标定（tools/base_calibration.py）
 

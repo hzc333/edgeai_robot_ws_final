@@ -193,6 +193,7 @@ ros2 launch edgeai_robot_bringup robot_stack.launch.py robot_id:=robot_1 run_mod
 | `use_sim_time` | `true` | 实机设为`false` |
 | `require_competition_state` | `true` | 见2.3节 |
 | `nav_mode` | `none` | `none`：只启动看门狗；`amcl`或`slam`：同时包含`edgeai_robot_navigation`的`nav_robot.launch.py`（AMCL模式下导航需在定位后激活，见该包README第2.2节） |
+| `nav_profile` | `sim` | `real`：在`nav2_sim.yaml`上加实机覆盖值`nav2_real.yaml`（实机还要`use_sim_time:=false`） |
 
 ## 5. sim_multi_robot.launch.py
 

@@ -73,6 +73,9 @@ def _launch_setup(context, *args, **kwargs):
     nav_mode = LaunchConfiguration('nav_mode').perform(context)
     if nav_mode not in ('none', 'amcl', 'slam'):
         raise RuntimeError(f'nav_mode must be none, amcl or slam, got {nav_mode!r}')
+    nav_profile = LaunchConfiguration('nav_profile').perform(context)
+    if nav_profile not in ('sim', 'real'):
+        raise RuntimeError(f'nav_profile must be sim or real, got {nav_profile!r}')
     agent = Node(
         package='edgeai_robot_bringup',
         executable='robot_agent',
@@ -92,11 +95,13 @@ def _launch_setup(context, *args, **kwargs):
     )
     actions = [GroupAction([PushRosNamespace(robot_id), watchdog, agent])]
     if nav_mode != 'none':
+        navigation = get_package_share_directory('edgeai_robot_navigation')
         actions.append(IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(os.path.join(
-                get_package_share_directory('edgeai_robot_navigation'), 'launch',
-                'nav_robot.launch.py')),
+            PythonLaunchDescriptionSource(os.path.join(navigation, 'launch',
+                                                       'nav_robot.launch.py')),
             launch_arguments={
+                'params_overlay': (os.path.join(navigation, 'config', 'nav2_real.yaml')
+                                   if nav_profile == 'real' else ''),
                 'robot_id': robot_id,
                 'mode': nav_mode,
                 'run_mode': run_mode,
@@ -127,6 +132,10 @@ def generate_launch_description():
                                           'competition phase manager'),
         DeclareLaunchArgument('nav_mode', default_value='none',
                               description='none | amcl | slam (Nav2 in edgeai_robot_navigation)'),
+        DeclareLaunchArgument('nav_profile', default_value='sim',
+                              description='sim | real: real adds config/nav2_real.yaml of '
+                                          'edgeai_robot_navigation (real-robot AMCL and '
+                                          'relocalization values) to nav2_sim.yaml'),
         DeclareLaunchArgument('parked_start_pose_id', default_value='',
                               description='nav_mode:=amcl only: wait parked at this start pose '
                                           '(visible to the other robots) until relocalized'),

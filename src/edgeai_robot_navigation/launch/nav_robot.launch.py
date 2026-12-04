@@ -35,6 +35,7 @@ localization node starts AMCL and then navigation on the first successful
 """
 
 import os
+from pathlib import Path
 import tempfile
 
 from ament_index_python.packages import get_package_share_directory
@@ -55,22 +56,35 @@ def _as_bool(text):
     return text.strip().lower() in ('true', '1', 'yes')
 
 
-def render_params(template, robot_id, max_linear, max_angular, bt_dir=''):
+def merge(base, overlay):
+    """Return base with overlay's values replacing it key by key, recursing into mappings."""
+    merged = dict(base)
+    for key, value in overlay.items():
+        merged[key] = (merge(base[key], value)
+                       if isinstance(value, dict) and isinstance(base.get(key), dict) else value)
+    return merged
+
+
+def render_params(template, robot_id, max_linear, max_angular, bt_dir='', overlay=''):
     """
     Fill the placeholders of nav2_sim.yaml and nest it under the robot namespace.
 
-    ROS 2 matches parameter-file keys against fully qualified node names, so the
-    parameters of /robot_1/controller_server must sit under robot_1:
-    controller_server:. Without the namespace root the nodes silently fall back
-    to their defaults.
+    overlay (same placeholders) replaces individual values of the template, e.g.
+    nav2_real.yaml for the real robot. ROS 2 matches parameter-file keys against
+    fully qualified node names, so the parameters of /robot_1/controller_server
+    must sit under robot_1: controller_server:. Without the namespace root the
+    nodes silently fall back to their defaults.
     """
-    text = (template.replace('<ROBOT>', robot_id)
+    def fill(text):
+        return yaml.safe_load(
+            text.replace('<ROBOT>', robot_id)
             .replace('<MAX_LINEAR>', repr(float(max_linear)))
             .replace('<MAX_ANGULAR>', repr(float(max_angular)))
             .replace('<SLOW_LINEAR>', repr(0.5 * float(max_linear)))
             .replace('<SLOW_ANGULAR>', repr(0.5 * float(max_angular)))
-            .replace('<BT_DIR>', bt_dir))
-    return yaml.safe_dump({robot_id: yaml.safe_load(text)}, sort_keys=False)
+            .replace('<BT_DIR>', bt_dir)) or {}
+    params = merge(fill(template), fill(overlay)) if overlay else fill(template)
+    return yaml.safe_dump({robot_id: params}, sort_keys=False)
 
 
 def _launch_setup(context, *args, **kwargs):
@@ -100,11 +114,13 @@ def _launch_setup(context, *args, **kwargs):
     share_config = os.path.join(get_package_share_directory('edgeai_robot_navigation'), 'config')
     template_path = LaunchConfiguration('params_file').perform(context) or os.path.join(
         share_config, 'nav2_sim.yaml')
+    overlay_path = LaunchConfiguration('params_overlay').perform(context)
+    overlay = Path(overlay_path).read_text(encoding='utf-8') if overlay_path else ''
     with open(template_path, encoding='utf-8') as stream:
         rendered = render_params(stream.read(), robot_id,
                                  resolved.require('motion.max_linear_speed_mps'),
                                  resolved.require('motion.max_angular_speed_radps'),
-                                 share_config)
+                                 share_config, overlay)
     start_poses = relocalization_poses(resolved)
     origin = None
     if origin_id:
@@ -191,6 +207,9 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='true'),
         DeclareLaunchArgument('params_file', default_value='',
                               description='Nav2 parameter template (default: nav2_sim.yaml)'),
+        DeclareLaunchArgument('params_overlay', default_value='',
+                              description='Values replacing those of the template, e.g. '
+                                          'config/nav2_real.yaml for the real robot'),
         DeclareLaunchArgument('autostart_navigation', default_value='auto',
                               description='auto: true for slam, false for amcl (activate '
                                           'after localization)'),

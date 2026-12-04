@@ -1,0 +1,35 @@
+# Real-robot values on top of nav2_sim.yaml (nav_robot.launch.py params_overlay:=...,
+# robot_stack.launch.py nav_profile:=real). Only what the simulation cannot tell us is
+# changed here; everything else, including the footprint and the collision monitor zones,
+# comes from nav2_sim.yaml. Placeholders as there. These are starting values for the
+# first robot session; measure and tighten them there (docs/real_robot_checklist.md,
+# section 3).
+#
+# Speed limits are not set here: they come from motion.* in competition_parameters.yaml
+# (lower them for the first runs, checklist section 6). Neither is use_sim_time: the
+# launch files pass it to every node (use_sim_time:=false on the robot).
+
+amcl:
+  ros__parameters:
+    # Nav2 defaults until the odometry is calibrated and its drift measured (straight and
+    # turning runs). The simulation's 0.05 trusted near-perfect wheel odometry.
+    alpha1: 0.2
+    alpha2: 0.2
+    alpha3: 0.2
+    alpha4: 0.2
+    alpha5: 0.2
+    # RPLIDAR A1: 0.15-12 m, a few cm of range noise and outliers on dark or shiny
+    # surfaces. Nav2's laser model defaults instead of the simulation's tight ones
+    # (sigma_hit 0.08, z_hit 0.9, z_rand 0.1), which assumed a noise-free LiDAR.
+    sigma_hit: 0.2
+    z_hit: 0.5
+    z_rand: 0.5
+
+# The relocalization check. In the simulation the true pose matched 0.96-1.00 and wrong
+# poses 0.31-0.66; a real scan matches less (noise, people and objects outside the arena).
+# Start lower and wider, measure the match at known poses, then raise these.
+localization:
+  ros__parameters:
+    scan_match_min_ratio: 0.7
+    convergence_max_xy_std_m: 0.15
+    convergence_max_yaw_std_rad: 0.15
