@@ -15,49 +15,58 @@
 """
 Hardware side of one real robot in its namespace, below robot_stack.launch.py.
 
-Starts robot_state_publisher (URDF frames prefixed with the robot ID), the motors
-and encoders, base_driver (cmd_vel -> duty cycles, encoders -> odometry) and the
-LiDAR:
+Starts robot_state_publisher (URDF frames prefixed with the robot ID) and
+base_driver (cmd_vel -> duty cycles, encoders -> odometry), plus the motors,
+encoders and LiDAR depending on hardware:
 
-* hardware:=robp: the organizers' robp_phidgets node (motors, encoders, IMU),
-  with the parameters of their phidgets_launch.py. It publishes and subscribes
-  absolute topics (/motor/..., /imu/...), so they are remapped under /<robot_id>;
-  otherwise four robots on one network would drive each other.
-* hardware:=fake: fake_motor_board instead, to run everything without a robot.
-* lidar:=true: sllidar_node (RPLIDAR) on lidar_port, scan on /<robot_id>/scan in
-  <robot_id>/lidar_link.
+* robp: the organizers' drivers from robot_drivers.launch.py (robp_phidgets with
+  its absolute topics remapped under /<robot_id>, sllidar_node when lidar:=true).
+  Needs robp_phidgets and sllidar_ros2 installed in this ROS environment.
+* none: nothing; the drivers already run, started from robot_drivers.launch.py in
+  the environment they are installed in (docs/real_robot_deploy.md).
+* fake: fake_motor_board, to run everything without a robot (no LiDAR).
 
-The robp_phidgets and sllidar_ros2 packages come from the organizers' robot
-software (https://github.com/KTH-CAS-UAV/robp_robot) and must be installed on the
-robot. The camera is not started here: the RealSense node's topic and frame names
+base_driver reads its calibrated wheel constants and gains from
+<config_dir>/real_robot/<robot_id>_base_driver.yaml when that file exists
+(tools/base_calibration.py writes it); base_driver_params:=<yaml> names another file.
+
+The camera is not started here: the RealSense node's topic and frame names
 differ from what target_detector expects (camera/image, camera/camera_info in
 <robot_id>/camera_optical_frame); see docs/real_robot_checklist.md.
-
-base_driver_params:=<yaml> overrides the calibrated wheel constants and gains.
 """
 
 import os
+from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
+from edgeai_common.config import find_config_dir
 from edgeai_common.frames import validate_robot_id
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
+from launch.actions import OpaqueFunction
+from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, PushRosNamespace
 import xacro
 
-# robp_phidgets topics, all absolute in its source.
-ROBP_TOPICS = ('/motor/duty_cycles', '/motor/encoders', '/motor/current_duty_cycles',
-               '/imu/data_raw', '/imu/mag', '/imu/temperature')
+
+def base_driver_params(config_dir, robot_id, explicit=''):
+    """Pick base_driver's calibration file: explicit, else the robot's file if present."""
+    if explicit:
+        return explicit
+    path = Path(config_dir) / 'real_robot' / f'{robot_id}_base_driver.yaml'
+    return str(path) if path.is_file() else ''
 
 
 def _launch_setup(context, *args, **kwargs):
     robot_id = validate_robot_id(LaunchConfiguration('robot_id').perform(context))
     hardware = LaunchConfiguration('hardware').perform(context)
-    if hardware not in ('robp', 'fake'):
-        raise RuntimeError(f'hardware must be robp or fake, got {hardware!r}')
-    lidar = LaunchConfiguration('lidar').perform(context).lower() in ('true', '1')
-    driver_params = LaunchConfiguration('base_driver_params').perform(context)
+    if hardware not in ('robp', 'none', 'fake'):
+        raise RuntimeError(f'hardware must be robp, none or fake, got {hardware!r}')
+    config_dir = find_config_dir(LaunchConfiguration('config_dir').perform(context) or None)
+    params = base_driver_params(config_dir, robot_id,
+                                LaunchConfiguration('base_driver_params').perform(context))
+    share = get_package_share_directory('edgeai_robot_bringup')
 
     description = xacro.process_file(
         os.path.join(get_package_share_directory('edgeai_robot_description'), 'urdf',
@@ -71,53 +80,38 @@ def _launch_setup(context, *args, **kwargs):
         Node(package='edgeai_robot_bringup', executable='base_driver', name='base_driver',
              output='screen',
              parameters=[{'robot_id': robot_id, 'use_sim_time': False},
-                         *([driver_params] if driver_params else [])]),
+                         *([params] if params else [])]),
     ]
-    if hardware == 'robp':
-        nodes.append(Node(
-            package='robp_phidgets', executable='robp_phidgets', name='robp_phidgets',
-            output='screen', emulate_tty=True,
-            parameters=[{
-                'motors_acceleration': 100.0,
-                'motors_braking_strength': 1.0,
-                'motors_data_rate': 10.0,
-                'motors_failsafe_timeout_ms': 500,
-                'motors_native_failsafe': True,
-                'motors_native_failsafe_extra_timeout_ms': 100,
-                # 50 Hz encoder messages: odometry above the stack's 20 Hz minimum.
-                'encoders_data_rate': 50.0,
-                'spatial_frame_id': f'{robot_id}/imu_link',
-                'temperature_frame_id': f'{robot_id}/imu_link',
-            }],
-            remappings=[(topic, f'/{robot_id}{topic}') for topic in ROBP_TOPICS]))
-    else:
+    if hardware == 'fake':
         nodes.append(Node(package='edgeai_robot_bringup', executable='fake_motor_board',
                           name='fake_motor_board', output='screen',
                           parameters=[{'robot_id': robot_id, 'encoders_rate_hz': 50.0}]))
-    if lidar:
-        nodes.append(Node(
-            package='sllidar_ros2', executable='sllidar_node', name='rplidar', output='screen',
-            emulate_tty=True,
-            parameters=[{
-                'channel_type': 'serial',
-                'serial_port': LaunchConfiguration('lidar_port').perform(context),
-                'serial_baudrate': 115200,
-                'frame_id': f'{robot_id}/lidar_link',
-                'inverted': False,
-                'angle_compensate': True,
-            }]))
-    return [GroupAction([PushRosNamespace(robot_id), *nodes])]
+    actions = [GroupAction([PushRosNamespace(robot_id), *nodes])]
+    if hardware == 'robp':
+        actions.append(IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(share, 'launch',
+                                                       'robot_drivers.launch.py')),
+            launch_arguments={
+                'robot_id': robot_id,
+                'lidar': LaunchConfiguration('lidar').perform(context),
+                'lidar_port': LaunchConfiguration('lidar_port').perform(context),
+            }.items()))
+    return actions
 
 
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('robot_id', default_value='robot_1'),
         DeclareLaunchArgument('hardware', default_value='robp',
-                              description="robp: organizers' robp_phidgets node; fake: "
-                                          'fake_motor_board (no robot needed)'),
-        DeclareLaunchArgument('lidar', default_value='true'),
+                              description="robp: organizers' drivers from this workspace; "
+                                          'none: already running; fake: fake_motor_board'),
+        DeclareLaunchArgument('lidar', default_value='true', description='hardware:=robp only'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/rplidar'),
+        DeclareLaunchArgument('config_dir', default_value='',
+                              description='Repository config directory (default: search)'),
         DeclareLaunchArgument('base_driver_params', default_value='',
-                              description='YAML with calibrated base_driver parameters'),
+                              description='YAML with calibrated base_driver parameters '
+                                          '(default: config/real_robot/<robot_id>_base_driver'
+                                          '.yaml if present)'),
         OpaqueFunction(function=_launch_setup),
     ])

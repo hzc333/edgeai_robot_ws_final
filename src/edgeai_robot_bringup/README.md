@@ -6,7 +6,7 @@
 |---|---|
 | 已实现 | 多机器人仿真启动；`safety_watchdog`（ADR-0003）及其测试；`robot_stack.launch.py`（看门狗 + 可选Nav2） |
 | 已实现 | `robot_agent`：RobotState、阶段确认、`execute_navigation_goal`和`execute_rescue_task`“到达并保持” |
-| 已实现，未上机 | 实机底盘：`base_driver`（`cmd_vel`→电机占空比的速度闭环、编码器里程计）、`fake_motor_board`、`real_robot.launch.py`（见第7节） |
+| 已实现，未上机 | 实机底盘：`base_driver`（`cmd_vel`→电机占空比的速度闭环、编码器里程计）、`fake_motor_board`、`real_robot.launch.py`、`robot_drivers.launch.py`、标定计算`calibration.py`（见第7节） |
 | 未实现 | 实机相机接入（话题和坐标系名对齐） |
 
 ## 1. 文件清单
@@ -22,7 +22,10 @@
 | `test/test_safety_watchdog.py` | 看门狗测试：纯逻辑测试和ROS通信测试（见第5节） |
 | `edgeai_robot_bringup/base_driver.py` | 实机底盘驱动，入口`ros2 run edgeai_robot_bringup base_driver`，见第7节；运动学、里程计积分和单轮速度环是纯函数和小类，便于测试 |
 | `edgeai_robot_bringup/fake_motor_board.py` | 组织方`robp_phidgets`电机和编码器的替身（同样的话题和消息），带死区、一阶响应和左右电机不等，用于不接机器人的测试 |
-| `launch/real_robot.launch.py` | 一台实机的硬件侧：`robot_state_publisher`、电机和编码器（`hardware:=robp`或`fake`）、`base_driver`、LiDAR，见第7节 |
+| `launch/real_robot.launch.py` | 一台实机的硬件侧：`robot_state_publisher`、`base_driver`，以及按`hardware`（`robp`、`none`、`fake`）启动的驱动，见第7节 |
+| `launch/robot_drivers.launch.py` | 组织方的驱动（`robp_phidgets`、`sllidar_node`）重映射到`/robot_N`下；只依赖`launch`和`launch_ros`，可在组织方的环境里从源码目录直接运行 |
+| `edgeai_robot_bringup/calibration.py` | `tools/base_calibration.py`用的标定计算：每转计数、轮半径、轮距、电机死区和前馈拟合，参数文件读写 |
+| `test/test_calibration.py` | 标定计算测试 |
 | `test/test_base_driver.py` | 底盘驱动测试：运动学和里程计、速度环（前馈、死区、抗积分饱和、弱电机的稳态误差），以及和`fake_motor_board`一起的闭环、`cmd_vel`中断、编码器中断和静止起步测试 |
 | `test/test_copyright.py`、`test_flake8.py`、`test_pep257.py` | 版权头、代码风格和文档字符串检查 |
 | `config/.gitkeep` | 占位，将来放机器人代理的参数 |
@@ -274,13 +277,23 @@ pixi run test     # 或只测本包：colcon test --packages-select edgeai_robot
 | `odom_rate_hz` | 30 | 编码器不报时的补发频率 |
 
 ```bash
-# 机器人上（需要组织方的robp_phidgets和sllidar_ros2）
-ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1
-# 不接机器人：假电机板，不开LiDAR
-ros2 launch edgeai_robot_bringup real_robot.launch.py hardware:=fake lidar:=false
+# 组织方的驱动在自己的环境里另行启动（robot_drivers.launch.py），本仓库只起底盘驱动
+ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1 hardware:=none
+# 驱动也装在本环境里时一起启动
+ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1 hardware:=robp
+# 不接机器人：假电机板
+ros2 launch edgeai_robot_bringup real_robot.launch.py hardware:=fake
 ```
 
-`robp_phidgets`的话题都是绝对名（`/motor/...`、`/imu/...`），启动文件把它们重映射到`/robot_N`下，否则同一网络里的四台机器人会互相驱动；编码器频率设为50 Hz。`base_driver_params:=<yaml>`传入标定后的参数（YAML顶层键为`/robot_N/base_driver`或`/**`，再接`ros__parameters`）。软件栈另用`robot_stack.launch.py use_sim_time:=false`启动。
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `robot_id` | `robot_1` | 命名空间和坐标系前缀 |
+| `hardware` | `robp` | `robp`：包含`robot_drivers.launch.py`；`none`：驱动已在别处运行；`fake`：`fake_motor_board` |
+| `lidar`、`lidar_port` | `true`、`/dev/rplidar` | 只用于`hardware:=robp` |
+| `config_dir` | 搜索 | 仓库根目录`config/` |
+| `base_driver_params` | 空 | 标定参数文件；为空时用`config/real_robot/<robot_id>_base_driver.yaml`（存在的话） |
+
+`robp_phidgets`的话题都是绝对名（`/motor/...`、`/imu/...`），`robot_drivers.launch.py`把它们重映射到`/robot_N`下，否则同一网络里的四台机器人会互相驱动；编码器频率设为50 Hz。标定参数文件由`tools/base_calibration.py`写入（顶层键`/**`，再接`ros__parameters`），步骤见`docs/real_robot_deploy.md`第5节。软件栈另用`robot_stack.launch.py use_sim_time:=false`启动。
 
 ## 8. 已知限制
 
