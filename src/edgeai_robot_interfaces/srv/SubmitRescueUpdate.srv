@@ -1,0 +1,14 @@
+# Submit an automatically validated Stage 3 update in the shared map frame.
+string run_id
+string map_id
+uint32 map_revision
+uint32 target_revision
+string mission_id
+string update_id
+uint32 base_revision
+# Versioned P4 payload. See docs/stage3_rescue_integration.md.
+string update_json
+---
+bool accepted
+uint32 revision
+string message

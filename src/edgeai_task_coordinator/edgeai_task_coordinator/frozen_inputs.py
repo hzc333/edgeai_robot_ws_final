@@ -60,6 +60,8 @@ class Rules:
                            and math.isfinite(x) and x > 0 for x in (tolerance, arrival, *dwell))
                 or arrival >= tolerance):
             raise ValueError('invalid or missing resolved rescue geometry, tolerance or dwell')
+        if mode == 'competition' and min(dwell) < 10:
+            raise ValueError('competition rescue requires at least 10 seconds of dwell')
         return cls(geometry, tolerance, arrival, *dwell)
 
 
@@ -92,7 +94,11 @@ def load_targets(path, identity, geometry_version, *, official):
         slots = [zone_pose(z['pose']) for z in zones]
         if any(a[:2] == b[:2] for a, b in combinations(slots, 2)):
             raise ValueError(f'{target_id}: duplicate rescue zone positions')
-        targets[target_id] = {'zones': zones, 'slots': slots,
+        reference = row['marker_pose']['position']
+        center = (reference['x'], reference['y'])
+        if not all(math.isfinite(value) for value in center):
+            raise ValueError(f'{target_id}: invalid target reference position')
+        targets[target_id] = {'zones': zones, 'slots': slots, 'center': center,
                               'eligible': row['eligible_for_basic_rescue'] is True}
     return targets, hashlib.sha256(data).hexdigest()
 

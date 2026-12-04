@@ -1,0 +1,66 @@
+# Stage 3 救援分配接口
+
+## 启动和阶段控制
+
+边缘节点在系统管理器已创建运行目录后启动冻结救援协调器。比赛实机需要四台机器人，协调器、系统管理器和机器人使用同一 ROS domain、兼容的 DDS 配置及同步的系统时钟。
+
+```bash
+ros2 launch edgeai_task_coordinator frozen_rescue.launch.py \
+  platform:=real run_directory:=/path/to/run \
+  robot_ids:=robot_1,robot_2,robot_3,robot_4
+```
+
+仿真继续用默认 `platform:=gazebo`，依赖仿真时钟和 Gazebo 接触数据。实机使用系统时钟，依赖各车的导航、急停和本机 watchdog。实机端须提供 `/<robot_id>/state`、`/<robot_id>/phase_ack`、`execute_rescue_task` 和用于让行的 `execute_navigation_goal`。机器人确认必须匹配当前运行和阶段序号。车辆无法执行、但有新鲜的地图位姿和安全停稳确认时，其他可用车辆可以继续，该车仍参与间距检查。无法确认其位置或安全状态时，协调器停止派发并取消当前任务。实机没有 Gazebo 接触统计，监控状态记作未知。底盘驱动启动后还需启动定位、导航及机器人执行和安全节点。
+
+阶段切换及比赛时限继续由系统管理器负责。Stage 3 使用 Stage 2 结束时的位姿，指定起点或人工恢复由系统管理侧按裁判授权配置。
+
+比赛配置已采用草案明确的 10 秒连续停留，低于该值的比赛配置会被拒绝。Stage 1 需提供共享的冻结地图及 `task1/targets.json`。比赛模式下，目标清单必须声明 `rescue_geometry.source=official`，几何版本须与 `system/parameters.yaml` 相同。分配器已用合成的正式清单验证该输入契约。当前目标融合节点仍拒绝比赛模式的救援几何，冻结数据生产侧需补齐该配置和导出路径。 [目标融合节点](../src/edgeai_target_perception/edgeai_target_perception/target_fusion_node.py#L229)
+
+## 更新服务
+
+解释器和验证器处理英文原指令、坐标换算和任务语义，再调用 `/edge/submit_rescue_update`，类型为 `edgeai_robot_interfaces/srv/SubmitRescueUpdate`。保留原始指令和实际 LLM 输出，供最终汇总。
+调用端和 Edge Node 都需要构建并加载包含该服务的 `edgeai_robot_interfaces`。原有 `/edge/mission_plan` 用法继续有效。
+
+- `run_id`、`map_id`、`map_revision`、`target_revision` 取当前 `/competition/state`。
+- `mission_id` 使用当前计划的 ID。若以更新服务开始一个新计划，使用未用过的 ID，首批操作都是 `ADD`，`base_revision` 为 0。现有 `MissionPlan` 启动的计划也从版本 0 开始。
+- `update_id` 在该计划内唯一。同一 ID 重发相同请求时，返回原来接受的版本。每次更新使用上次成功返回的 `revision`。内容修改时使用新 ID。拒绝响应带当前版本和原因。
+- `update_json` 的 `version` 为 1，包含 `steps` 及可选的 `virtual_targets`。示例中的物理目标 ID 必须来自本轮冻结清单。虚拟目标 ID 在同一计划内不可重复，`position` 是共享 `map` 坐标系下的 `[x, y]` 米。相对位置由调用侧换算后再传。
+- 每步必填 `operation`（`ADD` 或 `MODIFY`）、`step_id`、`target_id`、`robot_count`。可选 `priority`（默认 0）、`predecessor_step_ids`、`required_robot_ids`、`release_step_ids`（默认空数组）。`MODIFY` 提交该步骤的完整新定义，目前保持原目标 ID。已完成步骤保存原结果，附加要求使用新步骤。
+- 单车或双车任务分别使用 0.5 m 和 0.7 m 目标中心半径及连续停留判定。3 台及以上的单目标任务会被明确拒绝，等待组织方公布计分规则。
+
+示例更新在原计划中新增虚拟目标，并将正在执行 `scan-assist` 的 `robot_2` 改派过去。若该车空闲或只需等它释放，省略 `release_step_ids`。
+
+```json
+{
+  "version": 1,
+  "virtual_targets": [
+    {"target_id": "virtual-1", "position": [2.5, 3.0]}
+  ],
+  "steps": [
+    {
+      "operation": "ADD",
+      "step_id": "rescue-virtual-1",
+      "target_id": "virtual-1",
+      "robot_count": 1,
+      "required_robot_ids": ["robot_2"],
+      "release_step_ids": ["scan-assist"]
+    }
+  ]
+}
+```
+
+改派来源必须仍在执行且持有指定车辆。同批请求中，每个来源只可释放一次，且不能同时修改该来源步骤。目的步骤的前置条件必须已满足。协调器会取消来源的旧动作并确认释放，优先把指定车辆交给目的步骤，再按原约束重新分配来源步骤；被取消的尝试及后续分配均保留证据。有效更新以整批为单位接受。接受表示进入调度，实际执行仍受地图、车辆状态和安全检查约束。调用侧通过 `/edge/mission_state` 和 `/edge/rescue/status` 观察执行状态及等待原因。
+
+协调器重启会中止旧计划并核对未释放的动作，完成记录继续保留。恢复后以新 `mission_id` 提交后续任务，旧计划的更新请求不会自动执行。
+
+## 阶段导出
+
+Stage 2 冻结且动作释放后、进入 Stage 3 前调用一次，Stage 3 进入 FINISHED 且动作释放后再调用一次。
+
+```bash
+ros2 service call /edge/export_rescue_results std_srvs/srv/Trigger '{}'
+```
+
+成功响应的 `message` 是运行目录下的导出子目录。Stage 2 提供 `task_allocation.csv`、`rescue_results.csv`、`robots.csv`。Stage 3 提供 `task_updates.json`、`rescue_results.csv`、`robots.csv`。Stage 3 的结果包含本轮历次计划的终态，包括因依赖失败而未派发的步骤。时间以各阶段首次启动为零点，车辆列表包含本次配置的所有车辆，位姿缺失或过期时标为不可用。重复调用返回首次成功导出的快照。原始证据仍保留在运行目录。
+
+解释器侧负责提供 `instructions.json` 和 `llm_outputs.json`；由系统管理侧将它们与 P4 的导出文件汇总。当前字段为联调用格式，组织方公布提交细则后再对齐最终字段。

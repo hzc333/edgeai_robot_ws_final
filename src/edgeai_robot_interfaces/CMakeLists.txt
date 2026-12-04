@@ -32,6 +32,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/FinalizeTask1.srv"
   "srv/SetCompetitionPhase.srv"
   "srv/SubmitMission.srv"
+  "srv/SubmitRescueUpdate.srv"
   "srv/ValidateMission.srv"
   "srv/RequestReset.srv"
   "srv/Relocalize.srv"

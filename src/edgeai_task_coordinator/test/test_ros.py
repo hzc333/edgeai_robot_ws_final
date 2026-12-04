@@ -128,9 +128,14 @@ class Harness:
     def _publish_phase(self):
         if self.heartbeat:
             msg = CompetitionState(**self.context, phase=self.phase,
-                                   phase_sequence=self.phase_sequence)
+                                   phase_sequence=self.phase_sequence,
+                                   frozen=self.phase in (2, 4, 6, 7))
             msg.header.stamp.sec = int(self.sim_time)
             msg.header.stamp.nanosec = int(self.sim_time % 1 * 1e9)
+            if getattr(self, 'published_phase_sequence', None) != self.phase_sequence:
+                self.published_phase_sequence = self.phase_sequence
+                self.phase_started_at = msg.header.stamp
+            msg.phase_started_at = self.phase_started_at
             self.phase_pub.publish(msg)
 
     def _set_phase(self, request, response):

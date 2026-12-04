@@ -265,6 +265,34 @@ class DependencyScheduler:
                          'mission_id': self._plan['mission_id'], 'state': int(self._state),
                          'steps': list(self._steps.values()), 'reason': self._reason})
 
+    def revised(self, additions, replacements, stamp, *, requeue=()):
+        """Validate a revision without changing this scheduler or its completed steps."""
+        if self._state == MissionState.ABORTED or _time(stamp) < _time(self._header['stamp']):
+            raise ValueError('mission cannot accept an update in its current state')
+        for sid, replacement in replacements.items():
+            if (sid not in self._steps or self._steps[sid]['state'] in _TERMINAL
+                    or replacement['step_id'] != sid
+                    or replacement['target_id'] != self._steps[sid]['target_id']):
+                raise ValueError(f'{sid}: expected a pending or active step with the same target')
+        requeue = set(requeue)
+        if requeue.intersection(replacements) or any(
+                sid not in self._steps or self._steps[sid]['state'] != StepState.IN_PROGRESS
+                for sid in requeue):
+            raise ValueError('only unchanged active steps can be requeued')
+        plan = dict(self._plan, header=dict(self._header, stamp=stamp), steps=[
+            *(replacements.get(sid, step) for sid, step in self._definitions.items()), *additions,
+        ])
+        revised = DependencyScheduler(plan)
+        for sid in self._steps.keys() - replacements.keys() - requeue:
+            revised._steps[sid] = deepcopy(self._steps[sid])
+            revised._last[sid] = self._last[sid]
+        revised._state = MissionState.EXECUTING if any(
+            step['state'] == StepState.IN_PROGRESS for step in revised._steps.values()
+        ) else MissionState.IDLE
+        revised._reason = _reason()
+        revised._refresh()
+        return revised
+
     def ready_steps(self):
         """Return detached step definitions ordered by descending priority, then step_id."""
         ready = [s for sid, s in self._definitions.items()

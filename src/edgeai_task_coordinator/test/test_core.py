@@ -14,14 +14,21 @@
 
 """Behavioral verification of official geometry and asynchronous failure races."""
 
+import csv
 from dataclasses import replace
+import hashlib
 import json
 import math
 from pathlib import Path
-from types import SimpleNamespace
+import time
+from types import MethodType, SimpleNamespace
 
+from edgeai_robot_interfaces.msg import CompetitionState, RobotPhaseAck, SystemFault
+from edgeai_task_coordinator.coordinator import Coordinator
 from edgeai_task_coordinator.engine import Engine
 from edgeai_task_coordinator.evidence import Journal
+from edgeai_task_coordinator.export import export_stage
+from edgeai_task_coordinator.frozen_inputs import load_targets, Rules
 from edgeai_task_coordinator.mission_execution import MissionExecution
 from edgeai_task_coordinator.model import Configuration, load_configuration, Robot, Settings
 from edgeai_task_coordinator.planning import allocate, GridCost
@@ -43,6 +50,99 @@ def config():
 def samples(target, stamp, *, task='', mode=4):
     return [Robot(f'robot_{i + 1}', stamp, *slot[:2], mode=mode, active_task=task)
             for i, slot in enumerate(target.slots)]
+
+
+def test_real_rescue_requires_current_fleet_acknowledgements():
+    ids = tuple(f'robot_{i}' for i in range(1, 5))
+    phase = CompetitionState(run_id='real-test', phase=CompetitionState.PHASE_TASK2B,
+                             phase_sequence=5, run_mode=CompetitionState.RUN_MODE_COMPETITION)
+    node = SimpleNamespace(
+        phase=phase, real_hardware=True, _now=lambda: 100.0,
+        config=Configuration(ids, ()),
+        robots={rid: Robot(rid, 100.0, 0.0, 0.0) for rid in ids},
+        raw_states={rid: SimpleNamespace(run_id=phase.run_id) for rid in ids},
+        hardware_acks={})
+    for method in ('_current_hardware_ack', '_can_use_hardware'):
+        setattr(node, method, MethodType(getattr(Coordinator, method), node))
+    for rid in ids:
+        ack = RobotPhaseAck(robot_id=rid, run_id=phase.run_id, phase=phase.phase,
+                            phase_sequence=phase.phase_sequence, phase_received=True,
+                            ready_for_phase=True)
+        Coordinator._on_hardware_ack(node, ack, rid)
+    assert Coordinator.hardware_ready(node)
+    assert not Coordinator.hardware_ready(node, stopped=True)
+    ack.faults = [SystemFault(severity=SystemFault.SEVERITY_ERROR)]
+    assert not Coordinator.hardware_ready(node)
+    ack.safe = ack.actions_cancelled = ack.zero_velocity_commanded = True
+    assert Coordinator.hardware_ready(node)
+    assert not Coordinator.hardware_robot_ready(node, ids[-1], 100.0)
+    assert Coordinator.hardware_robot_ready(node, ids[0], 100.0)
+    node.robots[ids[-1]] = replace(node.robots[ids[-1]], active_task='in-flight')
+    assert not Coordinator.hardware_ready(node)
+    node.robots[ids[-1]] = replace(node.robots[ids[-1]], active_task='')
+    node.hardware_acks[ids[-1]] = (ack, time.monotonic() - 3.0)
+    assert not Coordinator.hardware_ready(node)
+    phase.phase_sequence += 1
+    assert not Coordinator.hardware_ready(node)
+
+
+def test_competition_rejects_dwell_below_draft_minimum(tmp_path):
+    rescue = {'geometry_version': 'draft', 'position_tolerance_m': 0.15,
+              'arrival_xy_tolerance_m': 0.08, 'normal_dwell_s': 10.0,
+              'cooperative_dwell_s': 9.99}
+    path = tmp_path / 'parameters.yaml'
+    phase = CompetitionState(run_mode=CompetitionState.RUN_MODE_COMPETITION)
+
+    def load():
+        data = yaml.safe_dump({'run_mode': 'competition', 'values': {'rescue': rescue}}).encode()
+        path.write_bytes(data)
+        phase.parameters_sha256 = hashlib.sha256(data).hexdigest()
+        return Rules.load(path, phase, None, test_mode=False)
+
+    with pytest.raises(ValueError, match='at least 10 seconds'):
+        load()
+    rescue['cooperative_dwell_s'] = 10.0
+    rules = load()
+    assert rules.normal_dwell == rules.cooperative_dwell == 10.0
+
+
+def test_competition_accepts_versioned_official_rescue_targets(tmp_path):
+    fixture = (Path(__file__).resolve().parents[2] / 'edgeai_rescue_coordinator/test/fixtures'
+               / 'task1_targets.complete.example.json')
+    document = json.loads(fixture.read_text())
+    version = document['rescue_geometry']['version']
+    identity = (document['run_id'], document['map']['map_id'],
+                document['map']['revision'], document['revision'])
+    path = tmp_path / 'targets.json'
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='does not match'):
+        load_targets(path, identity, version, official=True)
+    document['rescue_geometry']['source'] = 'official'
+    path.write_text(json.dumps(document))
+    targets, _ = load_targets(path, identity, version, official=True)
+    assert len(targets['T1']['slots']) == 1 and len(targets['TC1']['slots']) == 2
+    assert targets['T1']['center'] == (1.3, 2.1)
+
+
+def test_stage2_export_preserves_original_snapshot_and_pending_targets(tmp_path):
+    journal = Journal(tmp_path, {'run_id': 'export-test'})
+    try:
+        event = {'scoring_stage': 1, 'mission_id': '', 'step_id': '', 'target_id': 'S1',
+                 'task_id': 'first', 'robot_ids': ['robot_1']}
+        journal.event(dict(event, type='ASSIGNED', sim_time=101.0))
+        journal.event(dict(event, type='COMPLETED', sim_time=115.0))
+        robots = {'robot_1': Robot('robot_1', 116.0, 1.0, 2.0), 'robot_2': None}
+        directory = export_stage(journal, 1, 100.0, ['S1', 'C1'], robots)
+        with (directory / 'task_allocation.csv').open() as stream:
+            assert next(csv.DictReader(stream))['time_s'] == '1.0'
+        with (directory / 'rescue_results.csv').open() as stream:
+            rows = {r['target_id']: r for r in csv.DictReader(stream)}
+        assert rows['S1']['completed_at_s'] == '15.0' and rows['C1']['status'] == 'pending'
+        snapshot = (directory / 'robots.csv').read_bytes()
+        assert export_stage(journal, 1, 100.0, [], {}) == directory
+        assert (directory / 'robots.csv').read_bytes() == snapshot
+    finally:
+        journal.close()
 
 
 @pytest.mark.parametrize('field,value', [
