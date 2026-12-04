@@ -2,7 +2,7 @@
 
 本仓库目前只在 Gazebo 里运行过。这份清单列出仿真里默认成立、换到实机必须测量、标定或决定的事项，以及第一次上机的顺序。实机驱动、话题和标定方法以组织方的 Technical Tutorial 为准；它公布后先对照第 1 节，再逐项处理其余各节。
 
-硬件（规则书 2.1）：差速底盘，Phidgets 4A DC 电机控制器和 VINT Hub，Pololu 50:1 电机带 64 CPR 编码器（输出轴每转 3200 计数），BaneBots 3 7/8 英寸轮，Intel RealSense D435i，SLAMTEC RPLIDAR（A1），Phidgets IMU，Intel NUC11 加 GT 1030。
+硬件（规则书 2.1）：差速底盘，Phidgets 4A DC 电机控制器和 VINT Hub，Pololu 50:1 电机带 64 CPR 编码器（规则书注释为输出轴每转 3200 计数，去年的参考实现用 48×64=3072），BaneBots 3 7/8 英寸轮，Intel RealSense D435i，SLAMTEC RPLIDAR（A1），Phidgets IMU，Intel NUC11 加 GT 1030。
 
 ## 1. 驱动必须提供的接口
 
@@ -18,6 +18,7 @@
 
 - **TF**：`robot_N/base_footprint` 是两个驱动轮轴中点在地面上的投影（ADR-0002）。`robot_state_publisher` 按 URDF 发布 `base_footprint` 到 `lidar_link`、`camera_optical_frame` 的静态变换，帧名都带 `robot_N/` 前缀。
 - **驱动自己要有命令超时**：看门狗门控时以 20 Hz 发零速度；但看门狗进程本身挂掉时没有人再发零速度，驱动必须在一段时间（建议 ≤0.5 s）收不到 `cmd_vel` 时自行停车。Gazebo 会一直执行最后一条命令，仿真测不到这一点。
+- **实机上的驱动**：组织方的 `robp_phidgets`（https://github.com/KTH-CAS-UAV/robp_robot，vt26 分支）只有电机占空比输入和编码器计数输出；`edgeai_robot_bringup` 的 `base_driver` 在它上面提供 `cmd_vel` 速度闭环、`odom` 和 TF、命令超时（0.5 s），`real_robot.launch.py` 把它们和 `robot_state_publisher`、LiDAR 一起启动，并把 `robp_phidgets` 的绝对话题重映射到 `/robot_N` 下（见该包 README 第 7 节）。相机还没接入。
 - **深度图和点云**：目前软件栈不用（`use_depth: false`）。IMU 话题也没有节点使用。
 - 检查方法：`tools/robot_preflight.py --robot robot_N`（第 8 节）。
 
@@ -25,7 +26,8 @@
 
 | 项目 | 现在的值（文件） | 怎么做 |
 |---|---|---|
-| 轮半径、轮距 | 0.049 m、0.300 m（`edgeai_robot_real.urdf.xacro`） | 直行 2 m 量实际距离修正轮半径；原地转 10 圈量角度修正轮距。编码器按输出轴每转 3200 计数换算，最终用整车标定值（规则书 2.1） |
+| 轮半径、轮距、每转计数 | URDF 0.049 m、0.300 m（`edgeai_robot_real.urdf.xacro`）；`base_driver` 0.04921 m、0.30 m、3072 | 直行 2 m 量实际距离修正轮半径；原地转 10 圈量角度修正轮距；先确认每转计数（3072 还是 3200）。标定值写进 `base_driver` 参数文件（`real_robot.launch.py base_driver_params:=`），URDF 同步更新 |
+| 速度环 | `base_driver` 的 `feedforward_duty_per_radps` 0.048、`static_duty` 0.04、`kp` 0.02、`ki` 0.15 | 架空车轮：逐步加占空比找到刚好转动的值（`static_duty`），记几个占空比下的稳态轮速求前馈；再落地看 `odom` 速度跟随 `cmd_vel` 的误差和振荡调 `kp`、`ki` |
 | 车体轮廓 | 轴前 0.115 m、轴后 0.315 m、半宽 0.175 m | 实测外形（含线缆、凸出件）。轮廓在多个文件里各有一份，要一起改，见下表 |
 | LiDAR 安装 | `lidar_link` (0.0125, 0.080, 0.155)，朝前 | 量位置；放在长直墙前看扫描是否和墙平行，校正朝向。检查车体是否挡住部分扫描角度（需要时设角度范围或用激光滤波） |
 | 相机安装 | `camera_link` (0.0875, 0, 0.100)，上仰 15° | 量位置和俯仰角；最终比赛的标记高度公布后复核俯仰角（`edgeai_robot_description/README.md`） |
@@ -93,7 +95,7 @@
 
 每一步通过后再做下一步；单台机器人做完前不要上多台。
 
-1. 驱动和 `robot_state_publisher` 起来，`tools/robot_preflight.py --robot robot_1` 全部通过（机器人静止）。
+1. `real_robot.launch.py robot_id:=robot_1`（驱动、`robot_state_publisher`、LiDAR）起来，`tools/robot_preflight.py --robot robot_1` 全部通过（机器人静止）。可先在笔记本上用 `hardware:=fake lidar:=false` 演练一遍。
 2. 架空车轮，低速限速下用开发模式手动控制，确认转向、方向和停车；停掉看门狗，确认驱动超时停车。
 3. 落地标定轮半径和轮距（第 2 节），更新 URDF 后重新运行 preflight。
 4. 检查 LiDAR 朝向和遮挡、相机内参和俯仰角；在 1–2 m 处识别一个标记，核对检测位置。

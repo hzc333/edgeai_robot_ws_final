@@ -30,6 +30,8 @@ setup(
         'console_scripts': [
             'safety_watchdog = edgeai_robot_bringup.safety_watchdog:main',
             'robot_agent = edgeai_robot_bringup.robot_agent:main',
+            'base_driver = edgeai_robot_bringup.base_driver:main',
+            'fake_motor_board = edgeai_robot_bringup.fake_motor_board:main',
         ],
     },
 )

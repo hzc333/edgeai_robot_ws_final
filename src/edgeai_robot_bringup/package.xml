@@ -20,6 +20,7 @@
   <depend>std_srvs</depend>
   <depend>action_msgs</depend>
   <depend>builtin_interfaces</depend>
+  <depend>robp_interfaces</depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>edgeai_robot_description</exec_depend>

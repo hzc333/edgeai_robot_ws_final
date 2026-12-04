@@ -1,12 +1,13 @@
 # edgeai_robot_bringup
 
-机器人启动包：多机器人仿真启动、每台机器人的软件栈启动，以及速度安全看门狗`safety_watchdog`。
+机器人启动包：多机器人仿真启动、每台机器人的软件栈启动、速度安全看门狗`safety_watchdog`，以及实机底盘驱动`base_driver`。
 
 | 项目 | 内容 |
 |---|---|
 | 已实现 | 多机器人仿真启动；`safety_watchdog`（ADR-0003）及其测试；`robot_stack.launch.py`（看门狗 + 可选Nav2） |
 | 已实现 | `robot_agent`：RobotState、阶段确认、`execute_navigation_goal`和`execute_rescue_task`“到达并保持” |
-| 未实现 | 实机启动 |
+| 已实现，未上机 | 实机底盘：`base_driver`（`cmd_vel`→电机占空比的速度闭环、编码器里程计）、`fake_motor_board`、`real_robot.launch.py`（见第7节） |
+| 未实现 | 实机相机接入（话题和坐标系名对齐） |
 
 ## 1. 文件清单
 
@@ -19,6 +20,10 @@
 | `launch/sim_multi_robot.launch.py` | 启动Gazebo世界、1～4台仿真机器人以及各自的软件栈，可选RViz；`robots_file`选出生位姿文件，`nav_modes`、`parked`、`parked_map_origin`按机器人覆盖导航模式和停放；`rescue_straight_max_m`传给每台机器人的软件栈 |
 | `launch/midterm_sim.launch.py` | 中期检查仿真入口：中期场地、两台机器人在起始区；`part:=1`建图＋停放，`part:=2`预建地图＋AMCL。见第5.1节 |
 | `test/test_safety_watchdog.py` | 看门狗测试：纯逻辑测试和ROS通信测试（见第5节） |
+| `edgeai_robot_bringup/base_driver.py` | 实机底盘驱动，入口`ros2 run edgeai_robot_bringup base_driver`，见第7节；运动学、里程计积分和单轮速度环是纯函数和小类，便于测试 |
+| `edgeai_robot_bringup/fake_motor_board.py` | 组织方`robp_phidgets`电机和编码器的替身（同样的话题和消息），带死区、一阶响应和左右电机不等，用于不接机器人的测试 |
+| `launch/real_robot.launch.py` | 一台实机的硬件侧：`robot_state_publisher`、电机和编码器（`hardware:=robp`或`fake`）、`base_driver`、LiDAR，见第7节 |
+| `test/test_base_driver.py` | 底盘驱动测试：运动学和里程计、速度环（前馈、死区、抗积分饱和、弱电机的稳态误差），以及和`fake_motor_board`一起的闭环、`cmd_vel`中断、编码器中断和静止起步测试 |
 | `test/test_copyright.py`、`test_flake8.py`、`test_pep257.py` | 版权头、代码风格和文档字符串检查 |
 | `config/.gitkeep` | 占位，将来放机器人代理的参数 |
 | `edgeai_robot_bringup/__init__.py` | Python包入口 |
@@ -240,9 +245,46 @@ pixi run test     # 或只测本包：colcon test --packages-select edgeai_robot
 
 `test/test_robot_agent.py`覆盖救援动作：到达后保持直到被释放（`RELEASED_BY_COORDINATOR`）、保持超时、被推离后重新逼近（沿车身方向被推时直线倒车、不发Nav2目标，横向被推时用Nav2）、保持中阶段变化、到达容差为0被拒、逼近失败（BLOCKED）和两次逼近仍超差（FAILED）、直线进入每次都偏航时退回接近点并补偿偏差后重进（不发Nav2目标）；以及纯逻辑：模式优先级、Nav2错误码映射、容差和协方差判定、直线回位判定、退回距离和瞄准点补偿；以及使用模拟Nav2/TF/里程计/AMCL的行为测试：状态内容、导航成功与NAVIGATING模式、EXPLORING模式、各类拒绝（`run_id`、地图版本、未定位、Nav2未active、FROZEN）、Nav2错误105→BLOCKED和208→FAILED、精确逼近两次后仍超差→FAILED、取消、阶段变化、急停及旧`generation`被忽略、超时、停不下来时报告`COMMAND_TIMEOUT`、激光中断报告`SENSOR_UNAVAILABLE`。
 
-## 7. 已知限制
+## 7. 实机底盘：base_driver 与 real_robot.launch.py
 
-- 目前只有仿真启动；实机启动等组织方技术教程后实现。接入时要准备的事项见 `docs/real_robot_checklist.md`。
+组织方的机器人软件（https://github.com/KTH-CAS-UAV/robp_robot，vt26 分支）里，`robp_phidgets`节点只提供电机占空比输入和编码器计数输出，没有速度闭环和里程计（去年的参考实现也是开环占空比）。`base_driver`补上这两样，接口对齐`docs/real_robot_checklist.md`第1节：
+
+| 话题（`/robot_N`下） | 类型 | 方向 | 说明 |
+|---|---|---|---|
+| `cmd_vel` | `geometry_msgs/Twist` | 订阅 | 只有看门狗发布（ADR-0003） |
+| `motor/encoders` | `robp_interfaces/Encoders` | 订阅 | 两侧前进计数都增加；速度由相邻两条消息的计数差和时间戳差算出 |
+| `motor/duty_cycles` | `robp_interfaces/DutyCycles` | 发布 | 两侧都在[-1, 1]，正数前进 |
+| `odom` | `nav_msgs/Odometry` | 发布 | `robot_N/odom`→`robot_N/base_footprint`，同时发布同名TF；编码器消息到达时发布，编码器不报时按`odom_rate_hz`补发 |
+| `joint_states` | `sensor_msgs/JointState` | 发布 | 驱动轮角度（脚轮为0），给`robot_state_publisher` |
+
+- 速度环：`cmd_vel`换算成左右轮目标角速度；每个编码器消息更新一次，占空比 = `feedforward_duty_per_radps`×目标 + `static_duty`（克服电机死区）+ `kp`×误差 + `ki`×积分，限幅`max_duty`；输出饱和时积分不再增长。
+- 停车：零速度命令、`cmd_vel`超过`cmd_timeout_s`（0.5 s，看门狗进程挂了）没来时占空比为0并清积分。行驶中编码器超过`encoder_timeout_s`（0.3 s）没消息时停车；静止时允许开环起步这么长时间（编码器可能只在变化时上报），仍没消息就停。`base_driver`自己挂了时，`robp_phidgets`在失联500 ms后自行停电机。
+- 里程计：按编码器增量在中点航向积分。
+
+| 参数 | 默认值 | 来源/说明 |
+|---|---|---|
+| `wheel_radius_m` | 0.04921 | 去年参考实现 |
+| `wheel_separation_m` | 0.30 | 实测轮距；参考实现用0.31里程计更准 |
+| `ticks_per_rev` | 3072 | 参考实现的48×64；规则书注释写3200，实测标定 |
+| `feedforward_duty_per_radps` | 0.048 | 按电机空载约200 rpm估计（占空比1.0约21 rad/s） |
+| `static_duty` | 0.04 | 死区估计 |
+| `kp`、`ki` | 0.02、0.15 | 在`fake_motor_board`上调的起始值 |
+| `max_duty` | 0.8 | — |
+| `cmd_timeout_s`、`encoder_timeout_s` | 0.5、0.3 | — |
+| `odom_rate_hz` | 30 | 编码器不报时的补发频率 |
+
+```bash
+# 机器人上（需要组织方的robp_phidgets和sllidar_ros2）
+ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1
+# 不接机器人：假电机板，不开LiDAR
+ros2 launch edgeai_robot_bringup real_robot.launch.py hardware:=fake lidar:=false
+```
+
+`robp_phidgets`的话题都是绝对名（`/motor/...`、`/imu/...`），启动文件把它们重映射到`/robot_N`下，否则同一网络里的四台机器人会互相驱动；编码器频率设为50 Hz。`base_driver_params:=<yaml>`传入标定后的参数（YAML顶层键为`/robot_N/base_driver`或`/**`，再接`ros__parameters`）。软件栈另用`robot_stack.launch.py use_sim_time:=false`启动。
+
+## 8. 已知限制
+
+- 实机底盘只在`fake_motor_board`上测过；轮子常数和增益都要在机器人上标定（`docs/real_robot_checklist.md`第2、7节）。相机没有接入：RealSense的话题和坐标系名与`target_detector`期望的（`camera/image`、`robot_N/camera_optical_frame`）不同。
 - 机器人ID只能是`robot_1`～`robot_4`。
 - **定位误差占用救援区余量**：代理按AMCL估计判断到达，真实误差可能超过到达容差。裁判按真实位置判定，官方容差公布后需复核到达容差和停车点位置。
 - 重新逼近：沿车身方向被推开时直线回位；被横向推开时仍要原地转向，靠墙时可能触发停车区而BLOCKED。
