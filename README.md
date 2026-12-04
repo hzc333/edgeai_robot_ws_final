@@ -311,7 +311,7 @@ pixi run practice --arena runs/practice-arenas/seed-3 --robots 4 --check-localiz
 | 阶段 | 发生了什么 |
 |---|---|
 | PREPARATION | robot_1 为 SLAM 模式；robot_2 停放（它在地图中的位置照常发布，robot_1 能避开它） |
-| TASK1 | 前沿探索，途中检测标记 → robot_1 回起点（失败时重试） → 请求 HANDOVER |
+| TASK1 | 前沿探索，途中检测标记 → 摄像头覆盖补看 → robot_1 原地停（中期救援或有场外等待机器人时回起点，失败时重试） → 请求 HANDOVER |
 | HANDOVER | 停止 SLAM 并冻结地图（清掉停放的 robot_2）；感知模块发布冻结的 Task 1 目标快照；操作员调用 `/edge/finalize_task1` |
 | TASK2A | 两台机器人重新定位（AMCL）；救援协调取地图和目标，先救援 S1，再救援 C1，完成后请求 FROZEN |
 | FINISHED | 封存证据并审计 |

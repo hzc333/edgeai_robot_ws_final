@@ -201,8 +201,8 @@ class MissionHarness(Harness):
                            r.pose.pose.position.y - goal.pose.position.y) <= task.zone_tolerance_m
             for rid, goal in zip(task.assigned_robot_ids, task.goal_poses))
 
-    def wait_state(self, state):
-        assert wait_for(lambda: self.states and self.states[-1].state == state, timeout=8)
+    def wait_state(self, state, timeout=8):
+        assert wait_for(lambda: self.states and self.states[-1].state == state, timeout=timeout)
         return self.states[-1]
 
     def wait_released(self):
@@ -539,7 +539,8 @@ def test_frozen_targets_use_real_dwell_and_rescore_in_task2b(mission_harness):
     first, second = h.assignments[:2]
     assert set(first.assigned_robot_ids).isdisjoint(second.assigned_robot_ids)
     stage_a = RescueEvent.STAGE_TASK2A
-    assert wait_for(lambda: set(completions(stage_a)) == ids, timeout=20)
+    # Development dwell is the rulebook's 10 s: four targets need two rounds of four robots.
+    assert wait_for(lambda: set(completions(stage_a)) == ids, timeout=40)
     assert all(e.dwell_elapsed.sec >= 3 and not e.mission_id
                for e in completions(stage_a).values())
     h.wait_released()
@@ -553,7 +554,8 @@ def test_frozen_targets_use_real_dwell_and_rescore_in_task2b(mission_harness):
     instruction = re.search(r'Example instruction: “(.*?)”', rulebook).group(1)
     intake = h.submit_instruction(instruction)
     assert intake.outcome == MissionIntakeResult.OUTCOME_ACCEPTED
-    terminal = h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    # Three dependent stages (T2, then T1 and T3, then TC1) of 10 s dwell each.
+    terminal = h.wait_state(MissionExecutionState.STATE_COMPLETED, timeout=60)
     assert terminal.mission_id == intake.mission_id
     h.wait_released()
     stage_b = RescueEvent.STAGE_TASK2B
@@ -612,7 +614,7 @@ def test_blocked_target_is_retried_then_task2a_freezes_without_it(
     # The fixture models a blocked region, independent of the other robot.
     monkeypatch.setattr(mission_execution.MissionExecution, '_near_route', lambda *args: False)
     h = mission_harness
-    x, y = 1.3, 2.6   # T1's rescue zone in the fixture
+    x, y = 1.3, 2.48   # T1's rescue zone in the fixture
     for mock in h.mocks:
         mock.blocked_region = [(x - 0.3, y - 0.3), (x + 0.3, y - 0.3),
                                (x + 0.3, y + 0.3), (x - 0.3, y + 0.3)]
@@ -636,7 +638,7 @@ def test_retry_prefers_a_robot_that_did_not_just_fail(
     # The fixture models a blocked region, independent of the other robot.
     monkeypatch.setattr(mission_execution.MissionExecution, '_near_route', lambda *args: False)
     h = mission_harness
-    x, y = 1.3, 2.6   # T1's rescue zone; robot_2 starts closest to it but gets stuck
+    x, y = 1.3, 2.48   # T1's rescue zone; robot_2 starts closest to it but gets stuck
     h.mocks[1].blocked_region = [(x - 0.3, y - 0.3), (x + 0.3, y - 0.3),
                                  (x + 0.3, y + 0.3), (x - 0.3, y + 0.3)]
     h.mocks[1].linear_speed = 0.1   # reports the block on its way, not from inside the slot
@@ -656,7 +658,7 @@ def test_robot_parked_on_a_zone_keeps_it(mission_harness):
     h = mission_harness
     # robot_1 still holds TC1's zone 0 from an earlier rescue. robot_2 is nearer zone 0 than
     # zone 1, but moving robot_1 sideways to zone 1 is the harder manoeuvre.
-    h.mocks[0].pose[:] = [3.5, 0.1, 0.0]
+    h.mocks[0].pose[:] = [3.4, 0.1, 0.0]
     h.mocks[1].pose[:] = [2.5, 0.1, 0.0]
     start_task2a(h)
     first_active = {}

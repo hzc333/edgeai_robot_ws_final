@@ -304,9 +304,12 @@ class ExplorationCoordinator(Node):
         # Route points always run: they also map the rescue slots near each marker.
         while self.extra and self.extra[0][0] == 'view' and self.extra[0][1] in self.detected:
             self.extra.pop(0)
-        # Coverage viewpoints only while coverage_reserve_s of Task 1 remain for the way home.
+        # Coverage viewpoints only while coverage_reserve_s of Task 1 remain for the way home;
+        # without a way home they run until the time limit.
         elapsed = (self.get_clock().now().nanoseconds - self.start_ns) / 1e9
-        if elapsed > self.progress.time_limit - self.get_parameter('coverage_reserve_s').value:
+        reserve = (self.get_parameter('coverage_reserve_s').value
+                   if self.get_parameter('return_pose_id').value else 0.0)
+        if elapsed > self.progress.time_limit - reserve:
             skipped = [e for e in self.extra if e[1].startswith('coverage-')]
             if skipped:
                 self.get_logger().warning(

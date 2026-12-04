@@ -6,13 +6,20 @@ schema_version: 1
 # 开发救援几何。坐标约定和公式见docs/marker_and_rescue_geometry.md：
 # 偏移沿目标坐标系x_T（Marker正面法线）和y_T；lateral_offsets_m[i]对应救援区i。
 # version必须与competition_parameters.yaml中development.rescue.geometry_version一致。
+# 最终比赛规则书草案（Stage 2 第4.3/4.4节）按机器人底盘中心到Marker地面投影点的距离判定：
+# 普通≤0.5 m，协同两台都≤0.7 m。机器人停在救援区中心的到达容差（0.08）内，已停在
+# 区内的机器人在0.10 m内原地保持（mission_execution.PARKED_MARGIN_M），所以离Marker
+# 最远：普通0.38+0.10=0.48，协同hypot(0.40, 0.30)+0.10=0.60。普通救援区不能再近：离Marker
+# 不到约0.38 m就进了支架周围Nav2当作不可通行的一圈（足迹加0.15 m padding），Nav2停在
+# 半路，斜着补的直线进入又被DriveOnHeading的碰撞检查拒绝。协调器按救援区中心加
+# position_tolerance_m（0.15）判定完成，普通的上界0.53 m比规则宽，靠停车精度保证在界内。
 rescue_geometry:
-  version: "development-v1"
+  version: "final-draft-v1"
   zone_orientation: "face_marker"
   normal:
-    forward_offset_m: 0.50
+    forward_offset_m: 0.38
   cooperative:
-    forward_offset_m: 0.50
+    forward_offset_m: 0.40
     lateral_offsets_m: [-0.30, 0.30]
 
 scenarios:

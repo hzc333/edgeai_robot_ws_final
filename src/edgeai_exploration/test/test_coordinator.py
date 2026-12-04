@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Post-exploration return to the start area: a failed return is retried."""
+"""Post-exploration goals: coverage rounds, time reserve and the way home."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -64,11 +64,12 @@ def test_failed_viewpoint_is_not_retried():
 
 def test_coverage_viewpoints_are_dropped_when_task1_time_runs_short():
     view = ('view', 'coverage-1.1', 2.0, 2.0, 0.0)
-    parameters = {'coverage_reserve_s': 90.0, 'coverage_rounds': 4}
+    parameters = {'coverage_reserve_s': 90.0, 'coverage_rounds': 4,
+                  'return_pose_id': 'midterm_robot_1'}
 
-    def coordinator(elapsed_s):
+    def coordinator(elapsed_s, extra=(view, HOME)):
         return SimpleNamespace(
-            reason='no_reachable_frontiers', extra=[view, HOME], pending=False,
+            reason='no_reachable_frontiers', extra=list(extra), pending=False,
             coverage_rounds=1, coverage_views=Mock(return_value=[]),
             goal_handle=None, dwell_until=None, detected=set(), start_ns=0,
             progress=SimpleNamespace(time_limit=600.0), robot=None, publish=Mock(),
@@ -84,11 +85,17 @@ def test_coverage_viewpoints_are_dropped_when_task1_time_runs_short():
     assert ExplorationCoordinator.after_exploration(late)
     assert late.extra == [HOME]                 # time left only for the way home
     assert not late.coverage_views.called       # and no further coverage round
+    # Without a way home (final rules: stop in place) coverage runs up to the time limit.
+    parameters['return_pose_id'] = ''
+    in_place = coordinator(520.0, extra=[view])
+    assert ExplorationCoordinator.after_exploration(in_place)
+    assert in_place.extra == [view]
 
 
 def test_coverage_is_replanned_after_each_batch_while_time_remains():
     view = ('view', 'coverage-2.1', 2.0, 2.0, 0.0)
-    parameters = {'coverage_reserve_s': 90.0, 'coverage_rounds': 3}
+    parameters = {'coverage_reserve_s': 90.0, 'coverage_rounds': 3,
+                  'return_pose_id': 'midterm_robot_1'}
     coordinator = SimpleNamespace(
         reason='no_reachable_frontiers', extra=[HOME], pending=False, goal_handle=None,
         dwell_until=None, detected=set(), start_ns=0, coverage_rounds=1,

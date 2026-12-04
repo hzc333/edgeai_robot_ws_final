@@ -366,13 +366,16 @@ class SystemManager(Node):
                 if not self.handover_ready or destination == 5:
                     self.relocalize(self.robots, handover=destination == 3,
                                     task2b=destination == 5)
-            if destination == 2 and self.policy.state.phase == 1:
-                self.handover_pose = self.robot_states.get('robot_1', (None,))[0]
             self.change(destination, requester, request.reason)
             if destination in (2, 4, 6, 7):
                 self.wait(self.safe, self.contract['timeouts_s']['phase_ack'],
                           'safe phase acknowledgements missing')
             if destination == 2:
+                # robot_1's SLAM pose, the hint for its AMCL start on the frozen map. Taken
+                # once the robots acknowledged standstill: at the Task 1 time limit robot_1
+                # may be turning towards a viewpoint, and a pose from before it stopped is
+                # off by degrees (far walls then miss the map in the scan match).
+                self.handover_pose = self.robot_states.get('robot_1', (None,))[0]
                 result = self.call(self.freeze_client, Trigger.Request(), 20.0)
                 if not result.success:
                     raise ValueError(result.message)

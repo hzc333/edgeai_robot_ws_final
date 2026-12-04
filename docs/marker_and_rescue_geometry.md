@@ -49,7 +49,7 @@ z_T = y_M   （Marker竖直安装时为竖直向上）
 - 比赛模式：不得生成救援区，`Target.rescue_poses`和`targets.json`中的`rescue_zones`为空。
 - 开发/演练模式：使用`config/development_scenarios.yaml`中的`rescue_geometry`，并把其`version`写入`targets.json.rescue_geometry`。
 
-开发几何`development-v1`的定义（偏移均在目标坐标系`T`的水平面内）：
+开发几何`final-draft-v1`的定义（偏移均在目标坐标系`T`的水平面内）：
 
 ```text
 普通目标：zone_0 = p + forward_offset * x_T
@@ -60,7 +60,18 @@ z_T = y_M   （Marker竖直安装时为竖直向上）
 
 其中`p`是Marker中心在`map`中的水平位置。协同目标的区编号`i`就是`RescueTask.goal_poses`、`ExecuteRescueTask.rescue_zone_index`和`RescueEvent.rescue_zone_indices`中的编号。
 
-规则3.3说明救援完成不要求特定朝向，因此救援区yaw只用于导航，不参与占用判定。占用判定只比较机器人`base_footprint`在`map`中的水平位置与救援区中心的距离是否不超过`zone_tolerance_m`。
+救援完成不要求特定朝向，因此救援区yaw只用于导航，不参与占用判定。占用判定只比较机器人`base_footprint`在`map`中的水平位置与救援区中心的距离是否不超过`zone_tolerance_m`。
+
+最终比赛规则书草案（Stage 2 第4.3/4.4节）不再定义救援区，而是按机器人底盘中心到Marker地面投影点`p`的距离判定：普通目标一台≤0.5 m，协同目标两台都≤0.7 m，静止连续10 s。`final-draft-v1`的救援区就是导航停车点：机器人停在中心的到达容差（`arrival_xy_tolerance_m`，0.08 m）内，已停在区内的机器人在0.10 m内原地保持（`mission_execution.PARKED_MARGIN_M`），所以离`p`最远是"中心距离 + 0.10 m"：
+
+| 类型 | forward_offset_m | lateral_offsets_m | 救援区中心到`p` | 机器人最远 | 规则上限 |
+|---|---:|---|---:|---:|---:|
+| 普通 | 0.38 | — | 0.38 m | 0.48 m | 0.5 m |
+| 协同 | 0.40 | ±0.30 | 0.50 m | 0.60 m | 0.7 m |
+
+普通救援区不能再靠近Marker：离Marker不到约0.38 m时，救援区落在支架周围Nav2视为不可通行的一圈里（机器人足迹加0.15 m padding），Nav2停在半路，斜着补的直线进入又被DriveOnHeading的碰撞检查拒绝。
+
+协调器仍按"到救援区中心不超过`position_tolerance_m`（0.15 m）"判定完成，普通目标的上界0.53 m比规则宽；在界内靠的是上面的停车精度。改成按到`p`的距离判定是后续工作。
 
 ## 4. 示例
 
@@ -68,12 +79,12 @@ z_T = y_M   （Marker竖直安装时为竖直向上）
 
 | 目标 | Marker位置 | marker_yaw | 救援区 |
 |---|---|---:|---|
-| T1（普通） | (1.30, 2.10) | +pi/2 | zone_0 (1.30, 2.60)，yaw -pi/2 |
-| TC1（协同） | (3.00, 0.40) | 0 | zone_0 (3.50, 0.10)，zone_1 (3.50, 0.70)，yaw -pi |
+| T1（普通） | (1.30, 2.10) | +pi/2 | zone_0 (1.30, 2.48)，yaw -pi/2 |
+| TC1（协同） | (3.00, 0.40) | 0 | zone_0 (3.40, 0.10)，zone_1 (3.40, 0.70)，yaw -pi |
 
 `tools/validate_project_contracts.py`会按本节公式重新计算样例中的救援区并比较。
 
 ## 5. 待组织方确认
 
 - Marker安装方式（竖直/水平）、安装高度和朝向。
-- 官方救援区几何是否以Marker中心、法线方向定义；正式规则公布后，以新版本几何替换`development-v1`，本文档同步升级版本。
+- 判定距离的测量方法和"静止"的容差（规则书草案说比赛前公布）；公布后若需要，以新版本几何替换`final-draft-v1`，本文档同步升级版本。

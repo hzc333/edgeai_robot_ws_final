@@ -112,7 +112,11 @@ def setup(context):
             ['robot_2:midterm_robot_2'] + [f'{r}:handover_{r}' for r in waiting])
         mapping['odom_frame'] = 'robot_1/arena_odom'
         mapping['clear_robot_ids'] = 'robot_2'
-        explorer = {'return_pose_id': 'midterm_robot_1'}
+        # The final rules end exploration where robot_1 stands. It still drives back for
+        # the midterm Part 2 (both robots start in the start area) and when waiting robots
+        # are placed at the handover poses next to it.
+        if rescue == 'midterm' or waiting:
+            explorer = {'return_pose_id': 'midterm_robot_1'}
     edge = [
         Node(package='edgeai_system_manager', executable='system_manager', output='screen',
              parameters=[shared, manager]),

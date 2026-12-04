@@ -149,7 +149,7 @@ class TargetFusionNodeTests(unittest.TestCase):
         self.assertEqual(target.observation_count, 1)
         self.assertFalse(target.eligible_for_basic_rescue)
         self.assertEqual(len(target.rescue_poses), 1)
-        self.assertAlmostEqual(target.rescue_poses[0].pose.position.x, .7)
+        self.assertAlmostEqual(target.rescue_poses[0].pose.position.x, .58)
         self.assertAlmostEqual(target.rescue_poses[0].pose.position.y, -.1)
         self.assertAlmostEqual(target.rescue_poses[0].pose.position.z, 0.)
 

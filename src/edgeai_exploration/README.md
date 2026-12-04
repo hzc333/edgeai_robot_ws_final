@@ -82,15 +82,18 @@ ros2 launch edgeai_system_manager task1.launch.py run_id:=new
   前沿探索结束后（时间用完时除外），在可达的目标格上按 `coverage_spacing_m=0.15` 间隔找观察位姿，
   贪心地选能看到最多未看过表面的位置和朝向，直到新增少于 `coverage_min_cells=3` 格或达到
   `coverage_max_views=10` 个，按就近顺序逐个前往并停留 `viewpoint_dwell_s`。一批走完后按新的覆盖
-  情况再规划一批，最多 `coverage_rounds=4` 批，某一批规划不出观察点就停，然后回起点。
+  情况再规划一批，最多 `coverage_rounds=4` 批，某一批规划不出观察点就停。
   独立摆放的标记支架在激光地图里只是几格的小块（`object_size_m=0.4` 以内的占据块），每一面只有
   一到三个表面格，标记在哪一面事先不知道：这些格每格按 `coverage_min_cells` 格计，一格就值得
   去看；它们的法线每 45° 一个方向，所以只在法线 35° 以内算看过，这样不论标记朝哪边，都有一个
-  观察位姿和它的朝向相差约 60° 以内。Task 1 剩余时间少于 `coverage_reserve_s=90` 时跳过剩下的
-  观察点、不再规划，留时间回起点。实现见 `coverage.py`。
+  观察位姿和它的朝向相差约 60° 以内。要回起点时（`return_pose_id` 非空），Task 1 剩余时间少于
+  `coverage_reserve_s=90` 就跳过剩下的观察点、不再规划，留时间回起点；不回起点时补看一直做到
+  时间用完。实现见 `coverage.py`。
 - 探索结束后：`viewpoints_file`（默认为空，不启用）可给出未检测标记的补看点和路线，
   `viewpoint_dwell_s=2` 是每个补看点的停留时间；`return_pose_id` 非空时最后开回该起点，
-  之后才请求 HANDOVER。Part 2 要求机器人从起始区出发，所以回起点失败（例如途中短暂
+  之后才请求 HANDOVER；为空时停在原地请求 HANDOVER（最终比赛规则：探索机器人结束后原地停，
+  不用回起点）。`task1.launch.py` 只在中期救援（`rescue:=midterm`）和有场外等待机器人
+  （`waiting_robots`，交接时摆到 robot_1 起点旁）时设成 `midterm_robot_1`。中期 Part 2 要求机器人从起始区出发，所以回起点失败（例如途中短暂
   定位丢失）时会等定位恢复后重发，最多 `return_retries=3` 次；主动取消（阶段切换、急停）
   不重试。
 

@@ -126,17 +126,20 @@ development:
   rescue:
     # 仅用于测试；正式救援几何和时间公布后必须使用official中的值。
     # 几何规则本身见development_scenarios.yaml中的rescue_geometry。
-    geometry_version: "development-v1"
+    geometry_version: "final-draft-v1"
     position_tolerance_m: 0.15
-    normal_dwell_s: 3.0
-    cooperative_dwell_s: 3.0
+    # 最终比赛规则书草案：静止停留连续10 s（协同为两台同时）。
+    normal_dwell_s: 10.0
+    cooperative_dwell_s: 10.0
     # ExecuteRescueTask.arrival_xy_tolerance_m；必须小于position_tolerance_m。
     arrival_xy_tolerance_m: 0.08
 
   timing:
-    task1_s: 600.0
-    task2a_s: 600.0
-    task2b_s: 600.0
+    # 最终比赛规则书草案总表（暂定）：Stage 1 6 min，Stage 2、3各8 min。
+    # 各阶段末尾的汇总表写的是8/6/6 min，与总表矛盾，待组织方确认。
+    task1_s: 360.0
+    task2a_s: 480.0
+    task2b_s: 480.0
 
   aruco:
     # Midterm check (2026-11-12, task description section 3): DICT_4X4_50,
