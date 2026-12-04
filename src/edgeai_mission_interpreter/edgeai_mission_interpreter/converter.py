@@ -93,12 +93,14 @@ _NO_ORDER = re.compile(
     r'\b(?:the\s+)?order(?:ing)?\s+(?:is\s+(?:not\s+(?:required|important|needed)|irrelevant'
     r"|free|up\s+to\s+you|flexible)|does\s*n[o']?t\s+matter|doesn't\s+matter)", re.I)
 # A skip or cancel that leaves the targets after it out of the mission, e.g. "except T5",
-# "skip TC1 and TC2", "scratch T3", "don't touch t3 or t4". A clause with a condition
-# ("skip T3 if you have to") ranks the target low instead, so it is not an exclusion.
+# "skip TC1 and TC2", "scratch T3", "don't touch t3 or t4", "do not save T2". A clause with a
+# condition ("skip T3 if you have to") ranks the target low instead, so it is not an exclusion,
+# and "don't rescue T2 before T1" is an order, not one either.
 _EXCLUDE = re.compile(
     r'\b(?:except(?:\s+for)?|excluding|other\s+than|but\s+not|skip(?:ping)?|scratch|'
     r'cancel|forget(?:\s+about)?|leave\s+out|leaving\s+out|without|'
-    r"(?:don'?t|do\s+not)\s+(?:touch|do|need|bother\s+with))\b", re.I)
+    r"(?:don'?t|do\s+not)\s+(?:touch|do|need|bother\s+with|"
+    r'(?:save|rescue)(?![^,;.!?]*\b(?:before|after|until|till|yet)\b)))\b', re.I)
 _CLAUSE_END = re.compile(
     r'[,;.!?]|\b(?:then|start|first|instead|but|so|do|rescue|hit|grab|check|handle|go|'
     r'get|take|clear|focus)\b', re.I)
@@ -169,12 +171,25 @@ def _target_list(value: Any, what: str) -> list[str]:
     return value
 
 
-def to_steps(value: Mapping[str, Any]) -> list[dict]:
-    """Convert an accepted intermediate object into MissionStep-like dictionaries."""
+def repeated_targets(value: Mapping[str, Any]) -> list[str]:
+    """Return the targets that appear in more than one group, in order."""
+    named = [t for group in value['groups'] for t in group['targets']]
+    return [t for t in dict.fromkeys(named) if named.count(t) > 1]
+
+
+def to_steps(value: Mapping[str, Any], merge_duplicates: bool = False) -> list[dict]:
+    """
+    Convert an accepted intermediate object into MissionStep-like dictionaries.
+
+    With ``merge_duplicates`` (policy duplicate_target=merge), a target repeated in a later
+    group is merged into its first place, as the rule does: the repeat's own ``after`` is
+    dropped and a group waiting for the repeat waits for that first place instead.
+    """
     groups = value.get('groups')
     if not isinstance(groups, list) or not groups:
         raise ConversionError('groups must be a non-empty list')
     members: list[list[str]] = []
+    named: list[list[str]] = []
     waits: list[list[int]] = []
     seen: set[str] = set()
     for number, group in enumerate(groups, 1):
@@ -188,20 +203,26 @@ def to_steps(value: Mapping[str, Any]) -> list[dict]:
                 for a in after):
             raise ConversionError(f'group {number} after must list distinct other groups '
                                   'or targets outside the group')
+        kept = []
         for t in targets:
             if t in seen:
-                raise ConversionError(f'{t} appears in more than one place')
+                if not merge_duplicates:
+                    raise ConversionError(f'{t} appears in more than one place')
+                continue
             seen.add(t)
-        members.append(list(targets))
-        waits.append(list(after))
+            kept.append(t)
+        members.append(kept)
+        named.append(list(targets))
+        waits.append(list(after) if kept else [])
     for after in waits:
         for a in after:
             if isinstance(a, str) and a not in seen:
                 raise ConversionError(f'after names {a}, which is not in the plan')
     # Group numbers are labels: a group may wait for one written after it. A cycle is kept
-    # for the validator to reject.
+    # for the validator to reject; only a merged repeat could make a step wait for itself.
     edges = {t: list(dict.fromkeys(
-                 p for a in waits[i] for p in (members[a - 1] if isinstance(a, int) else [a])))
+                 p for a in waits[i] for p in (named[a - 1] if isinstance(a, int) else [a])
+                 if p != t))
              for i, group in enumerate(members) for t in group}
 
     tiers = value.get('priority', [])
@@ -257,10 +278,13 @@ def convert(value: Mapping[str, Any], instruction: str,
     if set(value) != ACCEPTED_KEYS:
         raise ConversionError(f'an accepted answer needs exactly {sorted(ACCEPTED_KEYS)}')
     notes: list[str] = []
-    steps = to_steps(value)
+    merge = policy.duplicate_target == 'merge'
+    steps = to_steps(value, merge)
     if not has_order_words(instruction) and any(g['after'] for g in value['groups']):
-        steps = to_steps(dict(value, groups=[dict(g, after=[]) for g in value['groups']]))
+        steps = to_steps(dict(value, groups=[dict(g, after=[]) for g in value['groups']]), merge)
         notes.append('指令里没有表示先后的词，模型给的先后关系已去掉')
+    for target in repeated_targets(value):
+        notes.append(f'{target} 出现两次，已合并成一步（策略 duplicate_target=merge）')
     robots = value['named_robots']
     if not isinstance(robots, list):
         raise ConversionError('named_robots must be a list')
