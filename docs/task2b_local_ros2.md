@@ -1,6 +1,6 @@
 # Task 2B 本地 ROS 2 链路（解释器、验证器、Mock）
 
-Task 2B 的自然语言指令在本机经 ROS 2 走完：提交、解释、验证、发布计划，再调度 Mock 机器人执行。解释器默认是叠加模式：规则先答，规则因为不认识约束词、或认不出前置条件和先后关系指的是哪些目标而拒绝的指令，才交给本地模型（见 `src/edgeai_mission_interpreter/README.md` 的「本地模型」一节）。下面的 Mock 验收提交的两句都由规则回答，不需要模型和网络。下面的命令都在仓库根目录执行。
+Task 2B 的自然语言指令在本机经 ROS 2 走完：提交、解释、验证、发布计划，再调度 Mock 机器人执行。解释器默认是 `model_veto` 模式：每条指令都先交本地模型，规则只在模型之后检查，认出问题时否决模型的计划（卡 10a，见 `src/edgeai_mission_interpreter/README.md` 的「本地模型」一节）。下面的 Mock 验收只测 ROS 链路，`launch_mock.sh` 默认让解释器用 `rule` 模式，不需要模型和网络；设 `EDGEAI_MODEL_MODE` 可以改。下面的命令都在仓库根目录执行。
 
 ## 构建
 

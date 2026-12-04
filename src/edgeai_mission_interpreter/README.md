@@ -1,6 +1,6 @@
 # edgeai_mission_interpreter
 
-Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`MissionStep` 的五项）。**规则基线先答**；规则遇到未理解的约束词时才交给**本地模型**（llama.cpp 跑的 Qwen2.5，默认 14B，`EDGEAI_MODEL=B` 切回 7B）；规则识别出的问题直接返回，两边给出的计划都过验证器。模型层见下面「本地模型」一节。
+Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`MissionStep` 的五项）。每条指令都先交给**本地模型**（llama.cpp 跑的 Qwen2.5，默认 14B，`EDGEAI_MODEL=B` 切回 7B），模型的原文照记；规则基线不再给计划，只在模型之后检查：规则认出的问题（注入、底层运动、条件或备选、「或」、目标没说清）可以否决模型的计划（默认 `model_veto`，卡 10a）。计划再过验证器。模型层见下面「本地模型」一节。
 
 `mission_interpreter` ROS 节点提供异步提交服务 `/edge/submit_mission`；验证由独立的验证器执行。
 本地启动和验收见仓库 `docs/task2b_local_ros2.md`。
@@ -12,14 +12,14 @@ Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`Missi
 | `edgeai_mission_interpreter/interpreter.py` | 规则解释器：`interpret(instruction, registry, policy)` |
 | `edgeai_mission_interpreter/policy.py` | 读取和检查策略表 |
 | `config/policy.yaml` | 策略表：规则书和接口没定下来的四种情形怎么处理 |
-| `edgeai_mission_interpreter/model.py` | 模型层：读配置、三种模式（rule / model / stacked）、调本机 llama-server、出错退回 10/11/12、语义检查 13 |
+| `edgeai_mission_interpreter/model.py` | 模型层：读配置、四种模式（model_veto / model / stacked / rule）、调本机 llama-server、出错退回 10/11/12、语义检查 13 |
 | `edgeai_mission_interpreter/converter.py` | 中间格式 → 步骤的确定性转换：step_id、前置、priority 数值都由这里算 |
 | `edgeai_mission_interpreter/model_server.py` | 启动本机 llama-server：校验权重 sha256，打印用的哪个后端 |
 | `config/model.yaml` | 模型层配置：模式、模型、权重路径、GPU 层数、线程、超时 |
 | `prompts/en-v*.txt` | 英文提示词，带版本号；默认 `en-v5`（卡 05d），`en-v5b` 是它的上一稿，留给 7B 比较 |
 | `scripts/predict_frozen.sh` | 冻结入口：启动本机 CPU 服务，调用 `predict_cases.py` 和验证器，输出一份 JSONL |
 | `test/test_converter.py` | 顺序、并行、汇合、多重依赖、优先级的转换；格式错误一律拒绝；先后词、排除、按类别选目标；目标集合检查 |
-| `test/test_model_layer.py` | 用模型替身测叠加接法、10/11/12/13、请求里限定目标编号、配置和权重校验 |
+| `test/test_model_layer.py` | 用模型替身测四种接法、10/11/12/13、请求里限定目标编号、配置和权重校验 |
 | `test/test_interpreter.py` | 规则书 6.8 的英文例句、`mission_plan.example.json` 的中文例句、步骤字段和 schema、看不懂就不猜 |
 | `test/test_issue_codes.py` | 问题码、`action`、目标类型对照仓库里的 msg 和 schema 文件 |
 | `test/test_policy.py` | 四种待定情形，每条指令在策略的两个取值下各跑一遍 |
@@ -48,7 +48,7 @@ result.notes     # 用到策略表时写在这里
 
 ## 不猜
 
-规则基线看不懂就拒绝，不给可能错的计划。错计划结构合法，验证器拦不住；遇到没用上的约束词时，叠加模式会再尝试模型。
+规则基线看不懂就拒绝，不给可能错的计划。错计划结构合法，验证器拦不住。默认的 `model_veto` 模式下，规则不再自己给计划，它的拒绝理由只用来否决模型的计划（见「本地模型」）。
 
 **怎么判定**：
 
@@ -116,9 +116,12 @@ pixi run bash -c 'colcon build --packages-select edgeai_mission_interpreter && c
 
 | mode | 做什么 |
 |---|---|
-| `stacked`（默认） | 规则给出计划就交验证器，即使验证失败也不重试。只有「约束词没有被任何规则用上，不猜」和两种指代没认出的码 13（「前置条件没有指明是哪些目标」「先后关系没有指明目标」，比如 the first two、the others），以及规则得出了指令没说过的「等待自己」的步骤（卡 05e），才调模型。规则识别出的歧义、矛盾或不支持的内容直接返回 |
-| `model` | 只用模型（单独评测模型用） |
-| `rule` | 只用规则，和以前完全一样 |
+| `model_veto`（默认） | 每条指令先交模型。模型给出计划后，规则也读一遍：规则认出的问题（`stacked` 下规则直接返回的那些拒绝）否决这份计划，intake 的问题说明以「规则检查否决了模型的计划：」开头，后接规则原话；规则没读懂（「不猜」、指代没认出、自环）不否决。模型自己拒绝时不再问规则 |
+| `model` | 每条指令只交模型，只有转换器的检查能拦下 |
+| `stacked`（决赛不用） | 规则给出计划就交验证器，即使验证失败也不重试。只有「约束词没有被任何规则用上，不猜」和两种指代没认出的码 13（「前置条件没有指明是哪些目标」「先后关系没有指明目标」，比如 the first two、the others），以及规则得出了指令没说过的「等待自己」的步骤（卡 05e），才调模型。规则识别出的歧义、矛盾或不支持的内容直接返回 |
+| `rule`（决赛不用） | 只用规则，和以前完全一样 |
+
+决赛规则书草稿（12/03）4.1 要求用 LLM 理解指令，5.3 禁止硬编码回答、绕过 LLM，所以决赛只用 `model_veto` 或 `model`。`stacked` 和 `rule` 留着做对照。卡 10a 在 L4 上比较的数字见报告 10a：三组开发集合计 368 条，`model_veto` 和 `model` 通过数差 1 条，错计划少 5 条。
 
 **中间格式**：模型不写 step_id、前置和 priority 数值，只输出「分组 + 每组等哪几组或哪几个目标 + 优先级分层」，或者「解释不了」（码 12、13），由 `converter.py` 算成步骤。格式说明写在 `converter.py` 开头。每次请求的 JSON schema 把目标编号限定为指令原文里出现过的那些；指令按类别或范围选目标时（all、the rest、normal、cooperative、T1 thru T5 等），再加上注册表里的全部目标。
 
@@ -126,7 +129,9 @@ pixi run bash -c 'colcon build --packages-select edgeai_mission_interpreter && c
 - 指令里一个表示先后的词都没有时，去掉模型给的先后关系（7B 常把「T3 最急」写成「T3 先做」）；
 - 没排进优先级的目标放进最低一层；
 - 原文照抄的时限和机器人，比较时忽略大小写、空格、`_` 和 `-`；原文没点名的机器人（"two bots" 被写成 robot_1）忽略并记一条备注；
-- 互相等待成环时照样转换，交验证器报 105，和规则一样。
+- 互相等待成环时照样转换，交验证器报 105，和规则一样；
+- 同一个目标出现在两组时，按策略 `duplicate_target=merge` 合并到第一次出现的位置（卡 10a）；
+- 明确不救的目标（except、skip、scratch、don't touch、do not save 等）可以不在计划里；同一分句里有 before、after、until 的「don't rescue」是先后，不算。
 
 **出错退回**，都不给计划、不崩溃，`notes` 里写明走的哪条路：
 
@@ -173,7 +178,7 @@ Python 环境按团队仓库的 `pixi.lock` 复现。本机验证版本为 Pytho
 cd ~/edgeai_ws_card05b/src/edgeai_mission_interpreter
 export EDGEAI_PYTHON="$HOME/edgeai_robot_ws/.pixi/envs/default/bin/python"
 export EDGEAI_MODEL_DIR="$HOME/Downloads/edgeai-05a"
-export EDGEAI_MODEL=B EDGEAI_MODEL_MODE=stacked EDGEAI_N_GPU_LAYERS=0
+export EDGEAI_MODEL=B EDGEAI_MODEL_MODE=model_veto EDGEAI_N_GPU_LAYERS=0
 # 用本机已编的 CPU 版时指定这一行；自己编译时沿用上一节的路径。
 export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 "$EDGEAI_PYTHON" -m edgeai_mission_interpreter.model_server
@@ -183,7 +188,7 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 
 ### 冻结预测命令
 
-在 Linux 上从源码运行。以下命令自动启动和关闭服务，只需提供一个 v1 YAML 用例文件和一个尚不存在的输出文件。它固定用提示词 en-v5、叠加模式和真实验证器，保留输入顺序并开启提示词缓存。模型默认是 C（14B），后端默认是 CPU 8 线程；在 GPU 上用 `EDGEAI_N_GPU_LAYERS=99` 和 CUDA 版 `EDGEAI_LLAMA_SERVER` 指定，在 CPU 上用 `EDGEAI_MODEL=B` 切回 7B，所用参数写进输出旁边的 `.meta.json`。卡 05d 冻结时用的命令见报告 05d。需要 Bash、unshare（允许用户和网络命名空间）、ip、curl 和上述 Python 环境。
+在 Linux 上从源码运行。以下命令自动启动和关闭服务，只需提供一个 v1 YAML 用例文件和一个尚不存在的输出文件。它固定用提示词 en-v5、`model_veto` 模式和真实验证器，保留输入顺序并开启提示词缓存。模型默认是 C（14B），后端默认是 CPU 8 线程；在 GPU 上用 `EDGEAI_N_GPU_LAYERS=99` 和 CUDA 版 `EDGEAI_LLAMA_SERVER` 指定，在 CPU 上用 `EDGEAI_MODEL=B` 切回 7B，所用参数写进输出旁边的 `.meta.json`。卡 05d 冻结时用的命令见报告 05d。需要 Bash、unshare（允许用户和网络命名空间）、ip、curl 和上述 Python 环境。
 
 ```bash
 ~/edgeai_ws_card05b/src/edgeai_mission_interpreter/scripts/predict_frozen.sh CASES.yaml PREDICTIONS.jsonl
@@ -206,7 +211,7 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 5. **借现成的 ROS 环境编工作区**：在仓库根目录 `export CONDA_PREFIX=<那个环境>; export PATH="$CONDA_PREFIX/bin:$PATH" ROS_DISTRO=jazzy; source tools/pixi_activate.sh; source "$CONDA_PREFIX/setup.bash"; colcon build --symlink-install`（12 个包约 40 秒）。
 6. **`tools/task2b/env.sh` 的 `CONDA_PREFIX`**：没设时它默认用工作区自己的 `.pixi/envs/default`；那个目录不存在时 `setup.bash` 报 No such file，后面所有节点都起不来。用借来的环境时先 `export CONDA_PREFIX=...`。
 7. **`set -u`**：Jazzy 的 `setup.bash` 引用未定义变量，在 `set -u` 的脚本里 source 会直接失败；source 前先 `set +u`。
-8. **模型服务要单独起**：`tools/task2b/launch_mock.sh` 和正式启动都不会起 `model_server`。叠加模式下先起它，且和解释器节点在同一个网络命名空间（两边都只用 127.0.0.1）。没起时，规则能答的照常走，要交模型的请求得到问题码 10。
+8. **模型服务要单独起**：`tools/task2b/launch_mock.sh` 和正式启动都不会起 `model_server`。默认模式下每条指令都要模型，先起它，且和解释器节点在同一个网络命名空间（两边都只用 127.0.0.1）。没起时每条指令都得到问题码 10。`launch_mock.sh` 只测 ROS 链路，默认用 `rule` 模式，不需要模型；要连模型就先起服务，再设 `EDGEAI_MODEL_MODE=model_veto`。
 9. **预热**：服务刚起来时第一条模型调用要先处理整段提示词。L4 上第一条 1.27 s，先发一条预热请求后第一条 0.81 s（报告 06r）；笔记本 CPU 上第一条实测 56.6 s（报告 05c），离 60 s 超时只差 3 s 多。服务起来后先发一条与比赛无关的指令预热，再开始比赛。
 10. **超时 `timeout_s: 60`**：L4 上最慢一条 4.8 s，足够；笔记本 CPU 上 05b 评测里最慢一条 52.9 s（报告 05b；那次每轮新起服务，最慢的可能就是没预热的第一条，未核实）。换到 CPU 节点时按实测调大，并且一定先预热。
 
@@ -215,4 +220,4 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 - 规则是对着 60 条难例和 420 条 dev 写的，这两份都是开发集；dev 上的分数不能说明没见过的说法会怎样。没见过的说法用另外保留的测试集（held-out，不在仓库里）评估。
 - 只认 `T<数字>`、`TC<数字>` 形式的目标 ID；官方目标 ID 格式还没公布。
 - 「不猜」只管约束词表里的词。一句话如果用表外的词表达先后或优先级（比如「T1 更 pressing」），解释器看不出来，可能给出缺约束的计划。词表要随新说法补。
-- 「不猜」让拒绝变多。叠加模式只把未理解的约束词和没认出的指代交给本地模型。
+- 「不猜」让规则的拒绝变多。默认模式下规则的「不猜」不否决模型的计划，只有规则认出的问题才否决。

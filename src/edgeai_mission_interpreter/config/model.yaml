@@ -4,8 +4,10 @@
 # EDGEAI_LLAMA_SERVER、EDGEAI_N_GPU_LAYERS、EDGEAI_MODEL_THREADS、EDGEAI_CACHE_PROMPT、
 # EDGEAI_PROMPT_VERSION。
 
-# rule：只用规则；model：只用模型（单独评测模型用）；stacked：规则先答，规则拒绝的交模型。
-mode: stacked
+# model_veto：每条指令先交模型，模型给出计划后，规则认出的问题可以否决它（卡 10a 选定）；
+# model：只用模型，只有转换器的检查；stacked：规则先答，规则没读懂的才交模型；rule：只用规则。
+# 决赛规则书 4.1、5.3 要求每条指令都经 LLM 理解，所以决赛只用 model_veto 或 model。
+mode: model_veto
 
 # Yueer 2026-11-22 拍板用 B；2026-12-02 冻结改用 C（14B），EDGEAI_MODEL=B 切回 7B。
 # 14B 要放 GPU（n_gpu_layers 99）；笔记本 CPU 上用 B。
