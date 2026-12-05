@@ -140,11 +140,14 @@ class Robot:
     angular: float = 0.0
     yaw: float = 0.0
 
+    def pose_fresh(self, now, stale):
+        """Check that the robot has a current localized map pose."""
+        return (all(math.isfinite(v) for v in (self.stamp, self.x, self.y, self.yaw))
+                and -0.02 <= now - self.stamp <= stale and self.localized)
+
     def healthy(self, now, stale):
         """Unknown/future/non-finite poses and unsafe modes cannot verify dwell."""
-        return (all(math.isfinite(v) for v in (self.stamp, self.x, self.y, self.yaw))
-                and -0.02 <= now - self.stamp <= stale and self.localized
-                and self.navigation_available and not self.fault
+        return (self.pose_fresh(now, stale) and self.navigation_available and not self.fault
                 and self.mode in (1, 3, 4))
 
     def idle(self, now, stale):

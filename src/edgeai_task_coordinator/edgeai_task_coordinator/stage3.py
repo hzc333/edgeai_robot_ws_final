@@ -1,0 +1,122 @@
+# Copyright 2026 EdgeAI Robotics Challenge Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Local Stage 3 update inputs and parking layout for updated rescue tasks."""
+
+from dataclasses import dataclass
+from itertools import combinations
+import json
+import math
+
+from .model import Target
+from .scheduling import footprint, polygon_gap
+
+
+def scoring_radius(count):
+    """Draft Stage 2 distances, also used by Stage 3 for one or two robots."""
+    return {1: 0.5, 2: 0.7}[count]
+
+
+@dataclass(frozen=True)
+class VirtualTarget:
+    """A new target in the shared map frame, resolved and validated upstream."""
+
+    target_id: str
+    position: tuple
+
+
+@dataclass(frozen=True)
+class StepUpdate:
+    """Full replacement or addition of a local Stage 3 step definition."""
+
+    operation: str
+    step_id: str
+    target_id: str
+    robot_count: int
+    required_robot_ids: tuple = ()
+    predecessor_step_ids: tuple = ()
+    priority: int = 0
+    release_step_ids: tuple = ()
+
+
+def parse_update(payload):
+    """Parse the versioned payload without accepting arbitrary goal or motion fields."""
+    data = json.loads(payload)
+    if (not isinstance(data, dict) or type(data.get('version')) is not int
+            or data['version'] != 1 or data.keys() - {'version', 'steps', 'virtual_targets'}
+            or not isinstance(data.get('steps'), list)
+            or not isinstance(data.get('virtual_targets', []), list)):
+        raise ValueError('expected version 1 with steps and optional virtual_targets arrays')
+    steps = []
+    for row in data['steps']:
+        if not isinstance(row, dict):
+            raise ValueError('each step must be an object')
+        row = dict(row)
+        for key in ('required_robot_ids', 'predecessor_step_ids', 'release_step_ids'):
+            if key in row:
+                values = row[key]
+                if (not isinstance(values, list) or not all(
+                        isinstance(value, str) and value for value in values)):
+                    raise ValueError(f'{key} must be an array of nonempty IDs')
+                row[key] = tuple(values)
+        step = StepUpdate(**row)
+        if not all(isinstance(s, str) and s for s in (
+                step.step_id, step.target_id, step.operation)):
+            raise ValueError('step_id, target_id and operation must be nonempty strings')
+        steps.append(step)
+    targets = []
+    for row in data.get('virtual_targets', []):
+        if (not isinstance(row, dict) or row.keys() != {'target_id', 'position'}
+                or not isinstance(row['target_id'], str) or not isinstance(row['position'], list)):
+            raise ValueError('expected virtual target_id and a map [x, y] position')
+        targets.append(VirtualTarget(row['target_id'], tuple(row['position'])))
+    return steps, targets
+
+
+def plan_slots(target_id, center, count, rules, grid, settings):
+    """Find a bounded, deterministic layout of map-safe stopping positions."""
+    cell = grid.cell(center)
+    if not (0 <= cell[0] < grid.width and 0 <= cell[1] < grid.height):
+        raise ValueError(f'{target_id}: target outside the shared map')
+    radius = scoring_radius(count)
+    # Reserve room for the coordinator's shifted stopping point and arrival tolerance.
+    extent = radius - rules.tolerance
+    if extent <= 0:
+        raise ValueError(f'{target_id}: stopping tolerance leaves no room in the rescue region')
+    poses = [(center[0], center[1], yaw) for yaw in (0.0, math.pi / 2)] if count == 1 else []
+    for fraction in (0.65, 1.0):
+        for i in range(8):
+            angle = i * math.pi / 4
+            poses.append((center[0] + extent * fraction * math.cos(angle),
+                          center[1] + extent * fraction * math.sin(angle),
+                          (angle + math.pi) % (2 * math.pi)))
+    safe = []
+    for pose in poses:
+        if not grid.free(grid.cell(pose[:2])):
+            continue
+        try:
+            grid.validate_parking([Target(target_id, 0, center, radius, 1, 0, (pose,))], settings)
+        except ValueError:
+            continue
+        safe.append((pose, footprint(*pose, settings)))
+    margin = settings.entry_clearance_m + 2 * rules.arrival
+    for layout in combinations(safe, count):
+        if all(polygon_gap(a[1], b[1]) > margin for a, b in combinations(layout, 2)):
+            slots = tuple(pose for pose, _ in layout)
+            zones = [{'pose': {
+                'position': {'x': x, 'y': y, 'z': 0.0},
+                'orientation': {'x': 0.0, 'y': 0.0, 'z': math.sin(yaw/2), 'w': math.cos(yaw/2)},
+            }} for x, y, yaw in slots]
+            return {'center': center, 'slots': slots, 'zones': zones}
+    raise ValueError(f'{target_id}: no safe parking layout for {count} robots')

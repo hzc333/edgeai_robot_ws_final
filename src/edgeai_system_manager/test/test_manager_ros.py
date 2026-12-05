@@ -26,11 +26,14 @@ import time
 from edgeai_common.config import load_runtime_contract
 from edgeai_common.qos import qos_from_contract
 from edgeai_exploration.ros_grid import from_message
-from edgeai_robot_interfaces.msg import MissionIntakeResult, MissionPlan, MissionStep, TargetArray
+from edgeai_robot_interfaces.msg import (
+    MissionIntakeResult, MissionPlan, MissionStep, RescueEvent, Target, TargetArray,
+)
 from edgeai_robot_interfaces.srv import FinalizeTask1, RequestReset, SetCompetitionPhase
 from edgeai_system_manager.event_logger import EventLogger
 from edgeai_system_manager.manager import SystemManager
 from edgeai_system_tests.mocks.mock_robot_agent import MockRobotAgent
+from geometry_msgs.msg import Pose
 from nav_msgs.msg import OccupancyGrid
 import pytest
 import rclpy
@@ -396,6 +399,43 @@ def test_mission_out_of_order_preserves_raw_input_and_deduplicates(rig):
     assert (directory / 'mission_plan.json').read_bytes() == before
     records = [json.loads(line) for line in logger.journal.path.read_text().splitlines()]
     assert sum(r['event_id'] == 'mission:' + plan.mission_id for r in records) == 1
+
+
+def rescue_event(target_id, event_id, stage=RescueEvent.STAGE_TASK2B):
+    event = RescueEvent(run_id=RUN, event_id=event_id, task_id='task-' + target_id,
+                        target_id=target_id, scoring_stage=stage,
+                        event_type=RescueEvent.EVENT_ASSIGNED)
+    event.robot_ids = ['robot_1']
+    event.rescue_zone_indices = [0]
+    event.robot_poses = [Pose()]
+    return event
+
+
+def logged_targets(logger):
+    return {r['payload']['target_id']: r['payload']['target_type']
+            for line in logger.journal.path.read_text().splitlines()
+            if (r := json.loads(line))['category'] == 'rescue'}
+
+
+def test_virtual_target_event_waits_for_the_coordinator_target_list(rig):
+    _, logger, _, _, _ = rig
+    logger.targets(TargetArray(run_id=RUN, targets=[Target(target_id='T1', target_type=1)]))
+    logger.rescue(rescue_event('virtual-1', 'event-virtual'))
+    assert not logger.health_error and 'virtual-1' not in logged_targets(logger)
+    logger.virtual_targets(TargetArray(
+        run_id=RUN, targets=[Target(target_id='virtual-1', target_type=2)]))
+    assert logged_targets(logger)['virtual-1'] == 'cooperative'
+    logger.rescue(rescue_event('virtual-1', 'event-stage2', stage=RescueEvent.STAGE_TASK2A))
+    assert 'authoritative target type' in logger.health_error
+
+
+def test_unknown_stage3_target_fails_after_waiting(rig):
+    _, logger, _, _, _ = rig
+    logger.rescue(rescue_event('virtual-9', 'event-unknown'))
+    assert not logger.health_error
+    wait(lambda: logger.health_error, seconds=4)
+    assert 'authoritative target type' in logger.health_error
+    assert 'virtual-9' not in logged_targets(logger)
 
 
 def test_mission_mismatched_snapshot_is_rejected(rig):

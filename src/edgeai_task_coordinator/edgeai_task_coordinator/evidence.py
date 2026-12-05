@@ -80,15 +80,19 @@ class Journal:
         self.samples = (self.directory / 'distances.jsonl').open('a', encoding='utf-8')
 
     def atomic(self, name, value):
+        self.atomic_text(name, json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2)
+                         + '\n')
+
+    def atomic_text(self, name, value):
+        """Publish a complete file and sync its data and containing directory."""
         path = self.directory / name
         temporary = path.with_suffix('.tmp')
         with temporary.open('w', encoding='utf-8') as stream:
-            json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)
-            stream.write('\n')
+            stream.write(value)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
-        directory_fd = os.open(self.directory, os.O_DIRECTORY)
+        directory_fd = os.open(path.parent, os.O_DIRECTORY)
         try:
             os.fsync(directory_fd)
         finally:

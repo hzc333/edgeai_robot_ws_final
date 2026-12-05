@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import time
 import uuid
 
 from edgeai_common.config import find_config_dir, load_runtime_contract
@@ -38,6 +39,9 @@ from std_srvs.srv import Trigger
 
 from .phases import PHASES
 from .storage import atomic_bytes, atomic_json, EventJournal, Schemas, sha256
+
+# A Stage 3 event may arrive before the coordinator's virtual target list.
+UNMATCHED_TIMEOUT_S = 2.0
 
 
 def timestamp(stamp):
@@ -80,6 +84,8 @@ class EventLogger(Node):
         self.phase = 'preparation'
         self.sequence = None
         self.target_types = {}
+        self.virtual_types = {}
+        self.unmatched = []
         self.intakes = {}
         self.plans = {}
         self.health_pub = self.create_publisher(
@@ -92,6 +98,8 @@ class EventLogger(Node):
         self.create_subscription(EmergencyStop, '/competition/estop', self.estop,
                                  qos_from_contract(runtime, 'control_state'))
         self.create_subscription(TargetArray, '/edge/targets', self.targets,
+                                 qos_from_contract(runtime, 'snapshot'))
+        self.create_subscription(TargetArray, '/edge/virtual_targets', self.virtual_targets,
                                  qos_from_contract(runtime, 'snapshot'))
         self.create_subscription(RescueEvent, '/edge/rescue_events', self.rescue,
                                  qos_from_contract(runtime, 'event_stream'))
@@ -116,6 +124,10 @@ class EventLogger(Node):
     def publish_health(self):
         if self.recorder is not None and self.recorder.poll() is not None:
             self.health_error = 'rosbag recorder exited unexpectedly'
+        if self.unmatched and time.monotonic() - self.unmatched[0][1] > UNMATCHED_TIMEOUT_S:
+            self.unmatched.clear()
+            self.health_error = 'rescue event lacks authoritative target type/stage'
+            self.get_logger().error(self.health_error)
         self.health_pub.publish(String(data=json.dumps({
             'run_id': self.run_id, 'ready': not self.health_error and not self.sealed,
             'sealed': self.sealed, 'error': self.health_error,
@@ -175,10 +187,25 @@ class EventLogger(Node):
         if message.run_id == self.run_id:
             self.target_types = {target.target_id: target.target_type for target in message.targets}
 
+    def virtual_targets(self, message):
+        # Stage 3 virtual targets come from the coordinator's accepted mission update.
+        if message.run_id != self.run_id:
+            return
+        self.virtual_types = {target.target_id: target.target_type for target in message.targets}
+        waiting, self.unmatched = self.unmatched, []
+        for event, _ in waiting:
+            self.rescue(event)
+
     def rescue(self, message):
         if message.run_id != self.run_id:
             return
         target_type = self.target_types.get(message.target_id)
+        if target_type is None and message.scoring_stage == RescueEvent.STAGE_TASK2B:
+            target_type = self.virtual_types.get(message.target_id)
+            if target_type is None:
+                # The update's target list and its first events arrive on different topics.
+                self.unmatched.append((message, time.monotonic()))
+                return
         if target_type not in (1, 2) or message.scoring_stage not in (1, 2):
             self.health_error = 'rescue event lacks authoritative target type/stage'
             self.get_logger().error(self.health_error)
@@ -304,7 +331,8 @@ class EventLogger(Node):
         base.mkdir(parents=True, exist_ok=True)
         output = base / ('segment-' + uuid.uuid4().hex[:12])
         topics = ['/clock', '/tf', '/tf_static', '/map', '/competition/state',
-                  '/competition/estop', '/edge/targets', '/edge/exploration_status',
+                  '/competition/estop', '/edge/targets', '/edge/virtual_targets',
+                  '/edge/exploration_status',
                   '/edge/rescue_events', '/edge/mission_plan', '/edge/mission_intake',
                   '/edge/mission_state']
         for robot in range(1, 5):

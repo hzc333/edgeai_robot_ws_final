@@ -14,6 +14,7 @@
 
 """Exercise the real allocator, scheduler and robot actions with a test verifier."""
 
+import csv
 import json
 import math
 from pathlib import Path
@@ -28,16 +29,18 @@ from edgeai_robot_interfaces.action import ExecuteRescueTask
 from edgeai_robot_interfaces.msg import (
     CompetitionState, EmergencyStop, MissionExecutionState, MissionIntakeResult,
     MissionPlan, MissionStep,
-    MissionStepState, RescueEvent, RescueTask, RobotState, TaskReason,
+    MissionStepState, RescueEvent, RescueTask, RobotState, TargetArray, TaskReason,
 )
-from edgeai_robot_interfaces.srv import SubmitMission
+from edgeai_robot_interfaces.srv import SubmitMission, SubmitRescueUpdate
 from edgeai_system_tests.mocks.mock_robot_agent import MockRobotAgent
 from edgeai_task_coordinator import mission_execution
 from edgeai_task_coordinator.planning import GridCost
+from edgeai_task_coordinator.stage3 import StepUpdate, VirtualTarget
 import pytest
 import rclpy
 from rclpy.parameter import Parameter
 from std_msgs.msg import String
+from std_srvs.srv import Trigger
 from test_ros import Harness, wait_for
 
 
@@ -80,14 +83,14 @@ class ScriptedRobot(MockRobotAgent):
 
 class MissionHarness(Harness):
     def __init__(self, tmp_path, targets_path, timeout, *, robot_count=2, inject=True,
-                 accept_freeze=False, backoff=None):
+                 accept_freeze=False, backoff=None, initial_phase=CompetitionState.PHASE_TASK2B):
         targets = json.loads(targets_path.read_text())
         context = {'run_id': targets['run_id'], 'map_id': targets['map']['map_id'],
                    'map_revision': targets['map']['revision'],
                    'target_revision': targets['revision']}
         self.accept_freeze = accept_freeze
         self.targets_path = targets_path
-        super().__init__(tmp_path, phase=CompetitionState.PHASE_TASK2B, context=context,
+        super().__init__(tmp_path, phase=initial_phase, context=context,
                          robot_count=robot_count, agent_type=ScriptedRobot, extra_overrides=[
                              Parameter('frozen_targets', value=str(targets_path)),
                              Parameter('rescue_step_timeout_s', value=float(timeout)),
@@ -108,6 +111,7 @@ class MissionHarness(Harness):
         self.assignments = []
         self.verifier_events = []
         self.rescue_status = []
+        self.virtual_targets = []
         self.upstream = []
         self.control.create_subscription(
             MissionExecutionState, '/edge/mission_state', self.states.append, snapshot)
@@ -124,6 +128,8 @@ class MissionHarness(Harness):
         self.control.create_subscription(
             String, '/edge/rescue/status',
             lambda msg: self.rescue_status.append(json.loads(msg.data)), snapshot)
+        self.control.create_subscription(
+            TargetArray, '/edge/virtual_targets', self.virtual_targets.append, snapshot)
 
     def _set_phase(self, request, response):
         if not self.accept_freeze:
@@ -288,6 +294,259 @@ def test_rulebook_dependencies_dispatch_independent_steps_in_parallel(mission_ha
         state.mission_id == invalid.mission_id for state in h.states), timeout=0.5)
     publishers = h.control.get_publishers_info_by_topic('/edge/mission_state')
     assert [(p.node_namespace, p.node_name) for p in publishers] == [('/edge', 'task_allocator')]
+
+
+def apply_stage3_update(h, update_id, revision, steps, virtual_targets=()):
+    execution = h.coordinator.mission
+
+    def apply():
+        try:
+            return execution.apply_stage3_update(
+                run_context=execution.context, mission_id='test-mission',
+                update_id=update_id, base_revision=revision, steps=steps,
+                virtual_targets=virtual_targets)
+        except ValueError as error:
+            return error
+
+    callback = h.executor.create_task(apply)
+    assert wait_for(callback.done)
+    result = callback.result()
+    if isinstance(result, ValueError):
+        raise result
+    return result
+
+
+@pytest.mark.parametrize('mission_harness', [{'robot_count': 4, 'timeout': 25}], indirect=True)
+def test_stage3_increases_active_rescue_and_appends_pinned_virtual_target(mission_harness):
+    h = mission_harness
+    frozen = h.targets_path.read_bytes()
+    grid = GridCost(80, 80, 0.1, (-2, -2, 0.0), [0] * 6400)
+    h.executor.create_task(setattr, h.coordinator, 'grid', grid)
+    h.submit([('T2', [])])
+    assert wait_for(lambda: h.holding('T2'))
+    independent_id = h.tasks['T2'].task_id
+    assert apply_stage3_update(h, 'add-c1', 0, [StepUpdate('ADD', 'c1', 'TC1', 1)]) == 1
+    assert wait_for(lambda: h.holding('TC1'))
+    old = h.tasks['TC1']
+    assert len(old.assigned_robot_ids) == 1
+    assert apply_stage3_update(h, 'more-help', 1, [StepUpdate('MODIFY', 'c1', 'TC1', 2)]) == 2
+    assert apply_stage3_update(h, 'more-help', 1, [StepUpdate('MODIFY', 'c1', 'TC1', 2)]) == 2
+    with pytest.raises(ValueError, match='stale mission revision'):
+        apply_stage3_update(h, 'old-revision', 1, [StepUpdate('ADD', 'never', 'T1', 1)])
+    assert wait_for(lambda: h.tasks['TC1'].task_id != old.task_id and h.holding('TC1'), timeout=13)
+    assert h.tasks['T2'].task_id == independent_id and h.holding('T2')
+    assert len(h.tasks['TC1'].assigned_robot_ids) == 2
+    assert any(e.task_id == old.task_id and e.event_type == RescueEvent.EVENT_CANCELLED
+               for e in h.verifier_events)
+    h.outcome('T2')
+    h.outcome('TC1')
+    h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    h.wait_released()
+
+    virtual = VirtualTarget('virtual-1', (2.5, 3.0))
+    with pytest.raises(ValueError, match='outside the shared map'):
+        apply_stage3_update(h, 'bad-location', 2,
+                            [StepUpdate('ADD', 'outside', 'outside', 1)],
+                            [VirtualTarget('outside', (200.0, 3.0))])
+    with pytest.raises(ValueError, match='unsupported robot count'):
+        apply_stage3_update(h, 'unknown-rules', 2, [StepUpdate('ADD', 'extra', 'TC1', 3)])
+    assert apply_stage3_update(h, 'hold-r2', 2, [
+        StepUpdate('ADD', 'hold', 'T1', 1, ('robot_2',)),
+    ]) == 3
+    assert wait_for(lambda: h.holding('T1'))
+    with pytest.raises(ValueError, match='disagree on the virtual target robot count'):
+        apply_stage3_update(h, 'mixed-counts', 3, [
+            StepUpdate('ADD', 'v-normal', virtual.target_id, 1),
+            StepUpdate('ADD', 'v-coop', virtual.target_id, 2),
+        ], [virtual])
+    assert apply_stage3_update(h, 'new-target', 3, [
+        StepUpdate('ADD', 'virtual-step', virtual.target_id, 1, ('robot_2',), ('c1',)),
+    ], [virtual]) == 4
+    assert wait_for(lambda: h.virtual_targets and h.virtual_targets[-1].revision == 4)
+    published = h.virtual_targets[-1]
+    assert [(t.target_id, t.target_type, t.marker_pose.pose.position.x)
+            for t in published.targets] == [(virtual.target_id, 1, 2.5)]
+    assert wait_for(lambda: any(
+        s.get('waiting_steps', {}).get('virtual-step') == 'required robot unavailable'
+        for s in h.rescue_status))
+    assert virtual.target_id not in h.tasks
+    h.outcome('T1')
+    assert wait_for(lambda: h.holding(virtual.target_id))
+    assert list(h.tasks[virtual.target_id].assigned_robot_ids) == ['robot_2']
+    assert all(s.state == MissionStepState.STATE_COMPLETED for s in h.states[-1].steps
+               if s.step_id in ('T2', 'c1'))
+    h.executor.create_task(setattr, h.coordinator.mission, 'inject_outcomes', False)
+    h.wait_state(MissionExecutionState.STATE_COMPLETED, timeout=16)
+    h.wait_released()
+    scored = next(e for e in h.verifier_events if e.target_id == virtual.target_id
+                  and e.event_type == RescueEvent.EVENT_COMPLETED)
+    assert scored.dwell_elapsed.sec >= 10
+    assert h.targets_path.read_bytes() == frozen
+
+
+@pytest.mark.parametrize('mission_harness', [{'robot_count': 3, 'timeout': 25}], indirect=True)
+def test_stage3_ros_reassigns_explicit_source_and_exports_frozen_stage(mission_harness):
+    h = mission_harness
+    update = h.control.create_client(SubmitRescueUpdate, '/edge/submit_rescue_update')
+    exporter = h.control.create_client(Trigger, '/edge/export_rescue_results')
+    assert update.wait_for_service(timeout_sec=5) and exporter.wait_for_service(timeout_sec=5)
+    grid = GridCost(80, 80, 0.1, (-2, -2, 0.0), [0] * 6400)
+    h.executor.create_task(setattr, h.coordinator, 'grid', grid)
+    assert wait_for(lambda: h.coordinator.mission.journal is not None)
+
+    def call(client, request):
+        future = client.call_async(request)
+        assert wait_for(future.done, timeout=5)
+        return future.result()
+
+    first = {'version': 1, 'steps': [{
+        'operation': 'ADD', 'step_id': 'source', 'target_id': 'T1', 'robot_count': 1,
+    }]}
+    response = call(update, SubmitRescueUpdate.Request(
+        **h.context, mission_id='wire-test', update_id='first', update_json=json.dumps(first)))
+    assert response.accepted and response.revision == 1, response.message
+    assert wait_for(lambda: h.holding('T1'))
+    old = h.tasks['T1']
+    transferred = list(old.assigned_robot_ids)
+    assert not call(exporter, Trigger.Request()).success
+
+    append = {'version': 1, 'virtual_targets': [
+        {'target_id': 'virtual-1', 'position': [2.5, 3.0]},
+    ], 'steps': [{
+        'operation': 'ADD', 'step_id': 'destination', 'target_id': 'virtual-1',
+        'robot_count': 1, 'required_robot_ids': transferred, 'release_step_ids': ['missing'],
+    }]}
+    request = SubmitRescueUpdate.Request(**h.context, mission_id='wire-test',
+                                         update_id='transfer', base_revision=1)
+    request.update_json = json.dumps(append)
+    response = call(update, request)
+    assert not response.accepted and response.revision == 1
+    assert h.holding('T1') and h.tasks['T1'].task_id == old.task_id
+
+    append['steps'][0]['release_step_ids'] = ['source']
+    request.update_json = json.dumps(append)
+    response = call(update, request)
+    assert response.accepted and response.revision == 2, response.message
+    assert call(update, request).revision == 2
+    assert wait_for(lambda: h.holding('virtual-1') and h.tasks['T1'].task_id != old.task_id)
+    assert list(h.tasks['virtual-1'].assigned_robot_ids) == transferred
+    assert list(h.tasks['T1'].assigned_robot_ids) != transferred
+    assert wait_for(lambda: any(
+        e.task_id == old.task_id and e.event_type == RescueEvent.EVENT_CANCELLED
+        for e in h.verifier_events))
+    assert wait_for(lambda: h.holding('T1'))
+    h.outcome('T1')
+    h.outcome('virtual-1')
+    h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    h.wait_released()
+    h.phase = CompetitionState.PHASE_FINISHED
+    h.phase_sequence += 1
+    h._publish_phase()
+    assert wait_for(lambda: h.coordinator.phase.phase == CompetitionState.PHASE_FINISHED)
+    report = call(exporter, Trigger.Request())
+    assert report.success, report.message
+    directory = Path(report.message)
+    updates = json.loads((directory / 'task_updates.json').read_text())
+    assert [entry['update_id'] for entry in updates['updates']] == ['first', 'transfer']
+    assert len(updates['assignments']) == 3
+    with (directory / 'rescue_results.csv').open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert {row['target_id'] for row in rows if row['status'] == 'completed'} == {
+        'virtual-1', 'T1'}
+    assert all(float(row['completed_at_s']) >= 0 for row in rows)
+    with (directory / 'robots.csv').open() as stream:
+        assert len(list(csv.DictReader(stream))) == 3
+
+
+def test_stage3_export_retains_earlier_missions_blocked_steps(mission_harness):
+    h = mission_harness
+    h.submit([('T1', []), ('TC1', ['T1'])], mission_id='first')
+    assert wait_for(lambda: h.holding('T1'))
+    h.outcome('T1', RescueEvent.EVENT_FAILED, reason=TaskReason(code=TaskReason.NAVIGATION_FAILED))
+    state = h.wait_state(MissionExecutionState.STATE_FAILED)
+    assert state.mission_id == 'first'
+    assert state.steps[1].state == MissionStepState.STATE_BLOCKED
+    assert 'TC1' not in h.tasks
+    h.wait_released()
+
+    h.submit([('T2', [])], mission_id='second')
+    assert wait_for(lambda: h.holding('T2'))
+    h.outcome('T2')
+    assert h.wait_state(MissionExecutionState.STATE_COMPLETED).mission_id == 'second'
+    h.wait_released()
+    h.phase = CompetitionState.PHASE_FINISHED
+    h.phase_sequence += 1
+    h._publish_phase()
+    assert wait_for(lambda: h.coordinator.phase.phase == CompetitionState.PHASE_FINISHED)
+
+    exporter = h.control.create_client(Trigger, '/edge/export_rescue_results')
+    assert exporter.wait_for_service(timeout_sec=5)
+    future = exporter.call_async(Trigger.Request())
+    assert wait_for(future.done)
+    report = future.result()
+    assert report.success, report.message
+    with (Path(report.message) / 'rescue_results.csv').open() as stream:
+        rows = {(row['mission_id'], row['step_id']): row for row in csv.DictReader(stream)}
+    assert rows[('first', 'T1')]['status'] == 'failed'
+    blocked = rows[('first', 'TC1')]
+    assert blocked['status'] == 'blocked'
+    assert blocked['task_id'] == blocked['robot_ids'] == blocked['completed_at_s'] == ''
+    completed = rows[('second', 'T2')]
+    assert completed['status'] == 'completed'
+    assert float(completed['completed_at_s']) >= 0
+
+
+@pytest.mark.parametrize('mission_harness', [{
+    'robot_count': 4, 'timeout': 28, 'inject': False, 'accept_freeze': True,
+    'initial_phase': CompetitionState.PHASE_TASK2A, 'targets': ['T1'],
+}], indirect=True)
+def test_final_rules_preserve_stage2_score_through_stage3_update_and_export(mission_harness):
+    h = mission_harness
+    grid = GridCost(80, 80, 0.1, (-2, -2, 0.0), [0] * 6400)
+    h.executor.create_task(setattr, h.coordinator, 'grid', grid)
+    update = h.control.create_client(SubmitRescueUpdate, '/edge/submit_rescue_update')
+    export = h.control.create_client(Trigger, '/edge/export_rescue_results')
+    assert update.wait_for_service(timeout_sec=5) and export.wait_for_service(timeout_sec=5)
+
+    def call(client, request):
+        future = client.call_async(request)
+        assert wait_for(future.done, timeout=5)
+        return future.result()
+
+    assert wait_for(lambda: h.phase == CompetitionState.PHASE_FROZEN, timeout=30)
+    assert wait_for(lambda: h.coordinator.phase.phase == CompetitionState.PHASE_FROZEN)
+    stage2 = call(export, Trigger.Request())
+    assert stage2.success, stage2.message
+    stage2_path = Path(stage2.message)
+    frozen_results = (stage2_path / 'rescue_results.csv').read_bytes()
+    with (stage2_path / 'robots.csv').open() as stream:
+        assert len(list(csv.DictReader(stream))) == 4
+    assert b'T1,completed' in frozen_results
+    h.phase = CompetitionState.PHASE_TASK2B
+    h.phase_sequence += 1
+    h._publish_phase()
+    assert wait_for(lambda: h.coordinator.phase.phase == CompetitionState.PHASE_TASK2B)
+    payload = {'version': 1, 'steps': [{
+        'operation': 'ADD', 'step_id': 'more-help', 'target_id': 'T1', 'robot_count': 2,
+    }]}
+    response = call(update, SubmitRescueUpdate.Request(
+        **h.context, mission_id='new-stage', update_id='help', update_json=json.dumps(payload)))
+    assert response.accepted, response.message
+    h.wait_state(MissionExecutionState.STATE_COMPLETED, timeout=26)
+    h.wait_released()
+    stages = {e.scoring_stage: e for e in h.verifier_events if
+              e.target_id == 'T1' and e.event_type == RescueEvent.EVENT_COMPLETED}
+    assert len(stages[RescueEvent.STAGE_TASK2A].robot_ids) == 1
+    assert len(set(stages[RescueEvent.STAGE_TASK2B].robot_ids)) == 2
+    assert all(e.dwell_elapsed.sec >= 10 for e in stages.values())
+    h.phase = CompetitionState.PHASE_FINISHED
+    h.phase_sequence += 1
+    h._publish_phase()
+    assert wait_for(lambda: h.coordinator.phase.phase == CompetitionState.PHASE_FINISHED)
+    stage3 = call(export, Trigger.Request())
+    assert stage3.success, stage3.message
+    assert b'T1,completed' in (Path(stage3.message) / 'rescue_results.csv').read_bytes()
+    assert (stage2_path / 'rescue_results.csv').read_bytes() == frozen_results
 
 
 def test_mission_nodes_started_before_finalize_wait_for_the_frozen_targets(mission_harness):
@@ -660,6 +919,10 @@ def test_robot_parked_on_a_zone_keeps_it(mission_harness):
     # zone 1, but moving robot_1 sideways to zone 1 is the harder manoeuvre.
     h.mocks[0].pose[:] = [3.4, 0.1, 0.0]
     h.mocks[1].pose[:] = [2.5, 0.1, 0.0]
+    assert wait_for(lambda: all(
+        (state := h.coordinator.raw_states.get(rid)) is not None
+        and math.dist((state.pose.pose.position.x, state.pose.pose.position.y), expected) < 0.01
+        for rid, expected in (('robot_1', (3.4, 0.1)), ('robot_2', (2.5, 0.1)))))
     start_task2a(h)
     first_active = {}
 

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run Task 2A and Task 2B against an existing simulation's frozen Task 1 products."""
+"""Run frozen-target rescue on the Edge Node with Gazebo or real robots."""
 
 from pathlib import Path
 
@@ -24,22 +24,30 @@ from launch_ros.actions import Node
 
 def _coordinator(context):
     run = Path(LaunchConfiguration('run_directory').perform(context)).resolve()
+    platform = LaunchConfiguration('platform').perform(context)
+    if platform not in ('gazebo', 'real'):
+        raise ValueError('platform must be gazebo or real')
+    robots = LaunchConfiguration('robot_ids').perform(context)
+    robots = robots or ('robot_1,robot_2,robot_3,robot_4' if platform == 'real'
+                        else 'robot_1,robot_2')
     return [Node(
         package='edgeai_task_coordinator', executable='coordinator', output='screen',
         parameters=[{
-            'use_sim_time': True,
+            'use_sim_time': platform == 'gazebo',
+            'platform': platform,
             'config_dir': LaunchConfiguration('config_dir'),
-            'robot_ids': LaunchConfiguration('robot_ids'),
+            'robot_ids': robots,
             'frozen_targets': str(run / 'task1/targets.json'),
             'parameters_file': str(run / 'system/parameters.yaml'),
             'output_dir': str(run / 'rescue/frozen'),
-        }], additional_env={'GZ_PARTITION': 'edgeai-' + run.name})]
+        }], additional_env={'GZ_PARTITION': 'edgeai-' + run.name} if platform == 'gazebo' else {})]
 
 
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('run_directory', description='Directory managed by system_manager'),
-        DeclareLaunchArgument('robot_ids', default_value='robot_1,robot_2'),
+        DeclareLaunchArgument('platform', default_value='gazebo'),
+        DeclareLaunchArgument('robot_ids', default_value=''),
         DeclareLaunchArgument('config_dir', default_value=''),
         OpaqueFunction(function=_coordinator),
     ])

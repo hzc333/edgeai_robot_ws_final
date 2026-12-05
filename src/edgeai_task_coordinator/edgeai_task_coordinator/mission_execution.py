@@ -15,7 +15,7 @@
 """Execute frozen-target rescues for both stages with one allocator and verifier."""
 
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from itertools import combinations, permutations
 import json
 import math
@@ -32,17 +32,20 @@ from edgeai_rescue_coordinator.scheduler import DependencyScheduler
 from edgeai_robot_interfaces.action import ExecuteNavigationGoal, ExecuteRescueTask
 from edgeai_robot_interfaces.msg import (
     CompetitionState, MissionExecutionState, MissionPlan, MissionStepState, RescueEvent,
-    RescueTask, RobotState, TaskReason,
+    RescueTask, RobotState, Target as TargetMessage, TargetArray, TaskReason,
 )
-from edgeai_robot_interfaces.srv import SetCompetitionPhase
+from edgeai_robot_interfaces.srv import SetCompetitionPhase, SubmitRescueUpdate
 from geometry_msgs.msg import Pose, PoseStamped
 from std_msgs.msg import String
+from std_srvs.srv import Trigger
 from unique_identifier_msgs.msg import UUID
 
 from .evidence import Journal
+from .export import export_stage
 from .frozen_inputs import context, load_targets, Rules
 from .model import Target
 from .scheduling import entry_conflict, footprint, polygon_gap
+from .stage3 import parse_update, plan_slots, scoring_radius
 from .verification import DwellVerifier
 
 
@@ -71,6 +74,12 @@ def seconds(stamp):
 
 def completion_key(event):
     return event['scoring_stage'], event['mission_id'], event['step_id'] or event['target_id']
+
+
+def visible_peer(node, robot, now, stale):
+    """Keep parked unavailable hardware in the clearance checks."""
+    return (robot.healthy(now, stale)
+            or getattr(node, 'real_hardware', False) and robot.pose_fresh(now, stale))
 
 
 @dataclass
@@ -104,6 +113,7 @@ class Assignment:
     retry_cancel_at: float = 0.0
     # Robots sent aside for this assignment's blocked robot; it retries once they stop.
     making_way: set = field(default_factory=set)
+    scoring_center: tuple | None = None
 
 
 class MissionExecution:
@@ -130,6 +140,13 @@ class MissionExecution:
         self.scheduler = None
         self.last_state = None
         self.pending = None
+        self.mission_revision = 0
+        self.seen_updates = {}
+        self.virtual_targets = {}
+        self.virtual_steps = {}
+        self.step_layouts = {}
+        self.waiting_steps = {}
+        self.stage_started = {}
         self.seen = set()
         self.assigned = {}
         self.orphans = {}
@@ -151,11 +168,16 @@ class MissionExecution:
         self.state_pub = coordinator.create_publisher(
             MissionExecutionState, topics['mission_state'], snapshot)
         self.status_pub = coordinator.create_publisher(String, '/edge/rescue/status', snapshot)
+        self.virtual_pub = coordinator.create_publisher(
+            TargetArray, '/edge/virtual_targets', snapshot)
         assignment_qos = qos_from_contract(contract, 'snapshot')
         assignment_qos.depth = len(coordinator.config.robots)
         self.tasks_pub = coordinator.create_publisher(
             RescueTask, topics['rescue_tasks'], assignment_qos)
         coordinator.create_subscription(MissionPlan, topics['mission_plan'], self.on_plan, snapshot)
+        coordinator.create_service(SubmitRescueUpdate, '/edge/submit_rescue_update',
+                                   self._on_update)
+        coordinator.create_service(Trigger, '/edge/export_rescue_results', self._on_export)
         if inject_outcomes:
             coordinator.create_subscription(RescueEvent, topics['rescue_events'],
                                             self.on_rescue_event, coordinator.qos['event_stream'])
@@ -202,6 +224,7 @@ class MissionExecution:
         self.basic_failed.update(previous['basic_failed'])
         self.navigation_retries = previous.get('navigation_retries', {})
         self.stuck_spots = previous.get('stuck_spots', {})
+        self.stage_started = previous.get('stage_started', {})
         self.orphans = {rid: Goal(value) for rid, value in previous['goals'].items()}
         self.last_state = previous['mission_state']
         if self.last_state and self.last_state['state'] in (
@@ -221,9 +244,10 @@ class MissionExecution:
                                        MissionStepState.STATE_IN_PROGRESS):
                     step.update(state=MissionStepState.STATE_CANCELLED, reason=reason)
             state.update(state=MissionExecutionState.STATE_ABORTED, reason=reason)
-        if self.last_state:
-            self.state_pub.publish(message(MissionExecutionState, deepcopy(self.last_state)))
         self._save()
+        if self.last_state:
+            self._archive_terminal_mission()
+            self.state_pub.publish(message(MissionExecutionState, deepcopy(self.last_state)))
 
     def close(self):
         """Cancel active goals and release the run's evidence lock."""
@@ -245,6 +269,209 @@ class MissionExecution:
             return
         self.pending = plan
 
+    def _on_update(self, request, response):
+        response.revision = self.mission_revision
+        try:
+            steps, targets = parse_update(request.update_json)
+            response.revision = self.apply_stage3_update(
+                run_context=(request.run_id, request.map_id, request.map_revision,
+                             request.target_revision),
+                mission_id=request.mission_id, update_id=request.update_id,
+                base_revision=request.base_revision, steps=steps, virtual_targets=targets)
+        except (ValueError, TypeError, OverflowError) as error:
+            response.message = str(error)
+        else:
+            response.accepted = True
+            response.message = 'update accepted for scheduling'
+        return response
+
+    def _on_export(self, _request, response):
+        phase = self.node.phase
+        if (phase is None or self.journal is None or context(phase) != self.context
+                or not phase.frozen or phase.estop_active or phase.reset_in_progress
+                or self.assigned or self.orphans or self.yields
+                or not self.node.hardware_ready(stopped=True)):
+            response.message = 'export requires a frozen stage with released actions'
+            return response
+        if phase.phase == CompetitionState.PHASE_FROZEN and '2' not in self.stage_started:
+            stage = RescueTask.STAGE_TASK2A
+        elif phase.phase == CompetitionState.PHASE_FINISHED:
+            stage = RescueTask.STAGE_TASK2B
+        else:
+            response.message = 'no eligible completed rescue stage'
+            return response
+        started = self.stage_started.get(str(stage))
+        if started is None:
+            response.message = 'no official start available for this stage'
+            return response
+        now = self.node._now()
+        robots = {rid: self.node.robots.get(rid) for rid in self.node.config.robots}
+        robots = {rid: r if r and -0.02 <= now - r.stamp <=
+                  self.node.config.settings.state_stale_s else None for rid, r in robots.items()}
+        if any(r is not None and not r.stationary() for r in robots.values()):
+            response.message = 'wait for the robots to stop before exporting'
+            return response
+        try:
+            path = export_stage(self.journal, stage, started,
+                                [tid for tid, data in self.targets.items() if data['eligible']],
+                                robots, self.last_state)
+        except (OSError, ValueError) as error:
+            response.message = str(error)
+        else:
+            response.success = True
+            response.message = str(path)
+        return response
+
+    def apply_stage3_update(self, *, run_context, mission_id, update_id, base_revision,
+                            steps, virtual_targets=()):
+        """Apply one revision atomically on the allocator executor."""
+        phase = self.node.phase
+        if (self.journal is None or phase is None
+                or phase.phase != CompetitionState.PHASE_TASK2B or self._interrupt()
+                or run_context != self.context or not mission_id or self.pending is not None):
+            raise ValueError('update does not match the live Stage 3 mission')
+        if not isinstance(update_id, str) or not update_id:
+            raise ValueError('update_id must be nonempty')
+        existing = self.scheduler is not None and mission_id == self.last_state['mission_id']
+        if not existing and (self._active() or self.assigned or mission_id in self.seen):
+            raise ValueError('another mission is active or this mission ID was already used')
+        steps, virtual_targets = tuple(steps), tuple(virtual_targets)
+        content = (base_revision, steps, virtual_targets)
+        if existing and update_id in self.seen_updates:
+            accepted_revision, original = self.seen_updates[update_id]
+            if content != original:
+                raise ValueError('update_id was already used for a different payload')
+            return accepted_revision
+        expected = self.mission_revision if existing else 0
+        if type(base_revision) is not int or base_revision != expected:
+            raise ValueError('stale mission revision')
+        if not steps or len({step.step_id for step in steps}) != len(steps):
+            raise ValueError('expected distinct updated steps')
+
+        centers = dict(self.virtual_targets) if existing else {}
+        for target in virtual_targets:
+            if (not target.target_id or target.target_id in self.targets
+                    or target.target_id in centers or len(target.position) != 2
+                    or not all(type(x) in (float, int) and math.isfinite(x)
+                               for x in target.position)):
+                raise ValueError('invalid or duplicate virtual target')
+            centers[target.target_id] = tuple(target.position)
+
+        additions, replacements, layouts = [], {}, {}
+        for step in steps:
+            definition, layout = self._updated_step(step, centers)
+            layouts[step.step_id] = layout
+            if step.operation == 'ADD':
+                additions.append(definition)
+            else:
+                replacements[step.step_id] = definition
+        if {t.target_id for t in virtual_targets} - {s.target_id for s in steps}:
+            raise ValueError('virtual target must be used by an updated step')
+        stamp = to_dict(self.node.get_clock().now().to_msg())
+        requeue = self._reassigned_steps(steps)
+        if existing:
+            scheduler = self.scheduler.revised(additions, replacements, stamp, requeue=requeue)
+        elif replacements or requeue:
+            raise ValueError('the first update can only add steps')
+        else:
+            scheduler = DependencyScheduler({
+                'valid': True, 'run_id': self.context[0], 'mission_id': mission_id,
+                'header': {'frame_id': 'map', 'stamp': stamp}, 'steps': additions,
+            })
+        ready = {step['step_id'] for step in scheduler.ready_steps()}
+        if any(step.release_step_ids and step.step_id not in ready for step in steps):
+            raise ValueError('a reassignment destination must be ready to run')
+        # The event logger records a virtual target as normal or cooperative by its robot count.
+        uses = dict(self.virtual_steps) if existing else {}
+        for step in steps:
+            uses.pop(step.step_id, None)
+            if step.target_id in centers:
+                uses[step.step_id] = (step.target_id, step.robot_count)
+        counts = {}
+        for target_id, count in uses.values():
+            if counts.setdefault(target_id, count) != count:
+                raise ValueError(f'{target_id}: steps disagree on the virtual target robot count')
+
+        # Reserve the former assignment until its action result or cancellation is confirmed.
+        for assignment in self.assigned.values():
+            if assignment.task.step_id in replacements.keys() | requeue and not assignment.ending:
+                self._event(assignment, RescueEvent.EVENT_CANCELLED, TaskReason(
+                    code=TaskReason.RELEASED_BY_COORDINATOR, detail=f'superseded by {update_id}'))
+                assignment.ending = True
+        if not existing:
+            self.seen.add(mission_id)
+            self.seen_updates.clear()
+            self.step_layouts.clear()
+        self.scheduler = scheduler
+        self.virtual_targets = centers
+        self.virtual_steps = uses
+        self.step_layouts.update(layouts)
+        self.mission_revision = expected + 1
+        self.seen_updates[update_id] = (self.mission_revision, content)
+        self.journal.event({
+            'type': 'MISSION_UPDATED', 'sim_time': stamp['sec'] + stamp['nanosec'] * 1e-9,
+            'scoring_stage': RescueTask.STAGE_TASK2B, 'mission_id': mission_id,
+            'update_id': update_id, 'revision': self.mission_revision,
+            'steps': [asdict(step) for step in steps],
+            'virtual_targets': [asdict(target) for target in virtual_targets],
+        })
+        self._publish_virtual_targets()
+        self._publish()
+        return self.mission_revision
+
+    def _publish_virtual_targets(self):
+        run_id, map_id, map_revision, _ = self.context
+        stamp = self.node.get_clock().now().to_msg()
+        array = TargetArray(run_id=run_id, map_id=map_id, map_revision=map_revision,
+                            revision=self.mission_revision, task1_frozen=True)
+        array.header.frame_id, array.header.stamp = 'map', stamp
+        counts = dict(self.virtual_steps.values())
+        for target_id, (x, y) in sorted(self.virtual_targets.items()):
+            if target_id not in counts:
+                continue
+            target = TargetMessage(run_id=run_id, map_id=map_id, map_revision=map_revision,
+                                   target_id=target_id, marker_id=-1, target_type=counts[target_id])
+            target.header = array.header
+            target.marker_pose.pose.position.x = float(x)
+            target.marker_pose.pose.position.y = float(y)
+            target.marker_pose.pose.orientation.w = 1.0
+            array.targets.append(target)
+        self.virtual_pub.publish(array)
+
+    def _reassigned_steps(self, steps):
+        active = {a.task.step_id: set(a.task.assigned_robot_ids)
+                  for a in self.assigned.values() if not a.ending}
+        requeue = set()
+        incoming = {step.step_id for step in steps}
+        for step in steps:
+            for source in step.release_step_ids:
+                if (source in incoming or source in requeue or source not in active
+                        or not active[source].intersection(step.required_robot_ids)):
+                    raise ValueError(f'{source}: expected an active source of a named robot')
+                requeue.add(source)
+        return requeue
+
+    def _updated_step(self, step, centers):
+        if step.operation not in ('ADD', 'MODIFY'):
+            raise ValueError('expected ADD or MODIFY')
+        named = tuple(step.required_robot_ids)
+        if (type(step.robot_count) is not int or not 1 <= step.robot_count <= 2
+                or not len(set(named)) == len(named) <= step.robot_count
+                or not set(named).issubset(self.node.config.robots)):
+            raise ValueError(f'{step.step_id}: unsupported robot count or required robot IDs')
+        data = self.targets.get(step.target_id)
+        if data and len(data['slots']) == step.robot_count:
+            layout = data
+        else:
+            center = data['center'] if data else centers.get(step.target_id)
+            if center is None or self.node.grid is None:
+                raise ValueError(f'{step.target_id}: target position and shared map required')
+            layout = plan_slots(step.target_id, center, step.robot_count, self.rules,
+                                self.node.grid, self.node.config.settings)
+        return {'step_id': step.step_id, 'target_id': step.target_id, 'priority': step.priority,
+                'predecessor_step_ids': list(step.predecessor_step_ids),
+                'required_robot_ids': list(named), 'reassign': bool(step.release_step_ids)}, layout
+
     def _active(self):
         return self.scheduler is not None and self.last_state['state'] in (
             MissionExecutionState.STATE_IDLE, MissionExecutionState.STATE_EXECUTING)
@@ -261,12 +488,23 @@ class MissionExecution:
             'basic_failed': sorted(self.basic_failed),
             'navigation_retries': self.navigation_retries,
             'stuck_spots': self.stuck_spots,
+            'stage_started': self.stage_started,
         })
 
     def _publish(self):
         self.last_state = self.scheduler.snapshot()
         self._save()
+        self._archive_terminal_mission()
         self.state_pub.publish(message(MissionExecutionState, deepcopy(self.last_state)))
+
+    def _archive_terminal_mission(self):
+        if self.last_state['state'] in (
+                MissionExecutionState.STATE_COMPLETED, MissionExecutionState.STATE_FAILED,
+                MissionExecutionState.STATE_ABORTED):
+            self.journal.event({
+                'type': 'MISSION_TERMINATED', 'scoring_stage': RescueTask.STAGE_TASK2B,
+                'sim_time': self.node._now(), 'mission_state': self.last_state,
+            })
 
     def _apply(self, kind, assignment=None, reason=None):
         previous = self.last_state['header']['stamp']
@@ -300,6 +538,8 @@ class MissionExecution:
             return 'safety_stop'
         if node.contact_feed and node.collision.snapshot(
                 node._now(), time.monotonic())['state'] != 'CLEAR':
+            return 'safety_stop'
+        if not node.hardware_ready():
             return 'safety_stop'
         if self.assigned and any(
                 a.task.scoring_stage != self._stage() and not a.ending
@@ -354,6 +594,10 @@ class MissionExecution:
         if interrupt or now <= 0:
             self._status('SAFETY_STOP' if interrupt == 'safety_stop' else 'WAITING_FOR_PHASE')
             return
+        stage = str(self._stage())
+        if stage not in self.stage_started:
+            self.stage_started[stage] = seconds(self.node.phase.phase_started_at)
+            self._save()
         if self.orphans:
             self._status('RECOVERING_ACTIONS')
             return
@@ -404,6 +648,13 @@ class MissionExecution:
             self.node.get_logger().error(f'Unusable plan {plan.mission_id}: {error}')
             return
         self.seen.add(plan.mission_id)
+        self.mission_revision = 0
+        self.seen_updates.clear()
+        self.virtual_targets.clear()
+        self.virtual_steps.clear()
+        self.step_layouts.clear()
+        self.waiting_steps.clear()
+        self._publish_virtual_targets()
         self._publish()
 
     def _basic_steps(self, include_paused=False):
@@ -458,58 +709,79 @@ class MissionExecution:
                    'active_targets': sorted(a.task.target_id for a in self.assigned.values()
                                             if not a.ending),
                    'error': self.node.last_error or self.node.collision.error}
+        if self.mission_revision:
+            payload.update(mission_revision=self.mission_revision, waiting_steps=self.waiting_steps)
         if payload != self.last_status:
             self.status_pub.publish(String(data=json.dumps(payload)))
             self.last_status = payload
 
     def _dispatch_ready(self, steps, now):
         node = self.node
+        self.waiting_steps = {}
         reserved = {rid for a in self.assigned.values() for rid in a.task.assigned_robot_ids}
         occupied_targets = {a.task.target_id for a in self.assigned.values()}
         reserved_slots = [slot for a in self.assigned.values() for slot in a.target.slots]
         available = {
             rid: robot for rid, robot in node.robots.items()
-            if rid not in reserved and node.raw_states[rid].run_id == self.context[0]
+            if rid not in reserved and rid not in self.yields
+            and node.raw_states[rid].run_id == self.context[0]
             and robot.idle(now, node.config.settings.state_stale_s)
+            and node.hardware_robot_ready(rid, now)
             and not node.raw_states[rid].faults
             and node.action_clients[(rid, 'rescue')].server_is_ready()
         }
+        claimed = {}
         for step in steps:
+            if step.get('reassign'):
+                for rid in step['required_robot_ids']:
+                    claimed.setdefault(rid, step['step_id'])
+        for step in sorted(steps, key=lambda step: not step.get('reassign', False)):
             target_id = step['target_id']
             if target_id in occupied_targets:
                 continue
-            data = self.targets[target_id]
+            sid = step['step_id']
+            data = self.step_layouts.get(sid) or self.targets[target_id]
             slots = data['slots']
             count = len(slots)
-            if len(available) < count:
+            named = set(step.get('required_robot_ids', ()))
+            candidates = {rid: robot for rid, robot in available.items()
+                          if claimed.get(rid, sid) == sid}
+            missing = named - candidates.keys()
+            if len(candidates) < count or missing:
+                if sid in self.step_layouts:
+                    self.waiting_steps[sid] = ('required robot unavailable' if missing
+                                               else 'insufficient available robots')
                 continue
             dwell = self.rules.normal_dwell if count == 1 else self.rules.cooperative_dwell
             target = Target(target_id, 0, slots[0][:2], self.rules.tolerance, count, dwell, slots)
-            robots = self._choose(target, available, reserved_slots, now)
+            robots = self._choose(target, candidates, reserved_slots, now, named)
             if not robots:
+                if sid in self.step_layouts:
+                    self.waiting_steps[sid] = 'no safe reachable assignment'
                 continue
             for rid in robots:
                 del available[rid]
             occupied_targets.add(target_id)
             reserved_slots.extend(slots)
-            self._start(step, robots, target, data['zones'])
+            self._start(step, robots, target, data['zones'], data['center'])
 
-    def _choose(self, target, available, reserved_slots, now):
+    def _choose(self, target, available, reserved_slots, now, named=()):
         node = self.node
         settings = node.config.settings
         slots = target.slots
         if node.grid is not self.last_grid:
             self.valid_parking = {}
             self.last_grid = node.grid
-        if node.grid is not None and target.target_id not in self.valid_parking:
+        parking_key = (target.target_id, tuple(slots))
+        if node.grid is not None and parking_key not in self.valid_parking:
             try:
                 node.grid.validate_parking([target], settings)
             except ValueError as error:
                 node.get_logger().warning(str(error))
-                self.valid_parking[target.target_id] = False
+                self.valid_parking[parking_key] = False
             else:
-                self.valid_parking[target.target_id] = True
-        if node.grid is not None and not self.valid_parking[target.target_id]:
+                self.valid_parking[parking_key] = True
+        if node.grid is not None and not self.valid_parking[parking_key]:
             return None
         parked = [footprint(*slot, settings) for slot in slots]
         margin = settings.entry_clearance_m + 2 * self.rules.arrival
@@ -518,7 +790,8 @@ class MissionExecution:
                        for p in parked for slot in reserved_slots)):
             return None
         # Check actual peer footprints as well as reserved future slots. Nav2 owns routes.
-        peers = [r for r in node.robots.values() if r.healthy(now, settings.state_stale_s)]
+        peers = [r for r in node.robots.values()
+                 if visible_peer(node, r, now, settings.state_stale_s)]
         cost = node.grid if node.grid is not None else math.dist
         # After a failure prefer other robots: the one that failed is often hemmed in (for
         # example next to its partner after a cooperative hold) and would fail the same way.
@@ -529,6 +802,8 @@ class MissionExecution:
         tolerance = self._parked_radius()
         choices = []
         for group in combinations(sorted(available), target.required):
+            if not set(named).issubset(group):
+                continue
             for robots in permutations(group):
                 distances = []
                 for i, r in enumerate(robots):
@@ -570,7 +845,7 @@ class MissionExecution:
                 math.dist(origin, s) <= STUCK_RADIUS_M for s in spots):
             self.stuck_spots[rid] = spots + [list(origin)]
 
-    def _start(self, step, robots, target, zones):
+    def _start(self, step, robots, target, zones, scoring_center):
         node = self.node
         stamp = node.get_clock().now().to_msg()
         task2b = self._stage() == RescueTask.STAGE_TASK2B
@@ -592,7 +867,8 @@ class MissionExecution:
             predecessors = set(step['predecessor_step_ids'])
             task.predecessor_task_ids = [s['task_id'] for s in self.last_state['steps']
                                          if s['step_id'] in predecessors]
-        assignment = Assignment(task, target, time.monotonic() + self.step_timeout)
+        assignment = Assignment(task, target, time.monotonic() + self.step_timeout,
+                                scoring_center=scoring_center)
         assignment.origins = {r: (node.robots[r].x, node.robots[r].y) for r in robots}
         assignment.pending = self._departure_order(assignment)
         self.assigned[task.task_id] = assignment
@@ -647,11 +923,12 @@ class MissionExecution:
         for rid in candidates:
             robot = node.robots.get(rid)
             if (not robot or not robot.idle(now, settings.state_stale_s)
+                    or not node.hardware_robot_ready(rid, now)
                     or not node.action_clients[(rid, 'rescue')].server_is_ready()):
                 continue
             index = ids.index(rid)
             peers = [p for p in node.robots.values()
-                     if p.robot_id != rid and p.healthy(now, settings.state_stale_s)]
+                     if p.robot_id != rid and visible_peer(node, p, now, settings.state_stale_s)]
             stop_pose = self._departure_pose(assignment, index, robot, peers)
             if stop_pose is not None:
                 break
@@ -735,7 +1012,8 @@ class MissionExecution:
         stale = node.config.settings.state_stale_s
         slot = assignment.target.slots[assignment.task.assigned_robot_ids.index(rid)]
         if not (robot and robot.healthy(now, stale) and any(
-                p.robot_id != rid and p.healthy(now, stale) and self._near_route(robot, slot, p)
+                p.robot_id != rid and visible_peer(node, p, now, stale)
+                and self._near_route(robot, slot, p)
                 for p in node.robots.values())):
             return False
         started = assignment.blocked_since.setdefault(rid, wall)
@@ -769,9 +1047,12 @@ class MissionExecution:
         if not route:
             return  # the map itself has no way through; moving peers cannot help
         spots = []
+        reserved = {robot for other in self.assigned.values()
+                    for robot in other.task.assigned_robot_ids}
         for pid, peer in sorted(node.robots.items()):
-            if (pid in assignment.task.assigned_robot_ids or pid in self.yields
+            if (pid in reserved or pid in self.yields
                     or not peer.idle(now, settings.state_stale_s)
+                    or not node.hardware_robot_ready(pid, now)
                     or not node.action_clients[(pid, 'navigation')].server_is_ready()
                     or not self._near_route(robot, slot, peer)):
                 continue
@@ -788,7 +1069,8 @@ class MissionExecution:
         body = math.hypot(settings.footprint_rear_m, settings.footprint_half_width_m)
         reach = 2 * body
         others = [(r.x, r.y) for r in self.node.robots.values() if r.robot_id != peer.robot_id]
-        zones = [slot[:2] for target in self.targets.values() for slot in target['slots']]
+        zones = [slot[:2] for target in (*self.targets.values(), *self.step_layouts.values())
+                 for slot in target['slots']]
         keep_clear = others + zones + list(taken) + route
         distances = grid.reachable((peer.x, peer.y), YIELD_RADIUS_M,
                                    avoid=[(x, y, body + settings.footprint_half_width_m)
@@ -946,9 +1228,10 @@ class MissionExecution:
             r.mode == RobotState.MODE_HOLDING and r.active_task == task.task_id and r.stationary()
             for r in group)
         previous = verifier.start
+        target = replace(assignment.target, center=assignment.scoring_center,
+                         radius=scoring_radius(assignment.target.required))
         done, reset, _ = verifier.update(
-            now, group if valid else [], assignment.target, self.node.config.settings, valid,
-            zones=[s[:2] for s in assignment.target.slots])
+            now, group if valid else [], target, self.node.config.settings, valid)
         if reset:
             self._event(assignment, RescueEvent.EVENT_DWELL_RESET,
                         TaskReason(code=TaskReason.DWELL_RESET))
@@ -1017,6 +1300,8 @@ class MissionExecution:
             'robot_ids': list(task.assigned_robot_ids), 'robot_poses': [to_dict(p) for p in poses],
             'zone_indices': index, 'zone_centers': [s[:2] for s in assignment.target.slots],
             'zone_tolerance_m': task.zone_tolerance_m, 'required_dwell_s': assignment.target.dwell,
+            'target_reference': assignment.scoring_center,
+            'scoring_radius_m': scoring_radius(assignment.target.required),
             'dwell_elapsed_s': assignment.verifier.elapsed, 'reason': to_dict(reason),
         })
         if not saved:

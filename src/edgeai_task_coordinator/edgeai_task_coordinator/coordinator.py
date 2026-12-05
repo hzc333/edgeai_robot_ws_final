@@ -31,7 +31,8 @@ from edgeai_common.config import load_runtime_contract
 from edgeai_common.qos import qos_from_contract
 from edgeai_robot_interfaces.action import ExecuteNavigationGoal, ExecuteRescueTask
 from edgeai_robot_interfaces.msg import (
-    CompetitionState, EmergencyStop, RescueEvent, RobotState, RobotStateArray, TaskReason,
+    CompetitionState, EmergencyStop, RescueEvent, RobotPhaseAck, RobotState, RobotStateArray,
+    SystemFault, TaskReason,
 )
 from edgeai_robot_interfaces.srv import SetCompetitionPhase
 from geometry_msgs.msg import Pose
@@ -102,11 +103,17 @@ class Coordinator(Node):
             raise ValueError('robot_ids is supported only with frozen_targets')
         self.declare_parameter('request_finish', True)
         self.declare_parameter('require_collision_monitor', True)
+        platform = self.declare_parameter('platform', 'gazebo').value
+        if platform not in ('gazebo', 'real'):
+            raise ValueError('platform must be gazebo or real')
+        self.real_hardware = platform == 'real'
         if not self.has_parameter('use_sim_time'):
-            self.declare_parameter('use_sim_time', True)
-        if (not self.get_parameter('use_sim_time').value
-                and not self.get_parameter('test_mode').value):
-            raise ValueError('official midterm holds require use_sim_time=true')
+            self.declare_parameter('use_sim_time', not self.real_hardware)
+        sim_clock = self.get_parameter('use_sim_time').value
+        if self.real_hardware and (not frozen_targets or sim_clock):
+            raise ValueError('real rescue requires frozen targets and the system clock')
+        if not self.real_hardware and not sim_clock and not test_mode:
+            raise ValueError('Gazebo rescue requires the simulation clock')
         if (not self.get_parameter('require_map').value
                 and not self.get_parameter('test_mode').value):
             raise ValueError('only test_mode may bypass the shared map requirement')
@@ -121,11 +128,14 @@ class Coordinator(Node):
             self.config = Configuration(robots, (), profile='frozen-targets')
         else:
             self.config = load_configuration(self.get_parameter('config_file').value)
-        require_replay = self.get_parameter('require_collision_monitor').value
+        require_replay = not self.real_hardware and self.get_parameter(
+            'require_collision_monitor').value
         self.collision = CollisionState(self.config.robots, require_replay=require_replay)
-        self.contact_feed = (ContactFeed()
-                             if self.get_parameter('require_collision_monitor').value else None)
-        self.config_hash = hashlib.sha256(json.dumps(asdict(self.config), sort_keys=True)
+        self.contact_feed = ContactFeed() if require_replay else None
+        config_identity = asdict(self.config)
+        if self.real_hardware:
+            config_identity['platform'] = 'real'
+        self.config_hash = hashlib.sha256(json.dumps(config_identity, sort_keys=True)
                                           .encode()).hexdigest()
         contract = load_runtime_contract(self.get_parameter('config_dir').value or None)
         self.qos = {name: qos_from_contract(contract, name)
@@ -152,10 +162,16 @@ class Coordinator(Node):
         self.finish_request = 'NOT_REQUESTED'
         self.finish_future = None
         self.safety_future = None
+        self.hardware_acks = {}
         for robot_id in self.config.robots:
             self.create_subscription(
                 RobotState, f'/{robot_id}/state',
                 lambda msg, rid=robot_id: self._on_robot(msg, rid), self.qos['robot_state'])
+            if self.real_hardware:
+                self.create_subscription(
+                    RobotPhaseAck, f'/{robot_id}/phase_ack',
+                    lambda msg, rid=robot_id: self._on_hardware_ack(msg, rid),
+                    self.qos['robot_state'])
             for kind, action_type, suffix in (
                     ('rescue', ExecuteRescueTask, 'execute_rescue_task'),
                     ('navigation', ExecuteNavigationGoal, 'execute_navigation_goal')):
@@ -226,8 +242,65 @@ class Coordinator(Node):
         if self.phase and msg.run_id != self.phase.run_id:
             self.robots.clear()
             self.raw_states.clear()
+            self.hardware_acks.clear()
         self.phase = msg
         self.phase_received = time.monotonic()
+
+    def _on_hardware_ack(self, msg, robot_id):
+        phase = self.phase
+        if (phase and msg.robot_id == robot_id and msg.run_id == phase.run_id
+                and msg.phase_sequence == phase.phase_sequence and msg.phase == phase.phase):
+            self.hardware_acks[robot_id] = (msg, time.monotonic())
+
+    def hardware_ready(self, *, stopped=False):
+        """Check current robot safety acknowledgements in place of Gazebo contact data."""
+        phase = self.phase
+        if not self.real_hardware:
+            return True
+        if (phase is None or (phase.run_mode == CompetitionState.RUN_MODE_COMPETITION
+                              and len(self.config.robots) != 4)):
+            return False
+        wall, now = time.monotonic(), self._now()
+        for rid in self.config.robots:
+            ack = self._current_hardware_ack(rid, wall)
+            if ack is None:
+                return False
+            stopped_ack = ack.safe and ack.actions_cancelled and ack.zero_velocity_commanded
+            if stopped:
+                if not stopped_ack:
+                    return False
+            else:
+                robot = self.robots.get(rid)
+                state = self.raw_states.get(rid)
+                if (not robot or not state
+                        or state.run_id != phase.run_id
+                        or not robot.pose_fresh(now, self.config.settings.state_stale_s)):
+                    return False
+                parked = stopped_ack and not robot.active_task and robot.stationary()
+                if not (self._can_use_hardware(robot, ack, now) or parked):
+                    return False
+        return True
+
+    def _current_hardware_ack(self, rid, wall):
+        ack, received = self.hardware_acks.get(rid, (None, float('-inf')))
+        phase = self.phase
+        if (phase and ack and wall - received <= self.config.settings.phase_heartbeat_timeout_s
+                and (ack.run_id, ack.phase_sequence, ack.phase) ==
+                (phase.run_id, phase.phase_sequence, phase.phase) and ack.phase_received):
+            return ack
+        return None
+
+    def _can_use_hardware(self, robot, ack, now):
+        return (ack.ready_for_phase and robot.healthy(now, self.config.settings.state_stale_s)
+                and all(f.severity < SystemFault.SEVERITY_ERROR for f in ack.faults))
+
+    def hardware_robot_ready(self, rid, now):
+        """Admit a particular robot to motion only after a recent readiness check."""
+        if not self.real_hardware:
+            return True
+        ack = self._current_hardware_ack(rid, time.monotonic())
+        robot = self.robots.get(rid)
+        return bool(ack and robot and self._can_use_hardware(robot, ack, now))
 
     def _on_estop(self, msg):
         if msg.generation > self.estop_generation:
@@ -539,6 +612,8 @@ class Coordinator(Node):
                     requester_type=SetCompetitionPhase.Request.REQUESTER_SYSTEM,
                     requester_node=self.get_fully_qualified_name(), reason='physical contact'))
         snapshot = self.collision.snapshot(now, time.monotonic())
+        if self.real_hardware:
+            snapshot.update(source='no_gazebo_contact_observer', state='UNKNOWN')
         self.collision_pub.publish(String(data=json.dumps(snapshot, allow_nan=False)))
 
     def _now(self):
