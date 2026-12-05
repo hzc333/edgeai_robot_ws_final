@@ -44,9 +44,9 @@ Measured against Gazebo's model poses (the base_footprint, ADR-0002):
 A failed goal is retried once; when Nav2 found no path (error 208: the goal is only just
 reachable past the parked robots, which the frozen map's cells and the peers' estimated
 poses decide by a few centimetres), the retry gets a new goal and the report counts the
-goal as replaced. Placement (place_robots) moves robots as the organizers would: the
-ones that waited outside the arena to their handover poses, and before Task 2B every robot
-to its Task 2B start pose, after checking that the footprints stay clear of the others.
+goal as replaced. Placement (place_robots) moves robots as the organizers would: before
+Task 2B every robot to its Task 2B start pose, after checking that the footprints stay
+clear of the others.
 """
 
 import math

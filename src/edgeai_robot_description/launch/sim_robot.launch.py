@@ -19,7 +19,7 @@ import yaml
 ROBOT_ID_FORMAT = ('robot_1', 'robot_2', 'robot_3', 'robot_4')
 
 
-def bridge_config(robot_id, publish_odom_tf):
+def bridge_config(robot_id, publish_odom_tf, camera=True):
     """Return the ros_gz_bridge entries for one robot."""
     ns = f'/{robot_id}'
 
@@ -40,15 +40,18 @@ def bridge_config(robot_id, publish_odom_tf):
               'gz.msgs.Model'),
         entry(f'{ns}/scan', f'{ns}/scan', 'sensor_msgs/msg/LaserScan', 'gz.msgs.LaserScan'),
         entry(f'{ns}/imu', f'{ns}/imu', 'sensor_msgs/msg/Imu', 'gz.msgs.IMU'),
-        entry(f'{ns}/camera/image', f'{ns}/camera/image', 'sensor_msgs/msg/Image',
-              'gz.msgs.Image'),
-        entry(f'{ns}/camera/depth_image', f'{ns}/camera/depth_image', 'sensor_msgs/msg/Image',
-              'gz.msgs.Image'),
-        entry(f'{ns}/camera/camera_info', f'{ns}/camera/camera_info',
-              'sensor_msgs/msg/CameraInfo', 'gz.msgs.CameraInfo'),
-        # camera/points is intentionally not bridged: Gazebo fills the cloud in
-        # camera_link axes but stamps it with the optical frame (ADR-0002).
     ]
+    if camera:
+        entries += [
+            entry(f'{ns}/camera/image', f'{ns}/camera/image', 'sensor_msgs/msg/Image',
+                  'gz.msgs.Image'),
+            entry(f'{ns}/camera/depth_image', f'{ns}/camera/depth_image',
+                  'sensor_msgs/msg/Image', 'gz.msgs.Image'),
+            entry(f'{ns}/camera/camera_info', f'{ns}/camera/camera_info',
+                  'sensor_msgs/msg/CameraInfo', 'gz.msgs.CameraInfo'),
+            # camera/points is intentionally not bridged: Gazebo fills the cloud in
+            # camera_link axes but stamps it with the optical frame (ADR-0002).
+        ]
     if publish_odom_tf:
         # DiffDrive publishes <robot_id>/odom -> <robot_id>/base_footprint. Disable
         # this when an EKF owns that transform.
@@ -65,17 +68,19 @@ def _launch_setup(context, *args, **kwargs):
     yaw = LaunchConfiguration('yaw').perform(context)
     publish_odom_tf = LaunchConfiguration('publish_odom_tf').perform(context).lower() in (
         'true', '1')
+    camera = LaunchConfiguration('camera').perform(context).lower() in ('true', '1')
 
     share = get_package_share_directory('edgeai_robot_description')
     robot_description = xacro.process_file(
         os.path.join(share, 'urdf', 'edgeai_robot_real.urdf.xacro'),
-        mappings={'robot_id': robot_id},
+        mappings={'robot_id': robot_id, 'camera': str(camera).lower()},
     ).toxml()
 
     config_dir = tempfile.mkdtemp(prefix=f'edgeai_{robot_id}_bridge_')
     bridge_file = os.path.join(config_dir, 'bridge.yaml')
     with open(bridge_file, 'w', encoding='utf-8') as stream:
-        yaml.safe_dump(bridge_config(robot_id, publish_odom_tf), stream, sort_keys=False)
+        yaml.safe_dump(bridge_config(robot_id, publish_odom_tf, camera), stream,
+                       sort_keys=False)
 
     robot_state_publisher = Node(
         package='robot_state_publisher',
@@ -115,5 +120,7 @@ def generate_launch_description():
         DeclareLaunchArgument('yaw', default_value='0.0', description='Spawn yaw [rad]'),
         DeclareLaunchArgument('publish_odom_tf', default_value='true',
                               description='Bridge the DiffDrive odom TF to /tf'),
+        DeclareLaunchArgument('camera', default_value='true',
+                              description='false: no Gazebo camera sensor'),
         OpaqueFunction(function=_launch_setup),
     ])

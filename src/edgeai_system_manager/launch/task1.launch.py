@@ -54,25 +54,25 @@ def setup(context):
         raise ValueError('side:=edge|robots needs an explicit run_id:=run-...')
     # scenario:=midterm (midterm check arena): robot_2 parked in the start area, the SLAM
     # map in the arena frame, target detection and fusion and the rescue coordinator;
-    # robot_1 drives back to its start pose once exploration ends.
-    # waiting_robots (robot_3/robot_4): wait outside the arena during Task 1 (at most two
-    # robots map and detect), are placed at handover_robot_N by the operator and join
-    # Task 2A after system_manager relocalizes them there.
+    # with rescue:=midterm robot_1 drives back to its start pose once exploration ends.
+    # parked_robots (robot_3/robot_4): start in the arena like robot_2 and stay parked at
+    # start_robot_N during Task 1 (at most two robots map and detect); system_manager
+    # relocalizes them there for Task 2A.
     midterm = value('scenario') == 'midterm'
     if value('world') and not midterm:
         raise ValueError('world:= needs scenario:=midterm (its frame and start area)')
-    waiting = [r for r in value('waiting_robots').split(',') if r]
-    if waiting and not midterm:
-        raise ValueError('waiting_robots needs scenario:=midterm')
+    parked = [r for r in value('parked_robots').split(',') if r]
+    if parked and not midterm:
+        raise ValueError('parked_robots needs scenario:=midterm')
     # 'true' is the earlier spelling of 'midterm'.
     rescue = {'true': 'midterm'}.get(value('rescue').lower(), value('rescue').lower())
     if rescue not in ('midterm', 'frozen', 'false'):
         raise ValueError("rescue must be 'midterm', 'frozen' or 'false'")
-    if not set(waiting) <= {'robot_3', 'robot_4'} or len(set(waiting)) != len(waiting):
-        raise ValueError('waiting_robots must be robot_3 and/or robot_4, without duplicates')
+    if not set(parked) <= {'robot_3', 'robot_4'} or len(set(parked)) != len(parked):
+        raise ValueError('parked_robots must be robot_3 and/or robot_4, without duplicates')
     task1_robots = ['robot_1', 'robot_2']
     if midterm:
-        robots = task1_robots + waiting
+        robots = task1_robots + parked
         if value('mock_targets').lower() == 'true':
             raise ValueError('scenario:=midterm uses target fusion, not mock_targets')
     if not robots or robots[0] != 'robot_1' or len(set(robots)) != len(robots):
@@ -109,13 +109,12 @@ def setup(context):
         mapping['slam_runner'] = '/robot_1/slam_runner'
     if midterm:
         manager['start_pose_ids'] = ','.join(
-            ['robot_2:midterm_robot_2'] + [f'{r}:handover_{r}' for r in waiting])
+            ['robot_2:midterm_robot_2'] + [f'{r}:start_{r}' for r in parked])
         mapping['odom_frame'] = 'robot_1/arena_odom'
-        mapping['clear_robot_ids'] = 'robot_2'
+        mapping['clear_robot_ids'] = ','.join(['robot_2'] + parked)
         # The final rules end exploration where robot_1 stands. It still drives back for
-        # the midterm Part 2 (both robots start in the start area) and when waiting robots
-        # are placed at the handover poses next to it.
-        if rescue == 'midterm' or waiting:
+        # the midterm Part 2 (both robots start in the start area).
+        if rescue == 'midterm':
             explorer = {'return_pose_id': 'midterm_robot_1'}
     edge = [
         Node(package='edgeai_system_manager', executable='system_manager', output='screen',
@@ -188,9 +187,11 @@ def setup(context):
         bringup = Path(get_package_share_directory('edgeai_robot_bringup'))
         # world:= replaces the midterm arena with another one in the same frame and start
         # area, e.g. a practice arena from tools/generate_practice_arena.py.
+        # Only the Task 1 robots run a target detector; the others get no camera sensor.
         world = (('launch/midterm_sim.launch.py', {'part': '1', 'run_mode': mode,
                                                    'world': value('world'),
-                                                   'robots': ','.join(robots)})
+                                                   'robots': ','.join(robots),
+                                                   'cameras': ','.join(task1_robots)})
                  if midterm else ('launch/sim_multi_robot.launch.py',
                                   {'robots': ','.join(robots)}))
         robot_side.insert(1, IncludeLaunchDescription(PythonLaunchDescriptionSource(
@@ -198,8 +199,8 @@ def setup(context):
             launch_arguments={**world[1], 'stack': 'false',
                               'headless': value('headless'), 'rviz': value('rviz'),
                               'config_dir': str(config)}.items()))
-        # midterm: map is the arena frame (robot_1/arena_odom); robot_2 stays visible
-        # at its start pose until relocalized for TASK2A.
+        # midterm: map is the arena frame (robot_1/arena_odom); robot_2 and the parked
+        # robots stay visible at their start poses until relocalized for TASK2A.
         # Every key for every robot: launch arguments of an include are global, so an
         # omitted one would inherit the previous robot's value (robot_2 got robot_1's
         # arena_odom and its TF tree broke).
@@ -207,8 +208,8 @@ def setup(context):
                                   'parked_start_pose_id': ''},
                       'robot_2': {'odom_origin_pose_id': '',
                                   'parked_start_pose_id': 'midterm_robot_2'},
-                      **{r: {'odom_origin_pose_id': '', 'parked_start_pose_id': ''}
-                         for r in waiting}}
+                      **{r: {'odom_origin_pose_id': '', 'parked_start_pose_id': f'start_{r}'}
+                         for r in parked}}
                      if midterm else {})
         if midterm:
             # SLAM needs robot_1/arena_odom before the stacks (and their identical copy of
@@ -259,9 +260,9 @@ def generate_launch_description():
         DeclareLaunchArgument('scenario', default_value='',
                               description="'midterm': midterm arena, two robots, "
                                           'detection and rescue'),
-        DeclareLaunchArgument('waiting_robots', default_value='',
-                              description='scenario:=midterm: robot_3,robot_4 wait outside '
-                                          'the arena and join Task 2A at handover_robot_N'),
+        DeclareLaunchArgument('parked_robots', default_value='',
+                              description='scenario:=midterm: robot_3,robot_4 stay parked at '
+                                          'start_robot_N in the arena during Task 1'),
         DeclareLaunchArgument('rescue', default_value='midterm',
                               description="scenario:=midterm: 'midterm' rescues S1/C1 in "
                                           "the midterm arena; 'frozen' runs Task 2A and "

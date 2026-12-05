@@ -159,20 +159,20 @@ development:
       # Both can turn in place there (see robots_midterm.yaml).
       midterm_robot_1: {x: 0.50, y: 0.5, yaw: 1.5707963}
       midterm_robot_2: {x: 1.20, y: 0.5, yaw: 1.5707963}
-      # Practice runs with more than two robots (tools/midterm_rehearsal.py --robots):
-      # robot_3/robot_4 wait outside the arena during Task 1 and are placed here at the
-      # handover, north of the start area. robot_1 comes back from exploring to within
-      # 0.10 m of midterm_robot_1 at any heading (it may then reach y 0.96); a robot here
-      # starts at y 1.185. Practice arenas keep a 0.41 m circle around each of these poses
-      # free (tools/generate_practice_arena.py), so the robot can turn in place.
-      handover_robot_3: {x: 0.50, y: 1.5, yaw: 1.5707963}
-      handover_robot_4: {x: 1.25, y: 1.5, yaw: 1.5707963}
-    # Predefined Task 2B starting positions (rulebook 6.5: after the Task 2A verification
-    # the organizers move the robots there). Until they are published: the start area
-    # and the handover poses above, which practice arenas keep free.
+      # Final rules: all four robots start in the arena; the ones that do not explore stay
+      # parked at their start poses during Task 1. Until the organizers publish the start
+      # poses, robot_3/robot_4 continue the row east of robot_2 (0.70 m apart like robot_1
+      # and robot_2, so each can turn in place), leaving the way north out of the start
+      # area open. Practice arenas keep a 0.41 m circle around every start pose free
+      # (tools/generate_practice_arena.py).
+      start_robot_3: {x: 1.90, y: 0.5, yaw: 1.5707963}
+      start_robot_4: {x: 2.60, y: 0.5, yaw: 1.5707963}
+    # Predefined Task 2B starting positions (rulebook V0 6.5: after the Task 2A verification
+    # the organizers move the robots there; the final rules keep the robots where they
+    # are). Until they are published: the start poses above.
     task2b_start_poses:
       task2b_robot_1: {x: 0.50, y: 0.5, yaw: 1.5707963}
       task2b_robot_2: {x: 1.20, y: 0.5, yaw: 1.5707963}
-      task2b_robot_3: {x: 0.50, y: 1.5, yaw: 1.5707963}
-      task2b_robot_4: {x: 1.25, y: 1.5, yaw: 1.5707963}
+      task2b_robot_3: {x: 1.90, y: 0.5, yaw: 1.5707963}
+      task2b_robot_4: {x: 2.60, y: 0.5, yaw: 1.5707963}
     operator_pose_hint_allowed: true

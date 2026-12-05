@@ -288,7 +288,7 @@ pixi run practice --arena runs/practice-arenas/seed-7 --gui
 pixi run practice --arena runs/practice-arenas/seed-3 --robots 4 --check-localization 3
 ```
 
-- `--robots 3|4`：规则书规定 Task 1 最多用两台，所以 robot_3/robot_4 在 Task 1 期间停在西墙外（`config/sim/robots_midterm.yaml`）。交接时脚本像组织方那样把它们摆到 `handover_robot_3/4`（`config/competition_parameters.yaml`，起始区北边），进入 TASK2A 时 `system_manager` 让所有机器人重定位：robot_1 用它 SLAM 的最后位姿，其余用已知起点。
+- `--robots 3|4`：最终规则要求四台机器人都从场内出发、Task 1 最多两台探索，所以 robot_3/robot_4 接在 robot_2 东边排成一行（`config/sim/robots_midterm.yaml`，与 `config/competition_parameters.yaml` 的 `start_robot_3/4` 一致），Task 1 期间和 robot_2 一样停在起点，robot_1 把它们当障碍绕开。进入 TASK2A 时 `system_manager` 让所有机器人重定位：robot_1 用它 SLAM 的最后位姿，其余用各自的起点。仿真里只有 robot_1、robot_2 带相机（只有它们运行目标检测），以减轻 Gazebo 的渲染负担。
 - `--check-localization N`：TASK2A 里机器人轮流开到 N 个随机目标点，最靠近开阔场地（y 最大）的先走。目标点取在真实几何的空闲地面上，离墙和其他机器人至少 0.45 m；停在那里不能把其他机器人的可达区域切掉超过 15%（停在门口或窄通道里会堵住别人）。失败的目标重试一次。
 - `--task2b stay|reposition`：检查完 Task 2A 后进入 FROZEN，再进入 TASK2B，并把同样的检查再跑一遍。`stay` 时机器人留在原地，用各自当前的位姿估计重定位（规则书第 4 章）；`reposition` 时脚本像组织方那样，先把所有机器人搬到场外，再放到 `task2b_robot_N`（规则书 6.5 节），`system_manager` 按这些起点重定位（启动参数 `task2b_start_pose_ids`）。结果写在 `localization_check_task2b` 里。
 - 不加 `--arena` 时在中期场地上检查，不启动 S1/C1 救援。
@@ -303,7 +303,7 @@ pixi run practice --arena runs/practice-arenas/seed-3 --robots 4 --check-localiz
 
 - 场地 5 × 5 m，**原点在左下角**，x 朝东、y 朝北。世界文件是 `src/edgeai_task_coordinator/test_assets/midterm.sdf`，预建地图在同一目录。
 - **S1**：中心 (1.0, 4.1)，半径 0.5 m，标记朝南。**C1**：中心 (4.1, 1.0)，半径 0.7 m，标记朝北。标记边长 0.16 m（DICT_4X4_50），中心离地约 0.35 m；仿真相机因此上仰 15°。
-- **起点**：robot_1 (0.50, 0.5)，robot_2 (1.20, 0.5)，都朝北（`config/sim/robots_midterm.yaml`，与 `config/competition_parameters.yaml` 的 `midterm_robot_1/2` 一致）。修改起点时，还要同步修改 `src/edgeai_robot_navigation/tools/midterm_switch_check.py` 和 `src/edgeai_task_coordinator/tools/run_simulation.py` 里的副本。
+- **起点**：robot_1 (0.50, 0.5)，robot_2 (1.20, 0.5)，都朝北（`config/sim/robots_midterm.yaml`，与 `config/competition_parameters.yaml` 的 `midterm_robot_1/2` 一致）。四台机器人时 robot_3 (1.90, 0.5)、robot_4 (2.60, 0.5) 接在东边（`start_robot_3/4`）。修改起点时，还要同步修改 `src/edgeai_robot_navigation/tools/midterm_switch_check.py` 和 `src/edgeai_task_coordinator/tools/run_simulation.py` 里的副本。
 - SLAM 地图从一开始就对齐场地坐标（`map` = 场地坐标系），所以 Part 1 的地图和 Part 2 的目标坐标可以直接对应。
 
 ### 6.2 阶段流程（`system_manager` 控制）
@@ -311,7 +311,7 @@ pixi run practice --arena runs/practice-arenas/seed-3 --robots 4 --check-localiz
 | 阶段 | 发生了什么 |
 |---|---|
 | PREPARATION | robot_1 为 SLAM 模式；robot_2 停放（它在地图中的位置照常发布，robot_1 能避开它） |
-| TASK1 | 前沿探索，途中检测标记 → 摄像头覆盖补看 → robot_1 原地停（中期救援或有场外等待机器人时回起点，失败时重试） → 请求 HANDOVER |
+| TASK1 | 前沿探索，途中检测标记 → 摄像头覆盖补看 → robot_1 原地停（中期救援时回起点，失败时重试） → 请求 HANDOVER |
 | HANDOVER | 停止 SLAM 并冻结地图（清掉停放的 robot_2）；感知模块发布冻结的 Task 1 目标快照；操作员调用 `/edge/finalize_task1` |
 | TASK2A | 两台机器人重新定位（AMCL）；救援协调取地图和目标，先救援 S1，再救援 C1，完成后请求 FROZEN |
 | FINISHED | 封存证据并审计 |
@@ -347,7 +347,7 @@ ros2 launch edgeai_system_manager task1.launch.py scenario:=midterm run_id:=new
 | 双机导航回归 | `python3 src/edgeai_robot_navigation/tools/midterm_nav_check.py --output runs/nav-cross --scenario cross --rounds 6` | 双机交叉或对向行驶，统计间隙和误差 |
 | Part 2 单独演练 | `python src/edgeai_task_coordinator/tools/run_simulation.py --start-layout midterm --output runs/part2-check`，然后 `python src/edgeai_task_coordinator/tools/audit_simulation.py runs/part2-check` | 自带阶段控制和审计 |
 | 检测证据记录 | `ros2 launch edgeai_target_perception midterm_detection.launch.py robot_id:=robot_1 output_dir:=runs/detections` | 现场展示：`ros2 topic echo /edge/detection_summary --once` |
-| 完整比赛流程（Task 1 → 交接 → Task 2A → 冻结 → Task 2B） | `ros2 launch edgeai_system_manager task1.launch.py scenario:=midterm rescue:=frozen [world:=<练习场地>/arena.sdf] [waiting_robots:=robot_3,robot_4]` | 通用救援协调、任务解释器和验证器随系统启动，Task 1 定稿后读取冻结的目标列表；阶段由操作员服务切换。演练脚本：`python src/edgeai_task_coordinator/tools/rehearse_frozen_rescue.py --arena <练习场地>`，见 [edgeai_task_coordinator 说明](src/edgeai_task_coordinator/README.md) |
+| 完整比赛流程（Task 1 → 交接 → Task 2A → 冻结 → Task 2B） | `ros2 launch edgeai_system_manager task1.launch.py scenario:=midterm rescue:=frozen [world:=<练习场地>/arena.sdf] [parked_robots:=robot_3,robot_4]` | 通用救援协调、任务解释器和验证器随系统启动，Task 1 定稿后读取冻结的目标列表；阶段由操作员服务切换。演练脚本：`python src/edgeai_task_coordinator/tools/rehearse_frozen_rescue.py --arena <练习场地>`，见 [edgeai_task_coordinator 说明](src/edgeai_task_coordinator/README.md) |
 | 开发仿真（空场地、手动驾驶） | `./start_sim.sh [机器人数量]` | 见 [docs/simulation_basics.md](docs/simulation_basics.md) |
 | 机器人和边缘节点分开、经模拟网络运行 | `tools/edge_link.sh --rmw zenoh --delay-ms 10 --jitter-ms 3 -- python tools/midterm_rehearsal.py --split` | 两个网络命名空间加一条可设延迟、丢包、带宽的链路；`--rmw` 可选 `cyclone`、`cyclone-spdp`、`cyclone-unicast`、`zenoh`。见 [ADR-0004](docs/decisions/0004-edge-node-deployment.md) |
 | 测量机器人和边缘节点之间的流量 | `ROS_DOMAIN_ID=77 python tools/edge_traffic.py --seconds 60` | 在运行中的系统旁边执行；按节点名分两侧，列出跨两侧的每个话题的频率和流量 |
@@ -476,6 +476,10 @@ examples/interfaces/            Schema 的有效样例
 ## 14. 更新记录
 
 只记功能和行为的变化；细节见对应章节和提交说明。
+
+### 2026-12-05
+
+- **四台机器人都从场内出发**（最终规则）：`task1.launch.py` 的 `waiting_robots`（场外等待、交接时摆进场）改为 `parked_robots`。robot_3/robot_4 在 robot_2 东边的起点 `start_robot_3/4` 停着，Task 1 期间像 robot_2 一样按已知起点发布位姿，探索机器人把它们当障碍绕开，冻结地图时清掉它们的车身，进入 TASK2A 时在原地重定位；演练脚本不再搬动机器人。robot_1 探索结束后原地停，只有中期救援才回起点。仿真里不运行目标检测的机器人不带相机（`midterm_sim.launch.py cameras:=`）。练习场地生成器给四个起点都留出原地转向的空间；已有的 t4-seed-7/14 场地在新起点附近没有障碍，可以直接用。
 
 ### 2026-11-30
 

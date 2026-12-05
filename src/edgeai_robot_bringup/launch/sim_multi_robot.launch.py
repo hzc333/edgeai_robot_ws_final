@@ -20,6 +20,7 @@ Usage: ros2 launch edgeai_robot_bringup sim_multi_robot.launch.py robots:=robot_
 robots_file picks the spawn poses (config/sim/robots.yaml by default);
 nav_modes and parked override nav_mode and parking per robot, e.g.
 nav_modes:=robot_1:slam,robot_2:amcl parked:=robot_2:midterm_robot_2.
+cameras lists the robots that get a camera sensor (default: all).
 """
 
 import os
@@ -62,6 +63,8 @@ def _launch_setup(context, *args, **kwargs):
     unknown = (set(nav_modes) | set(parked)) - set(robots)
     if unknown:
         raise RuntimeError(f'nav_modes/parked name robots that are not spawned: {unknown}')
+    cameras = [r.strip() for r in LaunchConfiguration('cameras').perform(context).split(',')
+               if r.strip()] or robots
 
     description = get_package_share_directory('edgeai_robot_description')
     actions = [IncludeLaunchDescription(
@@ -83,6 +86,7 @@ def _launch_setup(context, *args, **kwargs):
                 'x': str(pose['x']),
                 'y': str(pose['y']),
                 'yaw': str(pose['yaw']),
+                'camera': str(robot_id in cameras).lower(),
             }.items(),
         ))
         if _as_bool(LaunchConfiguration('stack').perform(context)):
@@ -136,6 +140,8 @@ def generate_launch_description():
                               description='Per-robot nav_mode override, robot_N:mode,...'),
         DeclareLaunchArgument('parked', default_value='',
                               description='Per-robot parking start pose, robot_N:pose_id,...'),
+        DeclareLaunchArgument('cameras', default_value='',
+                              description='Robots with a camera sensor (default: all)'),
         DeclareLaunchArgument('parked_map_origin', default_value='',
                               description='Start pose at which the SLAM map is anchored '
                                           '(empty: map is the arena frame)'),

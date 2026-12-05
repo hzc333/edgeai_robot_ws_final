@@ -37,9 +37,8 @@ scored against the arena's ground truth (tools/score_task1.py).
 Handover and localization check (tools/localization_check.py), in a practice arena or, without
 the rescue, in the midterm arena:
 
-    --robots 3|4              robot_3/robot_4 wait outside the arena during Task 1; at
-                              HANDOVER the driver places them at handover_robot_N (as the
-                              organizers would) and TASK2A starts with all robots
+    --robots 3|4              robot_3/robot_4 start parked in the arena east of robot_2
+                              (final rules) and TASK2A starts with all robots
     --check-localization N    in TASK2A every robot drives to N random goals; the report
                               gets the localization and arrival errors against Gazebo
     --task2b stay|reposition  then FROZEN and TASK2B: the robots stay where they stopped
@@ -129,7 +128,7 @@ def main():
     parser.add_argument('--debug-on-fail', action='store_true',
                         help='dump robot_2 AMCL pose and TF before teardown on failure')
     parser.add_argument('--robots', type=int, choices=(2, 3, 4), default=2,
-                        help='robots in Task 2A; beyond robot_1/robot_2 they join at HANDOVER')
+                        help='robots in the arena; beyond robot_1/robot_2 they stay parked in Task 1')
     parser.add_argument('--check-localization', type=int, default=0, metavar='N',
                         help='TASK2A: N random goals per robot, measure localization')
     parser.add_argument('--check-seed', type=int, default=None,
@@ -154,17 +153,16 @@ def main():
         parser.error('--camera-diagnostics requires local simulation')
     if options.split and options.robots_elsewhere:
         parser.error('--split and --robots-elsewhere exclude each other')
-    if split and (check or options.robots > 2):
-        parser.error('--split and --robots-elsewhere do not support --robots 3|4 or '
-                     '--check-localization (they move robots through Gazebo, which runs on '
-                     'the robot side)')
+    if split and check:
+        parser.error('--split and --robots-elsewhere do not support --check-localization '
+                     '(it reads and moves robots through Gazebo, which runs on the robot side)')
     robot_exec = os.environ.get('EDGEAI_ROBOT_EXEC', '').split()
     if options.split and not robot_exec:
         parser.error('--split needs $EDGEAI_ROBOT_EXEC; run it through tools/edge_link.sh')
     if options.task2b and not check:
         parser.error('--task2b needs --check-localization (TASK2B follows the checked TASK2A)')
     robots = [f'robot_{i}' for i in range(1, options.robots + 1)]
-    waiting = robots[2:]
+    parked = robots[2:]
     if options.arena:
         options.arena = options.arena.resolve()
         truth = json.loads((options.arena / 'ground_truth.json').read_text())
@@ -206,8 +204,8 @@ def main():
         'runs_root:=' + str(root), 'run_id:=' + run_id,
         'headless:=' + str(not options.gui).lower(), 'rviz:=' + str(options.gui).lower(),
         'rescue:=' + str(rescue).lower()]
-        # ros2 launch rejects an empty value ('waiting_robots:=').
-        + (['waiting_robots:=' + ','.join(waiting)] if waiting else [])
+        # ros2 launch rejects an empty value ('parked_robots:=').
+        + (['parked_robots:=' + ','.join(parked)] if parked else [])
         + (['task2b_start_pose_ids:=' + ','.join(f'{r}:task2b_{r}' for r in robots)]
            if options.task2b == 'reposition' else [])
         + (['world:=' + str(options.arena / 'arena.sdf')] if options.arena else []))
@@ -417,7 +415,7 @@ def main():
             result = json.loads(score_path.read_text())
             report['task1_score'] = score_path.name
             report['task1_success'] = score.returncode == 0 and result['passed']
-        if options.arena and not (check or waiting):
+        if options.arena and not (check or parked):
             report['times_s']['handover'] = finalize_s
             report['audit'] = audit(root / run_id, Path.cwd() / 'schemas')
             report['success'] = report['task1_success']
@@ -429,11 +427,6 @@ def main():
             truth_poses = GroundTruth()
             wait(lambda: all(truth_poses.get(r) for r in robots), 20,
                  'no Gazebo poses for the robots')
-            if waiting:
-                starts = resolve_parameters('development').require('localization.start_poses')
-                place_robots(truth_poses, {r: starts['handover_' + r] for r in waiting},
-                             robots, wait)
-                say('placed the waiting robots', robots=waiting)
             phase(3)
             wait(lambda: received['state'].phase == 3 and all(ready(r) for r in robots), 60,
                  'robots not relocalized for TASK2A')

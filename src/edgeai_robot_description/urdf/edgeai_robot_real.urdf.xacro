@@ -7,6 +7,9 @@
        robot_state_publisher adds the prefix through frame_prefix. Topics and
        frames produced by Gazebo itself are prefixed explicitly below. -->
   <xacro:arg name="robot_id" default="robot_1"/>
+  <!-- camera:=false leaves out the Gazebo camera sensor (the camera link stays): a
+       simulated robot that runs no target detector then renders no images. -->
+  <xacro:arg name="camera" default="true"/>
   <xacro:property name="robot_id" value="$(arg robot_id)"/>
   <xacro:property name="prefix" value="${robot_id}/"/>
 
@@ -660,6 +663,7 @@
 <!-- Gazebo RGB-D Camera sensor                             -->
 <!-- ====================================================== -->
 
+<xacro:if value="$(arg camera)">
 <gazebo reference="camera_link">
 
   <sensor name="rgbd_camera" type="rgbd_camera">
@@ -696,6 +700,7 @@
   </sensor>
 
 </gazebo>
+</xacro:if>
 
 
 

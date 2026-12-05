@@ -92,8 +92,8 @@ ros2 launch edgeai_system_manager task1.launch.py run_id:=new
 - 探索结束后：`viewpoints_file`（默认为空，不启用）可给出未检测标记的补看点和路线，
   `viewpoint_dwell_s=2` 是每个补看点的停留时间；`return_pose_id` 非空时最后开回该起点，
   之后才请求 HANDOVER；为空时停在原地请求 HANDOVER（最终比赛规则：探索机器人结束后原地停，
-  不用回起点）。`task1.launch.py` 只在中期救援（`rescue:=midterm`）和有场外等待机器人
-  （`waiting_robots`，交接时摆到 robot_1 起点旁）时设成 `midterm_robot_1`。中期 Part 2 要求机器人从起始区出发，所以回起点失败（例如途中短暂
+  不用回起点）。`task1.launch.py` 只在中期救援（`rescue:=midterm`）时设成
+  `midterm_robot_1`。中期 Part 2 要求机器人从起始区出发，所以回起点失败（例如途中短暂
   定位丢失）时会等定位恢复后重发，最多 `return_retries=3` 次；主动取消（阶段切换、急停）
   不重试。
 

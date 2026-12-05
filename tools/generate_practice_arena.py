@@ -22,8 +22,8 @@ practised on layouts nobody has tuned the code for. Each seed gives one layout i
 arena frame of the midterm scenario (origin at the lower-left corner, start area
 x 0-1.4 m, y 0-1.0 m), so the robots' start poses (config/sim/robots_midterm.yaml) apply.
 Every layout is checked: the robot (inflated footprint) can reach every room and a
-viewpoint in front of every marker from the start area, and the handover poses of robots
-that join for Task 2A (localization.start_poses handover_robot_N) leave room to turn in place.
+viewpoint in front of every marker from the start area, and every start pose (all four
+robots start in the arena) leaves room to turn in place.
 
 Output directory:
 
@@ -58,8 +58,9 @@ import yaml
 REPOSITORY = Path(__file__).resolve().parents[1]
 ARENA = 5.0                                  # side of the square arena [m]
 WALL_THICKNESS, WALL_HEIGHT = 0.1, 0.5
-# No interior geometry here: the start area (x 0-1.4, y 0-1.0) plus room to leave it.
-START_KEEP_CLEAR = (0.0, 0.0, 1.7, 1.4)      # x min, y min, x max, y max [m]
+# No interior geometry here: the start row of four robots (x 0.5-2.6, y 0.5, see
+# config/sim/robots_midterm.yaml) with their turning circles, plus room to leave it.
+START_KEEP_CLEAR = (0.0, 0.0, 3.1, 1.4)      # x min, y min, x max, y max [m]
 ROOM_MIN = 1.3                               # smallest room side [m]
 DOOR_WIDTH = (0.8, 1.0)                      # doorway width range [m]
 OBSTACLE_SIZE = (0.3, 0.7)                   # obstacle side range [m]
@@ -70,8 +71,8 @@ PASSAGE_M = 0.75
 ROBOT_CLEARANCE_M = 0.25
 VIEW_DISTANCE_M = 0.7                        # viewpoint in front of a marker [m]
 MARKER_SPACING_M = 1.0
-# Free circle around each handover pose: turn-in-place sweep (0.36 m) plus a margin.
-HANDOVER_CLEAR_M = 0.41
+# Free circle around each start pose: turn-in-place sweep (0.36 m) plus a margin.
+START_CLEAR_M = 0.41
 GRID_M = 0.05
 # Marker stand, as in the midterm arena: a column behind a 0.20 m board that carries a
 # 0.16 m marker (4x4 cells plus the black border, 6x6 tiles) centred 0.35 m above ground.
@@ -252,15 +253,15 @@ def occupied(x, y, boxes, markers, margin=0.0):
     return False
 
 
-def blocks_handover(boxes, markers, spots):
-    """True if geometry or a marker stand enters a handover pose's turning circle."""
+def blocks_start(boxes, markers, spots):
+    """True if geometry or a marker stand enters a start pose's turning circle."""
     for sx, sy in spots:
         for b in boxes:
             dx = max(abs(sx - b.x) - b.width / 2, 0.0)
             dy = max(abs(sy - b.y) - b.depth / 2, 0.0)
-            if math.hypot(dx, dy) < HANDOVER_CLEAR_M:
+            if math.hypot(dx, dy) < START_CLEAR_M:
                 return True
-        if any(math.hypot(m['x'] - sx, m['y'] - sy) < HANDOVER_CLEAR_M + STAND_RADIUS
+        if any(math.hypot(m['x'] - sx, m['y'] - sy) < START_CLEAR_M + STAND_RADIUS
                for m in markers):
             return True
     return False
@@ -287,7 +288,7 @@ def reachable_cells(boxes, markers, starts):
 def layout(seed, markers, obstacle_range, depth):
     rng = random.Random(seed)
     starts = load_starts()
-    spots = load_handover_spots()
+    spots = [(pose['x'], pose['y']) for pose in starts.values()]
     for _ in range(100):
         boxes = [Box('south', 'wall', ARENA / 2, 0.0, ARENA + WALL_THICKNESS, WALL_THICKNESS),
                  Box('north', 'wall', ARENA / 2, ARENA, ARENA + WALL_THICKNESS, WALL_THICKNESS),
@@ -301,7 +302,7 @@ def layout(seed, markers, obstacle_range, depth):
             placed = place_markers(rng, markers, boxes)
         except RuntimeError:
             continue
-        if blocks_handover(boxes, placed, spots):
+        if blocks_start(boxes, placed, spots):
             continue
         reach, free = reachable_cells(boxes, placed, [(s['x'], s['y']) for s in starts.values()])
         views = [(int((m['x'] + VIEW_DISTANCE_M * math.cos(m['yaw'])) / GRID_M),
@@ -315,18 +316,9 @@ def layout(seed, markers, obstacle_range, depth):
 
 
 def load_starts():
-    """Start poses inside the arena; robots waiting outside it join only at the handover."""
+    """Start poses of the four robots (all inside the arena)."""
     robots = yaml.safe_load((REPOSITORY / 'config/sim/robots_midterm.yaml').read_text())
-    return {robot_id: pose for robot_id, pose in robots['robots'].items()
-            if 0.0 < pose['x'] < ARENA and 0.0 < pose['y'] < ARENA}
-
-
-def load_handover_spots():
-    parameters = yaml.safe_load(
-        (REPOSITORY / 'config/competition_parameters.yaml').read_text())
-    poses = parameters['development']['localization']['start_poses']
-    return [(pose['x'], pose['y']) for name, pose in sorted(poses.items())
-            if name.startswith('handover_')]
+    return robots['robots']
 
 
 def parse_targets(text):

@@ -20,12 +20,9 @@ import os
 from pathlib import Path
 import signal
 import subprocess
-import sys
 import time
 
-from edgeai_common.config import (
-    DEVELOPMENT_ID_MAPPING_ENV, load_runtime_contract, resolve_parameters,
-)
+from edgeai_common.config import DEVELOPMENT_ID_MAPPING_ENV, load_runtime_contract
 from edgeai_common.qos import qos_from_contract
 from edgeai_rescue_coordinator.ros_support import to_dict
 from edgeai_robot_interfaces.msg import (
@@ -148,9 +145,9 @@ class Rehearsal:
                 'rescue:=frozen', 'record_bag:=false', 'headless:=true', 'rviz:=false',
                 f'runs_root:={self.directory.parent}', f'run_id:={self.run_id}',
                 f'world:={options.arena / "arena.sdf"}']
-        waiting = self.robots[2:]
-        if waiting:
-            args.append('waiting_robots:=' + ','.join(waiting))
+        parked = self.robots[2:]
+        if parked:
+            args.append('parked_robots:=' + ','.join(parked))
         self.start('system', args)
         self.wait(lambda: 'phase' in self.samples and self.ready('robot_1'), 150,
                   'SLAM and navigation did not become ready')
@@ -179,15 +176,6 @@ class Rehearsal:
         if self.missing_targets:
             self.say('Task 1 missed targets; continuing with the frozen list',
                      missing=self.missing_targets)
-        if waiting:
-            sys.path.insert(0, str(ROOT / 'tools'))
-            from localization_check import GroundTruth, place_robots
-            poses = GroundTruth()
-            self.wait(lambda: all(poses.get(r) is not None for r in self.robots), 20,
-                      'no Gazebo ground-truth poses for the handover')
-            starts = resolve_parameters('development').require('localization.start_poses')
-            place_robots(poses, {r: starts['handover_' + r] for r in waiting},
-                         self.robots, self.wait)
         return target_ids
 
     def run(self):
