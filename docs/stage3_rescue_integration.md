@@ -14,7 +14,7 @@ ros2 launch edgeai_task_coordinator frozen_rescue.launch.py \
 
 阶段切换及比赛时限继续由系统管理器负责。Stage 3 使用 Stage 2 结束时的位姿，指定起点或人工恢复由系统管理侧按裁判授权配置。
 
-比赛配置已采用草案明确的 10 秒连续停留，低于该值的比赛配置会被拒绝。Stage 1 需提供共享的冻结地图及 `task1/targets.json`。比赛模式下，目标清单必须声明 `rescue_geometry.source=official`，几何版本须与 `system/parameters.yaml` 相同。分配器已用合成的正式清单验证该输入契约。当前目标融合节点仍拒绝比赛模式的救援几何，冻结数据生产侧需补齐该配置和导出路径。 [目标融合节点](../src/edgeai_target_perception/edgeai_target_perception/target_fusion_node.py#L229)
+草案规定 10 秒连续停留。正式规则公布前 `official` 中的停留时间保持为空，开发和演练使用 `development` 中的 10 秒；比赛模式下低于 10 秒的配置会被拒绝。Stage 1 需提供共享的冻结地图及 `task1/targets.json`。比赛模式下，目标清单必须声明 `rescue_geometry.source=official`，几何版本须与 `system/parameters.yaml` 相同。分配器已用合成的正式清单验证该输入契约。当前目标融合节点仍拒绝比赛模式的救援几何，冻结数据生产侧需补齐该配置和导出路径。 [目标融合节点](../src/edgeai_target_perception/edgeai_target_perception/target_fusion_node.py#L229)
 
 ## 更新服务
 
@@ -51,6 +51,8 @@ ros2 launch edgeai_task_coordinator frozen_rescue.launch.py \
 
 改派来源必须仍在执行且持有指定车辆。同批请求中，每个来源只可释放一次，且不能同时修改该来源步骤。目的步骤的前置条件必须已满足。协调器会取消来源的旧动作并确认释放，优先把指定车辆交给目的步骤，再按原约束重新分配来源步骤；被取消的尝试及后续分配均保留证据。有效更新以整批为单位接受。接受表示进入调度，实际执行仍受地图、车辆状态和安全检查约束。调用侧通过 `/edge/mission_state` 和 `/edge/rescue/status` 观察执行状态及等待原因。
 
+每次接受更新后，协调器在 `/edge/virtual_targets`（`TargetArray`）发布当前计划使用的虚拟目标：单车步骤记为普通目标，双车步骤记为协同目标，事件日志据此记录虚拟目标的救援事件。同一虚拟目标的各步骤必须使用相同车辆数。
+
 协调器重启会中止旧计划并核对未释放的动作，完成记录继续保留。恢复后以新 `mission_id` 提交后续任务，旧计划的更新请求不会自动执行。
 
 ## 阶段导出
@@ -61,6 +63,6 @@ Stage 2 冻结且动作释放后、进入 Stage 3 前调用一次，Stage 3 进�
 ros2 service call /edge/export_rescue_results std_srvs/srv/Trigger '{}'
 ```
 
-成功响应的 `message` 是运行目录下的导出子目录。Stage 2 提供 `task_allocation.csv`、`rescue_results.csv`、`robots.csv`。Stage 3 提供 `task_updates.json`、`rescue_results.csv`、`robots.csv`。Stage 3 的结果包含本轮历次计划的终态，包括因依赖失败而未派发的步骤。时间以各阶段首次启动为零点，车辆列表包含本次配置的所有车辆，位姿缺失或过期时标为不可用。重复调用返回首次成功导出的快照。原始证据仍保留在运行目录。
+成功响应的 `message` 是运行目录下的导出子目录。Stage 2 提供 `task_allocation.csv`、`rescue_results.csv`、`robots.csv`。Stage 3 提供 `task_updates.json`、`rescue_results.csv`、`robots.csv`。Stage 3 的结果包含本轮历次计划的终态，包括因依赖失败而未派发的步骤。时间以各阶段首次启动为零点，车辆列表包含本次配置的所有车辆，`robots.csv` 的状态列是车辆模式名（如 `standby`、`navigating`、`holding`），位姿缺失或过期时标为 `unavailable`。重复调用返回首次成功导出的快照。原始证据仍保留在运行目录。
 
 解释器侧负责提供 `instructions.json` 和 `llm_outputs.json`；由系统管理侧将它们与 P4 的导出文件汇总。当前字段为联调用格式，组织方公布提交细则后再对齐最终字段。

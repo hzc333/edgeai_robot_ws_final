@@ -32,7 +32,7 @@ from edgeai_rescue_coordinator.scheduler import DependencyScheduler
 from edgeai_robot_interfaces.action import ExecuteNavigationGoal, ExecuteRescueTask
 from edgeai_robot_interfaces.msg import (
     CompetitionState, MissionExecutionState, MissionPlan, MissionStepState, RescueEvent,
-    RescueTask, RobotState, TaskReason,
+    RescueTask, RobotState, Target as TargetMessage, TargetArray, TaskReason,
 )
 from edgeai_robot_interfaces.srv import SetCompetitionPhase, SubmitRescueUpdate
 from geometry_msgs.msg import Pose, PoseStamped
@@ -143,6 +143,7 @@ class MissionExecution:
         self.mission_revision = 0
         self.seen_updates = {}
         self.virtual_targets = {}
+        self.virtual_steps = {}
         self.step_layouts = {}
         self.waiting_steps = {}
         self.stage_started = {}
@@ -167,6 +168,8 @@ class MissionExecution:
         self.state_pub = coordinator.create_publisher(
             MissionExecutionState, topics['mission_state'], snapshot)
         self.status_pub = coordinator.create_publisher(String, '/edge/rescue/status', snapshot)
+        self.virtual_pub = coordinator.create_publisher(
+            TargetArray, '/edge/virtual_targets', snapshot)
         assignment_qos = qos_from_contract(contract, 'snapshot')
         assignment_qos.depth = len(coordinator.config.robots)
         self.tasks_pub = coordinator.create_publisher(
@@ -378,6 +381,16 @@ class MissionExecution:
         ready = {step['step_id'] for step in scheduler.ready_steps()}
         if any(step.release_step_ids and step.step_id not in ready for step in steps):
             raise ValueError('a reassignment destination must be ready to run')
+        # The event logger records a virtual target as normal or cooperative by its robot count.
+        uses = dict(self.virtual_steps) if existing else {}
+        for step in steps:
+            uses.pop(step.step_id, None)
+            if step.target_id in centers:
+                uses[step.step_id] = (step.target_id, step.robot_count)
+        counts = {}
+        for target_id, count in uses.values():
+            if counts.setdefault(target_id, count) != count:
+                raise ValueError(f'{target_id}: steps disagree on the virtual target robot count')
 
         # Reserve the former assignment until its action result or cancellation is confirmed.
         for assignment in self.assigned.values():
@@ -391,6 +404,7 @@ class MissionExecution:
             self.step_layouts.clear()
         self.scheduler = scheduler
         self.virtual_targets = centers
+        self.virtual_steps = uses
         self.step_layouts.update(layouts)
         self.mission_revision = expected + 1
         self.seen_updates[update_id] = (self.mission_revision, content)
@@ -401,8 +415,28 @@ class MissionExecution:
             'steps': [asdict(step) for step in steps],
             'virtual_targets': [asdict(target) for target in virtual_targets],
         })
+        self._publish_virtual_targets()
         self._publish()
         return self.mission_revision
+
+    def _publish_virtual_targets(self):
+        run_id, map_id, map_revision, _ = self.context
+        stamp = self.node.get_clock().now().to_msg()
+        array = TargetArray(run_id=run_id, map_id=map_id, map_revision=map_revision,
+                            revision=self.mission_revision, task1_frozen=True)
+        array.header.frame_id, array.header.stamp = 'map', stamp
+        counts = dict(self.virtual_steps.values())
+        for target_id, (x, y) in sorted(self.virtual_targets.items()):
+            if target_id not in counts:
+                continue
+            target = TargetMessage(run_id=run_id, map_id=map_id, map_revision=map_revision,
+                                   target_id=target_id, marker_id=-1, target_type=counts[target_id])
+            target.header = array.header
+            target.marker_pose.pose.position.x = float(x)
+            target.marker_pose.pose.position.y = float(y)
+            target.marker_pose.pose.orientation.w = 1.0
+            array.targets.append(target)
+        self.virtual_pub.publish(array)
 
     def _reassigned_steps(self, steps):
         active = {a.task.step_id: set(a.task.assigned_robot_ids)
@@ -617,8 +651,10 @@ class MissionExecution:
         self.mission_revision = 0
         self.seen_updates.clear()
         self.virtual_targets.clear()
+        self.virtual_steps.clear()
         self.step_layouts.clear()
         self.waiting_steps.clear()
+        self._publish_virtual_targets()
         self._publish()
 
     def _basic_steps(self, include_paused=False):

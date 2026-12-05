@@ -67,9 +67,8 @@ official:
     normal_zone_rule: null
     cooperative_zone_rule: null
     position_tolerance_m: null
-    # Final Competition Rulebook draft, Stage 2 sections 4.3–4.4 and Stage 3 section 4.5.
-    normal_dwell_s: 10.0
-    cooperative_dwell_s: 10.0
+    normal_dwell_s: null
+    cooperative_dwell_s: null
 
   timing:
     preparation_s: null

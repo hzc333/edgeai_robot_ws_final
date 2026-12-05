@@ -29,7 +29,7 @@ from edgeai_robot_interfaces.action import ExecuteRescueTask
 from edgeai_robot_interfaces.msg import (
     CompetitionState, EmergencyStop, MissionExecutionState, MissionIntakeResult,
     MissionPlan, MissionStep,
-    MissionStepState, RescueEvent, RescueTask, RobotState, TaskReason,
+    MissionStepState, RescueEvent, RescueTask, RobotState, TargetArray, TaskReason,
 )
 from edgeai_robot_interfaces.srv import SubmitMission, SubmitRescueUpdate
 from edgeai_system_tests.mocks.mock_robot_agent import MockRobotAgent
@@ -111,6 +111,7 @@ class MissionHarness(Harness):
         self.assignments = []
         self.verifier_events = []
         self.rescue_status = []
+        self.virtual_targets = []
         self.upstream = []
         self.control.create_subscription(
             MissionExecutionState, '/edge/mission_state', self.states.append, snapshot)
@@ -127,6 +128,8 @@ class MissionHarness(Harness):
         self.control.create_subscription(
             String, '/edge/rescue/status',
             lambda msg: self.rescue_status.append(json.loads(msg.data)), snapshot)
+        self.control.create_subscription(
+            TargetArray, '/edge/virtual_targets', self.virtual_targets.append, snapshot)
 
     def _set_phase(self, request, response):
         if not self.accept_freeze:
@@ -351,9 +354,18 @@ def test_stage3_increases_active_rescue_and_appends_pinned_virtual_target(missio
         StepUpdate('ADD', 'hold', 'T1', 1, ('robot_2',)),
     ]) == 3
     assert wait_for(lambda: h.holding('T1'))
+    with pytest.raises(ValueError, match='disagree on the virtual target robot count'):
+        apply_stage3_update(h, 'mixed-counts', 3, [
+            StepUpdate('ADD', 'v-normal', virtual.target_id, 1),
+            StepUpdate('ADD', 'v-coop', virtual.target_id, 2),
+        ], [virtual])
     assert apply_stage3_update(h, 'new-target', 3, [
         StepUpdate('ADD', 'virtual-step', virtual.target_id, 1, ('robot_2',), ('c1',)),
     ], [virtual]) == 4
+    assert wait_for(lambda: h.virtual_targets and h.virtual_targets[-1].revision == 4)
+    published = h.virtual_targets[-1]
+    assert [(t.target_id, t.target_type, t.marker_pose.pose.position.x)
+            for t in published.targets] == [(virtual.target_id, 1, 2.5)]
     assert wait_for(lambda: any(
         s.get('waiting_steps', {}).get('virtual-step') == 'required robot unavailable'
         for s in h.rescue_status))

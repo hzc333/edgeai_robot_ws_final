@@ -19,6 +19,11 @@ from io import StringIO
 import json
 import math
 
+from edgeai_robot_interfaces.msg import RobotState
+
+MODES = {getattr(RobotState, name): name[len('MODE_'):].lower()
+         for name in dir(RobotState) if name.startswith('MODE_')}
+
 
 def _csv(journal, filename, fields, rows):
     stream = StringIO()
@@ -95,7 +100,7 @@ def export_stage(journal, stage, started, targets, robots, mission_state=None):
         'completed_at_s',
     ), ((*key, *row) for key, row in sorted(results.items())))
     _csv(journal, f'{name}/robots.csv', ('robot_id', 'x_m', 'y_m', 'yaw_rad', 'status'), (
-        (rid, r.x, r.y, r.yaw, r.mode) if r and r.localized and all(
+        (rid, r.x, r.y, r.yaw, MODES.get(r.mode, 'unknown')) if r and r.localized and all(
             math.isfinite(value) for value in (r.x, r.y, r.yaw))
         else (rid, '', '', '', 'unavailable') for rid, r in robots.items()))
     journal.atomic_text(f'{name}/.complete', '')

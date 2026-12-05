@@ -138,6 +138,9 @@ def test_stage2_export_preserves_original_snapshot_and_pending_targets(tmp_path)
         with (directory / 'rescue_results.csv').open() as stream:
             rows = {r['target_id']: r for r in csv.DictReader(stream)}
         assert rows['S1']['completed_at_s'] == '15.0' and rows['C1']['status'] == 'pending'
+        with (directory / 'robots.csv').open() as stream:
+            statuses = {r['robot_id']: r['status'] for r in csv.DictReader(stream)}
+        assert statuses == {'robot_1': 'standby', 'robot_2': 'unavailable'}
         snapshot = (directory / 'robots.csv').read_bytes()
         assert export_stage(journal, 1, 100.0, [], {}) == directory
         assert (directory / 'robots.csv').read_bytes() == snapshot
