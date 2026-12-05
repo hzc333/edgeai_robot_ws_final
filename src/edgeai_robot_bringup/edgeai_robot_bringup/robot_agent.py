@@ -167,6 +167,12 @@ def within_tolerance(pose_xy_yaw, goal_xy_yaw, xy_tolerance, yaw_tolerance):
     return yaw_tolerance <= 0.0 or abs(normalize_angle(gyaw - yaw)) <= yaw_tolerance
 
 
+def arrived_anyway(end):
+    """Return True for a navigation end after which the robot may still stand at its goal."""
+    return (end.terminal_state in (NavResult.TERMINAL_BLOCKED, NavResult.TERMINAL_FAILED)
+            and end.code in (TaskReason.NAVIGATION_FAILED, TaskReason.NAVIGATION_TIMEOUT))
+
+
 @dataclass
 class ModeInputs:
     estop_active: bool
@@ -1037,6 +1043,11 @@ class RobotAgent(Node):
             raise
         return outcome.status == GoalStatus.STATUS_SUCCEEDED
 
+    def _settled_within(self, target, tolerance):
+        """Return True if a fresh pose taken at standstill lies within tolerance of target."""
+        self._settle()
+        return self.pose is not None and self._distance_to(target) <= tolerance
+
     def _settle(self, timeout_s=2.0):
         """
         Wait for standstill, then for a map pose stamped after it.
@@ -1124,6 +1135,14 @@ class RobotAgent(Node):
                                                      outcome.result.error_msg))
             except _GoalEnd as end:
                 self._cancel_nav2(nav_handle)
+                # Stopped already within the arrival tolerance (Nav2 still turning to the
+                # zone heading or creeping the last centimetres, next to a stand or a peer):
+                # parked, so hold here. Only the position counts for a rescue.
+                if arrived_anyway(end) and self._settled_within(target, tolerance):
+                    self.get_logger().info(
+                        f'{end.detail} {self._distance_to(target):.3f} m from the slot, '
+                        'within the arrival tolerance; holding there')
+                    return attempt
                 # Held by the collision monitor, e.g. beside the partner of the previous
                 # cooperative rescue, or unable to turn: one straight move out, then plan
                 # again. The escape does not use up an approach attempt.

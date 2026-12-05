@@ -892,6 +892,26 @@ def test_rescue_blocked_twice_is_reported(harness_factory):
     assert len(h.robot.straight_distances) == 1      # one escape, then it gives up
 
 
+def test_rescue_held_again_within_the_arrival_tolerance_holds_there(harness_factory):
+    # After the one escape the robot reaches the slot, but the collision monitor stops
+    # Nav2 again 4 cm short (a stand or peer beside the slot): it is parked, so it holds
+    # instead of reporting the rescue as blocked.
+    h = harness_factory(blocked_after_s=0.5)
+    h.robot.peer_points = [(-0.30, 0.20), (-0.25, 0.20)]
+    h.robot.behaviour, h.robot.collision_stop = 'hang', True
+
+    def near_the_slot():
+        h.robot.pose = [0.96, 0.5, 0.0]
+        h.robot.peer_points = []
+
+    h.robot.on_straight = near_the_slot
+    handle = h.send_rescue(1.0, 0.5)
+    assert wait_for(lambda: holding(h), 15.0)
+    assert len(h.robot.straight_distances) == 1
+    handle.cancel_goal_async()
+    assert h.result(handle).status == GoalStatus.STATUS_CANCELED
+
+
 def obstacle(x, y):
     """Return an obstacle as the scan sees it: several points (StopZone min_points 4)."""
     return [(x + dx, y + dy) for dx in (-0.005, 0.005) for dy in (-0.005, 0.005)]
