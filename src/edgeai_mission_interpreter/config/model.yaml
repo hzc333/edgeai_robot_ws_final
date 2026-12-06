@@ -68,7 +68,7 @@ cache_prompt: true
 # （docs/stage3_rescue_integration.md）。默认仍是老路。环境变量 EDGEAI_OUTPUT、
 # EDGEAI_PROMPT_VERSION_S3 可覆盖。
 output: mission_plan
-stage3_prompt_version: en-s3-v3
+stage3_prompt_version: en-s3-v4
 # 步骤里的 excluded_robot_ids（排除车）和 operation CANCEL（取消），Ye 在共享分支
 # feature/stage3-assignment-constraints（1bdad3e）已实现，默认开。关掉时这两类指令拒绝，原因写
 # 「接口不支持」。环境变量 EDGEAI_S3_EXCLUDED_ROBOTS、EDGEAI_S3_CANCEL 可覆盖。

@@ -111,7 +111,7 @@ CHECKS = {
 ALIASES_FILE = Path('real_robot') / 'robot_aliases.yaml'
 # --------------------------------------------------------------------------------
 
-PROMPT_VERSION = 'en-s3-v3'
+PROMPT_VERSION = 'en-s3-v4'
 _ID = {'type': 'string', 'pattern': '^[A-Za-z][A-Za-z0-9_-]{0,23}$'}
 _V_NUMBER = re.compile(rf'^{VIRTUAL_PREFIX}(\d+)$')
 DONE = ('completed', 'failed', 'cancelled')
@@ -397,7 +397,13 @@ def build_update(meaning: Mapping[str, Any], context: Context,
     excluded: dict[str, list[str]] = {}
     cancel: list[str] = []
     steps: list[dict] = []
+    # A target the same instruction takes a robot from is released, never cancelled ("pull
+    # Cog off S2 and send it to S1" must not stop the rescue at S2).
+    sources = {b.target(s) for task in tasks for s in task['take_from']}
     for number, (task, tid) in enumerate(zip(tasks, ids), 1):
+        if task['cancel'] and tid in sources:
+            b.notes.append(f'{tid}：同一条指令从这里调走车，按调离处理，不取消')
+            continue
         if tid not in new and tid not in context.targets:
             b.fail('unknown_target', f'{tid} 不在冻结清单和本计划的虚拟目标里', tid)
         robots = [b.robot(n, tid) or n for n in dict.fromkeys(task['robots'])]

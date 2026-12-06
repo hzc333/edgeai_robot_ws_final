@@ -25,7 +25,7 @@ import jsonschema
 import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1]
-PROMPT = PACKAGE / 'prompts' / 'en-s3-v3.txt'
+PROMPT = PACKAGE / 'prompts' / 'en-s3-v4.txt'
 # Ye's parser (read only): what /edge/submit_rescue_update will accept as update_json.
 sys.path.insert(0, str(PACKAGE.parent / 'edgeai_task_coordinator'))
 from edgeai_task_coordinator.stage3 import parse_update  # noqa: E402, I100
@@ -263,6 +263,12 @@ def test_cancel_behind_its_switch():
     assert 'rescue-S2' not in plan.steps and plan.revision == 3
 
 
+def test_a_target_a_robot_is_taken_from_is_never_cancelled():
+    built = build(task('S1', robots=['robot_2'], take_from=['S2']), task('S2', cancel=True))
+    assert built.ok and [s['operation'] for s in built.update['steps']] == ['MODIFY']
+    assert built.update['steps'][0]['release_step_ids'] == ['rescue-S2'] and built.notes
+
+
 def test_a_hold_is_refused_and_never_a_cancel():
     for options in (S.Options(), OFF):
         built = build(task('C1', hold=True), options=options)
@@ -324,7 +330,7 @@ def test_config_keeps_the_task2b_output_by_default(monkeypatch):
     for var in ('EDGEAI_OUTPUT', 'EDGEAI_PROMPT_VERSION_S3'):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
-    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v3')
+    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v4')
     assert config.stage3_options() == S.Options(excluded_robots=True, cancel=True)
     monkeypatch.setenv('EDGEAI_S3_CANCEL', 'false')
     assert not M.load_config().stage3_options().cancel

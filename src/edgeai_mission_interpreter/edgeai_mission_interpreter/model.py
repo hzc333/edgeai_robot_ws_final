@@ -136,7 +136,7 @@ class ModelConfig:
     # mission_plan: the Task 2B path (validator node, /edge/mission_plan). rescue_update:
     # Stage 3, prompt stage3_prompt_version, checked updates to /edge/submit_rescue_update.
     output: str = 'mission_plan'
-    stage3_prompt_version: str = 'en-s3-v3'
+    stage3_prompt_version: str = 'en-s3-v4'
     # Send excluded_robot_ids / CANCEL steps (Ye's 1bdad3e); off refuses such instructions.
     stage3_excluded_robots: bool = True
     stage3_cancel: bool = True
@@ -214,7 +214,7 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
             max_tokens=int(data['max_tokens']), prompt_version=str(data['prompt_version']),
             cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'),
             output=str(data.get('output', 'mission_plan')),
-            stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v3')),
+            stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v4')),
             stage3_excluded_robots=_flag(data.get('stage3_excluded_robots', True)),
             stage3_cancel=_flag(data.get('stage3_cancel', True)))
     except (KeyError, TypeError, ValueError) as err:
