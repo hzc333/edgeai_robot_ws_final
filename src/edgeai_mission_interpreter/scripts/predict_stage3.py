@@ -131,6 +131,9 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config()
     interp = ModelInterpreter(config)
     cases = yaml.safe_load(args.cases.read_text(encoding='utf-8'))['cases']
+    # Fed by scenario, then sequence (each case carries its own context; the order only keeps
+    # a follow-up after the instructions before it).
+    cases = sorted(cases, key=lambda c: (str(c['scenario']['id']), int(c.get('sequence', 1))))
     prompt = HERE.parent / 'prompts' / f'{config.stage3_prompt_version}.txt'
     meta = {'cases': str(args.cases),
             'cases_sha256': hashlib.sha256(args.cases.read_bytes()).hexdigest(),
