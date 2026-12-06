@@ -10,6 +10,12 @@
   <!-- camera:=false leaves out the Gazebo camera sensor (the camera link stays): a
        simulated robot that runs no target detector then renders no images. -->
   <xacro:arg name="camera" default="true"/>
+  <!-- Camera mount: camera_link from base_footprint [m], pitch up [rad]. The defaults are
+       the simulation mount; real_robot.launch.py passes the real robot's. -->
+  <xacro:arg name="camera_x" default="0.0875"/>
+  <xacro:arg name="camera_y" default="0.0"/>
+  <xacro:arg name="camera_z" default="0.100"/>
+  <xacro:arg name="camera_pitch" default="0.26"/>
   <xacro:property name="robot_id" value="$(arg robot_id)"/>
   <xacro:property name="prefix" value="${robot_id}/"/>
 
@@ -626,15 +632,15 @@
   <child link="camera_link"/>
 
   <!--
-    Pitched up 0.26 rad (15 deg): the camera is only ~0.10 m above the floor and
-    the midterm ArUco markers are centred ~0.35 m high. Level, the 47 deg vertical
-    field of view cuts off the marker top closer than ~0.75 m, which is all the
-    room there is in front of S1. Up 15 deg it sees a whole marker from 0.45 m
-    to beyond 2.5 m. Simulation value; the real mount is measured in stage 5.
+    Simulation default: pitched up 0.26 rad (15 deg): the camera is only ~0.10 m
+    above the floor and the midterm ArUco markers are centred ~0.35 m high. Level,
+    the 47 deg vertical field of view cuts off the marker top closer than ~0.75 m,
+    which is all the room there is in front of S1. Up 15 deg it sees a whole marker
+    from 0.45 m to beyond 2.5 m. The real mount comes from the camera_* arguments.
   -->
   <origin
-    xyz="0.175 0 0.051"
-    rpy="0 -0.26 0"/>
+    xyz="${$(arg camera_x) + wheel_x} $(arg camera_y) ${$(arg camera_z) - wheel_radius}"
+    rpy="0 ${-$(arg camera_pitch)} 0"/>
 
 </joint>
 

@@ -30,9 +30,12 @@ base_driver reads its calibrated wheel constants and gains from
 <config_dir>/real_robot/<robot_id>_base_driver.yaml when that file exists
 (tools/base_calibration.py writes it); base_driver_params:=<yaml> names another file.
 
-The camera is not started here: the RealSense node's topic and frame names
-differ from what target_detector expects (camera/image, camera/camera_info in
-<robot_id>/camera_optical_frame); see docs/real_robot_checklist.md.
+The camera: robot_drivers.launch.py starts the RealSense (camera:=true). The URDF
+places camera_link where camera_x/y/z (from base_footprint) and camera_pitch say;
+the defaults are the organizers' mount (robp_launch frames_launch.xml: level,
+0.090 m ahead, 0.0175 m left, 0.105 m up), to be measured on each robot.
+detector:=true starts target_detector on the RealSense topics (only the exploring
+robots need it).
 """
 
 import os
@@ -48,6 +51,15 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, PushRosNamespace
 import xacro
+
+# What robot_drivers.launch.py's RealSense publishes, relative to the robot namespace.
+REALSENSE = {
+    'camera_image_topic': 'camera/color/image_raw',
+    'camera_info_topic': 'camera/color/camera_info',
+    'camera_depth_topic': 'camera/aligned_depth_to_color/image_raw',
+    'image_frame_id': 'camera_color_optical_frame',
+}
+CAMERA_MOUNT = ('camera_x', 'camera_y', 'camera_z', 'camera_pitch')
 
 
 def base_driver_params(config_dir, robot_id, explicit=''):
@@ -71,7 +83,9 @@ def _launch_setup(context, *args, **kwargs):
     description = xacro.process_file(
         os.path.join(get_package_share_directory('edgeai_robot_description'), 'urdf',
                      'edgeai_robot_real.urdf.xacro'),
-        mappings={'robot_id': robot_id}).toxml()
+        mappings={'robot_id': robot_id,
+                  **{name: LaunchConfiguration(name).perform(context)
+                     for name in CAMERA_MOUNT}}).toxml()
     nodes = [
         Node(package='robot_state_publisher', executable='robot_state_publisher',
              name='robot_state_publisher', output='screen',
@@ -82,6 +96,16 @@ def _launch_setup(context, *args, **kwargs):
              parameters=[{'robot_id': robot_id, 'use_sim_time': False},
                          *([params] if params else [])]),
     ]
+    if LaunchConfiguration('detector').perform(context).lower() in ('true', '1'):
+        nodes.append(Node(
+            package='edgeai_target_perception', executable='target_detector',
+            name='target_detector', output='screen',
+            parameters=[{'robot_id': robot_id, 'use_sim_time': False,
+                         'run_mode': LaunchConfiguration('run_mode').perform(context),
+                         'config_dir': str(config_dir),
+                         'use_depth': LaunchConfiguration('camera_depth').perform(context)
+                         .lower() in ('true', '1'),
+                         **REALSENSE}]))
     if hardware == 'fake':
         nodes.append(Node(package='edgeai_robot_bringup', executable='fake_motor_board',
                           name='fake_motor_board', output='screen',
@@ -95,6 +119,8 @@ def _launch_setup(context, *args, **kwargs):
                 'robot_id': robot_id,
                 'lidar': LaunchConfiguration('lidar').perform(context),
                 'lidar_port': LaunchConfiguration('lidar_port').perform(context),
+                'camera': LaunchConfiguration('camera').perform(context),
+                'camera_depth': LaunchConfiguration('camera_depth').perform(context),
             }.items()))
     return actions
 
@@ -107,6 +133,21 @@ def generate_launch_description():
                                           'none: already running; fake: fake_motor_board'),
         DeclareLaunchArgument('lidar', default_value='true', description='hardware:=robp only'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/rplidar'),
+        DeclareLaunchArgument('camera', default_value='true', description='hardware:=robp only'),
+        DeclareLaunchArgument('camera_depth', default_value='false',
+                              description='RealSense depth aligned to colour, used by the '
+                                          'detector'),
+        DeclareLaunchArgument('camera_x', default_value='0.090',
+                              description='camera_link ahead of base_footprint [m]'),
+        DeclareLaunchArgument('camera_y', default_value='0.0175',
+                              description='camera_link left of base_footprint [m]'),
+        DeclareLaunchArgument('camera_z', default_value='0.105',
+                              description='camera_link above the floor [m]'),
+        DeclareLaunchArgument('camera_pitch', default_value='0.0',
+                              description='camera pitched up [rad]'),
+        DeclareLaunchArgument('detector', default_value='false',
+                              description='start target_detector on the RealSense images'),
+        DeclareLaunchArgument('run_mode', default_value='development'),
         DeclareLaunchArgument('config_dir', default_value='',
                               description='Repository config directory (default: search)'),
         DeclareLaunchArgument('base_driver_params', default_value='',

@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Simulated robots without a camera: no Gazebo sensor and no camera bridge."""
+"""Robot model options: the simulated camera sensor, start poses and the camera mount."""
 
 import importlib.util
 import math
 from pathlib import Path
+import re
 
+import pytest
 import xacro
 import yaml
 
@@ -63,3 +65,22 @@ def test_all_four_robots_start_in_the_arena_with_room_to_turn():
         for b in poses.values():
             if a is not b:
                 assert math.hypot(a['x'] - b['x'], a['y'] - b['y']) >= 0.36 + 0.175 + 0.08
+
+
+def camera_joint(mappings):
+    urdf = xacro.process_file(str(DESCRIPTION / 'urdf' / 'edgeai_robot_real.urdf.xacro'),
+                              mappings={'robot_id': 'robot_1', **mappings}).toxml()
+    match = re.search(r'<joint name="camera_joint".*?<origin rpy="([^"]+)" xyz="([^"]+)"',
+                      urdf, re.S)
+    return [float(v) for v in match.group(2).split()], [float(v) for v in match.group(1).split()]
+
+
+def test_camera_mount_is_given_from_base_footprint():
+    # base_link lies wheel_x (0.0875 m) behind and wheel_radius (0.049 m) above
+    # base_footprint; the camera joint hangs off base_link.
+    xyz, rpy = camera_joint({})
+    assert xyz == pytest.approx([0.175, 0.0, 0.051]) and rpy == pytest.approx([0, -0.26, 0])
+    xyz, rpy = camera_joint({'camera_x': '0.090', 'camera_y': '0.0175', 'camera_z': '0.105',
+                             'camera_pitch': '0.0'})
+    assert xyz == pytest.approx([0.090 + 0.0875, 0.0175, 0.105 - 0.049])
+    assert rpy == pytest.approx([0, 0, 0])

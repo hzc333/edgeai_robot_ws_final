@@ -15,8 +15,9 @@
 """
 The organizers' hardware drivers of one robot, renamed into its namespace.
 
-robp_phidgets (motors, encoders, IMU) and sllidar_node (RPLIDAR) come from the
-organizers' robot software (https://github.com/KTH-CAS-UAV/robp_robot) and may be
+robp_phidgets (motors, encoders, IMU), sllidar_node (RPLIDAR) and the RealSense
+D435i (realsense2_camera) come from the organizers' robot software
+(https://github.com/KTH-CAS-UAV/robp_robot) and may be
 installed in a different ROS environment than this workspace. This file therefore
 uses nothing but launch and launch_ros, so it also runs from the source checkout in
 that environment:
@@ -33,6 +34,15 @@ drive each other. Its parameters are those of the organizers' phidgets_launch.py
 except 50 Hz encoder messages (odometry above the stack's 20 Hz minimum) and
 frame names prefixed with the robot ID. The LiDAR publishes scan in the
 namespace, in <robot_id>/lidar_link.
+
+The camera (camera:=true) uses the organizers' rs_d435i_launch.py colour profile
+(848x480 RGB8, 15 Hz) and publishes /<robot_id>/camera/color/image_raw and
+camera_info; camera_depth:=true adds the depth aligned to colour
+(/<robot_id>/camera/aligned_depth_to_color/image_raw). The driver names its frames
+after camera_name (camera_color_optical_frame), without the robot ID, so its own TF
+is off (camera_tf:=true turns it on to read the colour sensor's offset on one robot);
+the URDF places <robot_id>/camera_optical_frame instead, and target_detector takes
+the images with image_frame_id:=camera_color_optical_frame. No point cloud.
 """
 
 import re
@@ -78,6 +88,33 @@ def _launch_setup(context, *args, **kwargs):
                 'inverted': False,
                 'angle_compensate': True,
             }]))
+    if LaunchConfiguration('camera').perform(context).lower() in ('true', '1'):
+        depth = LaunchConfiguration('camera_depth').perform(context).lower() in ('true', '1')
+        serial = LaunchConfiguration('camera_serial').perform(context)
+        nodes.append(Node(
+            package='realsense2_camera', executable='realsense2_camera_node', name='camera',
+            namespace=robot_id, output='screen', emulate_tty=True,
+            parameters=[{
+                'camera_name': 'camera',
+                'initial_reset': True,
+                'enable_color': True,
+                'rgb_camera.color_profile': '848,480,15',
+                'rgb_camera.color_format': 'RGB8',
+                'rgb_camera.enable_auto_exposure': True,
+                'enable_depth': depth,
+                'depth_module.depth_profile': '848,480,15',
+                'align_depth.enable': depth,
+                'enable_sync': depth,
+                'enable_infra1': False,
+                'enable_infra2': False,
+                'enable_gyro': False,
+                'enable_accel': False,
+                'enable_rgbd': False,
+                'pointcloud.enable': False,
+                'publish_tf': LaunchConfiguration('camera_tf').perform(context).lower()
+                in ('true', '1'),
+                **({'serial_no': serial} if serial else {}),
+            }]))
     return nodes
 
 
@@ -86,5 +123,13 @@ def generate_launch_description():
         DeclareLaunchArgument('robot_id', default_value='robot_1'),
         DeclareLaunchArgument('lidar', default_value='true'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/rplidar'),
+        DeclareLaunchArgument('camera', default_value='true'),
+        DeclareLaunchArgument('camera_depth', default_value='false',
+                              description='also the depth image aligned to colour'),
+        DeclareLaunchArgument('camera_tf', default_value='false',
+                              description="the driver's own TF (unprefixed frames; one "
+                                          'robot only, to read the colour sensor offset)'),
+        DeclareLaunchArgument('camera_serial', default_value='',
+                              description='RealSense serial number when several are connected'),
         OpaqueFunction(function=_launch_setup),
     ])

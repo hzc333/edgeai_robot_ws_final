@@ -7,7 +7,7 @@
 | 已实现 | 多机器人仿真启动；`safety_watchdog`（ADR-0003）及其测试；`robot_stack.launch.py`（看门狗 + 可选Nav2） |
 | 已实现 | `robot_agent`：RobotState、阶段确认、`execute_navigation_goal`和`execute_rescue_task`“到达并保持” |
 | 已实现，未上机 | 实机底盘：`base_driver`（`cmd_vel`→电机占空比的速度闭环、编码器里程计）、`fake_motor_board`、`real_robot.launch.py`、`robot_drivers.launch.py`、标定计算`calibration.py`（见第7节） |
-| 未实现 | 实机相机接入（话题和坐标系名对齐） |
+| 已实现，未上机 | 实机相机：`robot_drivers.launch.py`启动RealSense，`real_robot.launch.py`给出安装位置并可启动`target_detector`（见第7节） |
 
 ## 1. 文件清单
 
@@ -291,14 +291,17 @@ ros2 launch edgeai_robot_bringup real_robot.launch.py hardware:=fake
 | `robot_id` | `robot_1` | 命名空间和坐标系前缀 |
 | `hardware` | `robp` | `robp`：包含`robot_drivers.launch.py`；`none`：驱动已在别处运行；`fake`：`fake_motor_board` |
 | `lidar`、`lidar_port` | `true`、`/dev/rplidar` | 只用于`hardware:=robp` |
+| `camera`、`camera_depth` | `true`、`false` | RealSense和对齐到彩色的深度图（`hardware:=robp`时传给`robot_drivers.launch.py`）；`camera_depth`也决定检测用不用深度 |
+| `camera_x`、`camera_y`、`camera_z`、`camera_pitch` | 0.090、0.0175、0.105、0.0 | URDF中`camera_link`相对`base_footprint`的位置（m）和上仰角（rad），默认是组织方的安装值，要实测 |
+| `detector`、`run_mode` | `false`、`development` | 启动`target_detector`，订阅`camera/color/image_raw`、`camera/color/camera_info`（`image_frame_id:=camera_color_optical_frame`） |
 | `config_dir` | 搜索 | 仓库根目录`config/` |
 | `base_driver_params` | 空 | 标定参数文件；为空时用`config/real_robot/<robot_id>_base_driver.yaml`（存在的话） |
 
-`robp_phidgets`的话题都是绝对名（`/motor/...`、`/imu/...`），`robot_drivers.launch.py`把它们重映射到`/robot_N`下，否则同一网络里的四台机器人会互相驱动；编码器频率设为50 Hz。标定参数文件由`tools/base_calibration.py`写入（顶层键`/**`，再接`ros__parameters`），步骤见`docs/real_robot_deploy.md`第5节。软件栈另用`robot_stack.launch.py use_sim_time:=false`启动。
+`robp_phidgets`的话题都是绝对名（`/motor/...`、`/imu/...`），`robot_drivers.launch.py`把它们重映射到`/robot_N`下，否则同一网络里的四台机器人会互相驱动；编码器频率设为50 Hz。RealSense放在`/robot_N`下（节点名`camera`），关掉它自己的TF：它的帧名不带机器人编号，四台车会冲突；`robot_N/camera_optical_frame`由URDF给出。标定参数文件由`tools/base_calibration.py`写入（顶层键`/**`，再接`ros__parameters`），步骤见`docs/real_robot_deploy.md`第5节。软件栈另用`robot_stack.launch.py use_sim_time:=false`启动。
 
 ## 8. 已知限制
 
-- 实机底盘只在`fake_motor_board`上测过；轮子常数和增益都要在机器人上标定（`docs/real_robot_checklist.md`第2、7节）。相机没有接入：RealSense的话题和坐标系名与`target_detector`期望的（`camera/image`、`robot_N/camera_optical_frame`）不同。
+- 实机底盘只在`fake_motor_board`上测过；轮子常数和增益都要在机器人上标定（`docs/real_robot_checklist.md`第2、7节）。相机只在接口层面接好，还没在机器人上运行过；安装位置和彩色光心偏移要实测（清单第2节）。
 - 机器人ID只能是`robot_1`～`robot_4`。
 - **定位误差占用救援区余量**：代理按AMCL估计判断到达，真实误差可能超过到达容差。裁判按真实位置判定，官方容差公布后需复核到达容差和停车点位置。
 - 重新逼近：沿车身方向被推开时直线回位；被横向推开时仍要原地转向，靠墙时可能触发停车区而BLOCKED。

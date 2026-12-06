@@ -22,9 +22,9 @@ run (the stack may run too; the robot must stand still):
 
 Checks (docs/real_robot_checklist.md lists where each expectation comes from):
 
-  topics   /<robot>/scan, odom, camera/image, camera/camera_info with their types
+  topics   /<robot>/scan, odom, the camera image and camera_info with their types
   rates    scan, odom and image at least the minimum rate
-  frames   scan in <robot>/lidar_link, image in <robot>/camera_optical_frame, odom from
+  frames   scan in <robot>/lidar_link, image in the camera's frame, odom from
            <robot>/odom to <robot>/base_footprint
   tf       base_footprint -> lidar_link and -> camera_optical_frame exist; odom ->
            base_footprint is current
@@ -33,6 +33,11 @@ Checks (docs/real_robot_checklist.md lists where each expectation comes from):
   cmd_vel  a driver subscribes; at most one publisher, the safety_watchdog (ADR-0003)
   clock    message stamps are within --max-clock-offset of this machine's clock
            (skipped with --use-sim-time)
+
+--camera realsense (the default on the real robot) expects the RealSense from
+robot_drivers.launch.py: camera/color/image_raw and camera_info in
+camera_color_optical_frame; --camera sim (default with --use-sim-time) the simulated
+camera: camera/image and camera_info in <robot>/camera_optical_frame.
 
 Exit status 1 when any check fails; warnings do not fail.
 """
@@ -45,6 +50,13 @@ import statistics
 import time
 
 MIN_RATE_HZ = {'scan': 5.0, 'odom': 20.0, 'image': 10.0}
+# Image topic, camera_info topic (in the robot namespace) and image frame; {robot} is
+# replaced by the robot ID.
+CAMERAS = {
+    'realsense': ('camera/color/image_raw', 'camera/color/camera_info',
+                  'camera_color_optical_frame'),
+    'sim': ('camera/image', 'camera/camera_info', '{robot}/camera_optical_frame'),
+}
 
 
 class Report:
@@ -83,9 +95,8 @@ def check_scan(report, robot, scans):
                f'scan frame {scan.header.frame_id!r} (expected {expected!r})')
 
 
-def check_camera(report, robot, images, infos):
+def check_camera(report, expected, images, infos):
     if images:
-        expected = f'{robot}/camera_optical_frame'
         frame = images[-1].header.frame_id
         report.add('PASS' if frame == expected else 'FAIL', 'frames',
                    f'image frame {frame!r} (expected {expected!r})')
@@ -126,8 +137,11 @@ def main():
                         help='simulation: skip the clock check')
     parser.add_argument('--max-clock-offset', type=float, default=0.1,
                         help='largest accepted |local clock - message stamp| [s]')
+    parser.add_argument('--camera', choices=sorted(CAMERAS), default=None,
+                        help='camera driver (default: realsense, sim with --use-sim-time)')
     parser.add_argument('--json', default=None, help='also write the report as JSON')
     options = parser.parse_args()
+    camera = options.camera or ('sim' if options.use_sim_time else 'realsense')
     os.environ.setdefault('CYCLONEDDS_URI', '<CycloneDDS><Domain><Discovery>'
                           '<MaxAutoParticipantIndex>200</MaxAutoParticipantIndex>'
                           '</Discovery></Domain></CycloneDDS>')
@@ -142,9 +156,10 @@ def main():
     rclpy.init()
     node = rclpy.create_node('robot_preflight')
     robot = options.robot
+    image_topic, info_topic, image_frame = CAMERAS[camera]
     topics = {'scan': (f'/{robot}/scan', LaserScan), 'odom': (f'/{robot}/odom', Odometry),
-              'image': (f'/{robot}/camera/image', Image),
-              'camera_info': (f'/{robot}/camera/camera_info', CameraInfo)}
+              'image': (f'/{robot}/{image_topic}', Image),
+              'camera_info': (f'/{robot}/{info_topic}', CameraInfo)}
     received = {key: [] for key in topics}
     arrivals = {key: [] for key in topics}
     offsets = []
@@ -182,7 +197,8 @@ def main():
             report.add('PASS' if rate >= MIN_RATE_HZ[key] else 'FAIL', 'rates',
                        f'{topic} {rate:.1f} Hz (at least {MIN_RATE_HZ[key]:.0f})')
     check_scan(report, robot, received['scan'])
-    check_camera(report, robot, received['image'], received['camera_info'])
+    check_camera(report, image_frame.format(robot=robot), received['image'],
+                 received['camera_info'])
     check_odom(report, robot, received['odom'])
 
     base = f'{robot}/base_footprint'

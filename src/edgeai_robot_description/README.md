@@ -60,7 +60,7 @@ ros2 launch edgeai_robot_description sim_robot.launch.py robot_id:=robot_2 x:=-1
 |---|---|---|
 | `base_link` | (-0.0875, 0, 0.049) | 车体中心 |
 | `lidar_link` | (0.0125, 0.080, 0.155) | LiDAR中心 |
-| `camera_link` | (0.0875, 0, 0.100)，上仰0.26 rad（15°） | 相机本体，x朝前。上仰是为中期标记（中心离地约0.35 m）：水平安装时0.75 m以内看不全标记，上仰后0.45～2.5 m都能看全。最终比赛的标记高度公布后需复核；实机安装角待实机接入时确定 |
+| `camera_link` | (0.0875, 0, 0.100)，上仰0.26 rad（15°） | 相机本体，x朝前。上仰是为中期标记（中心离地约0.35 m）：水平安装时0.75 m以内看不全标记，上仰后0.45～2.5 m都能看全。最终比赛的标记高度公布后需复核。位置和俯仰是xacro参数`camera_x/y/z/pitch`（从`base_footprint`量），这里是仿真的默认值；实机由`real_robot.launch.py`传入（默认组织方的水平安装，见`docs/real_robot_checklist.md`） |
 | `camera_optical_frame` | 同`camera_link` | 光学约定：x右、y下、z前 |
 | `imu_link` | (-0.0875, 0, 0.049) | **占位**：放在`base_link`原点，待实机测量 |
 

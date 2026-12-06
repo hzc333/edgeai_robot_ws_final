@@ -39,16 +39,16 @@ cd ~/edgeai_robot_ws/src/edgeai_robot_bringup/launch
 ros2 launch robot_drivers.launch.py robot_id:=robot_1
 ```
 
-`robot_drivers.launch.py` 只用 `launch` 和 `launch_ros`，不需要本仓库的环境；它把 `robp_phidgets` 的绝对话题（`/motor/...`、`/imu/...`）重映射到 `/robot_1` 下，编码器 50 Hz，LiDAR 坐标系 `robot_1/lidar_link`。驱动和本仓库在同一个环境里时，可以省掉终端 1，第 2 步改用 `hardware:=robp`。
+`robot_drivers.launch.py` 只用 `launch` 和 `launch_ros`，不需要本仓库的环境；它把 `robp_phidgets` 的绝对话题（`/motor/...`、`/imu/...`）重映射到 `/robot_1` 下，编码器 50 Hz，LiDAR 坐标系 `robot_1/lidar_link`；RealSense 发布 `/robot_1/camera/color/image_raw` 和 `camera_info`（只开彩色流，`camera_depth:=true` 加对齐的深度图；`camera:=false` 不启动相机；接了多台 RealSense 时用 `camera_serial:=` 选）。驱动和本仓库在同一个环境里时，可以省掉终端 1，第 2 步改用 `hardware:=robp`。
 
 终端 2，本仓库（`pixi shell` 后 `source install/setup.bash`）：
 
 ```bash
 ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1 hardware:=none
-python tools/robot_preflight.py --robot robot_1      # 另开终端；相机项会失败（未接入）
+python tools/robot_preflight.py --robot robot_1      # 另开终端；检查 RealSense 的话题和帧名
 ```
 
-`real_robot.launch.py` 启动 `robot_state_publisher` 和 `base_driver`，自动读取 `config/real_robot/robot_1_base_driver.yaml`（有的话）。之后软件栈用下面的命令启动（`nav_profile:=real` 加上实机导航参数 `nav2_real.yaml`）。第一次运动前按清单第 6 节把限速调低。
+`real_robot.launch.py` 启动 `robot_state_publisher` 和 `base_driver`，自动读取 `config/real_robot/robot_1_base_driver.yaml`（有的话）。相机安装位置用 `camera_x`、`camera_y`、`camera_z`、`camera_pitch` 给（从 `base_footprint` 量，默认是组织方的安装值，见清单第 2 节）；探索用的机器人加 `detector:=true` 启动目标检测。之后软件栈用下面的命令启动（`nav_profile:=real` 加上实机导航参数 `nav2_real.yaml`）。第一次运动前按清单第 6 节把限速调低。
 
 ```bash
 ros2 launch edgeai_robot_bringup robot_stack.launch.py robot_id:=robot_1 use_sim_time:=false \
@@ -86,4 +86,4 @@ ros2 run edgeai_robot_bringup fake_motor_board --ros-args -r __ns:=/robot_1
 ## 7. 还没定的
 
 - 组织方的驱动装在系统 ROS 还是他们自己的 Pixi 环境里（决定终端 1 怎么准备），以及 Wi-Fi 下用哪种中间件：建议直接问组织方。
-- 相机：RealSense 的话题和坐标系名与 `target_detector` 期望的不同，还没接入。
+- 相机：还没在实机上验证过。第一次上机时确认 RealSense 驱动装在组织方的环境里、图像 15 Hz、`robot_preflight.py` 通过，并按清单第 2 节量安装位置和彩色光心偏移。

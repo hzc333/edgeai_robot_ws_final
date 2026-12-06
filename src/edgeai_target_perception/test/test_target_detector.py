@@ -204,6 +204,21 @@ class TargetDetectorTests(unittest.TestCase):
             node._competition_callback(state)
             node._image_callback(image)
             self.assertEqual(len(publisher.messages), 1)
+
+            # A driver with its own frame names (the RealSense): its images are accepted
+            # and the observations still carry the robot's camera_optical_frame.
+            state.frozen = False
+            node._competition_callback(state)
+            node.image_frame = 'camera_color_optical_frame'
+            node._image_callback(image)
+            self.assertEqual(len(publisher.messages), 1)
+            info.header.frame_id = image.header.frame_id = 'camera_color_optical_frame'
+            node._camera_info_callback(info)
+            node._image_callback(image)
+            self.assertEqual(len(publisher.messages), 2)
+            self.assertEqual(publisher.messages[1].header.frame_id,
+                             'robot_1/camera_optical_frame')
+            self.assertEqual(publisher.messages[1].header.stamp.sec, 29)
         finally:
             if node is not None:
                 node.destroy_node()

@@ -12,13 +12,14 @@
 |---|---|---|---|---|
 | `/robot_N/scan` | `sensor_msgs/LaserScan` | `robot_N/lidar_link` | 10 Hz，360 点，0.15–12 m | 至少 5 Hz，覆盖 360° |
 | `/robot_N/odom` | `nav_msgs/Odometry` | `robot_N/odom` → `robot_N/base_footprint` | 50 Hz | 至少 20 Hz；同时发布同名 TF |
-| `/robot_N/camera/image` | `sensor_msgs/Image` | `robot_N/camera_optical_frame` | 30 Hz，640×480 RGB | 至少 10 Hz；光学坐标系（x 右、y 下、z 前） |
-| `/robot_N/camera/camera_info` | `sensor_msgs/CameraInfo` | 同上 | 与图像同步 | 内参非零，尺寸与图像一致 |
+| `/robot_N/camera/image` | `sensor_msgs/Image` | `robot_N/camera_optical_frame` | 30 Hz，640×480 RGB | 至少 10 Hz；光学坐标系（x 右、y 下、z 前）。实机是 RealSense 的 `camera/color/image_raw`，见下文 |
+| `/robot_N/camera/camera_info` | `sensor_msgs/CameraInfo` | 同上 | 与图像同步 | 内参非零，尺寸与图像一致。实机是 `camera/color/camera_info` |
 | `/robot_N/cmd_vel` | `geometry_msgs/Twist` | — | 驱动订阅 | 只有 `safety_watchdog` 发布（ADR-0003） |
 
 - **TF**：`robot_N/base_footprint` 是两个驱动轮轴中点在地面上的投影（ADR-0002）。`robot_state_publisher` 按 URDF 发布 `base_footprint` 到 `lidar_link`、`camera_optical_frame` 的静态变换，帧名都带 `robot_N/` 前缀。
 - **驱动自己要有命令超时**：看门狗门控时以 20 Hz 发零速度；但看门狗进程本身挂掉时没有人再发零速度，驱动必须在一段时间（建议 ≤0.5 s）收不到 `cmd_vel` 时自行停车。Gazebo 会一直执行最后一条命令，仿真测不到这一点。
-- **实机上的驱动**：组织方的 `robp_phidgets`（https://github.com/KTH-CAS-UAV/robp_robot，vt26 分支）只有电机占空比输入和编码器计数输出；`edgeai_robot_bringup` 的 `base_driver` 在它上面提供 `cmd_vel` 速度闭环、`odom` 和 TF、命令超时（0.5 s），`robot_drivers.launch.py` 启动组织方的驱动并把 `robp_phidgets` 的绝对话题重映射到 `/robot_N` 下，`real_robot.launch.py` 启动 `base_driver` 和 `robot_state_publisher`（见该包 README 第 7 节；安装和启动步骤见 `real_robot_deploy.md`）。相机还没接入。
+- **实机上的驱动**：组织方的 `robp_phidgets`（https://github.com/KTH-CAS-UAV/robp_robot，vt26 分支）只有电机占空比输入和编码器计数输出；`edgeai_robot_bringup` 的 `base_driver` 在它上面提供 `cmd_vel` 速度闭环、`odom` 和 TF、命令超时（0.5 s），`robot_drivers.launch.py` 启动组织方的驱动并把 `robp_phidgets` 的绝对话题重映射到 `/robot_N` 下，`real_robot.launch.py` 启动 `base_driver` 和 `robot_state_publisher`（见该包 README 第 7 节；安装和启动步骤见 `real_robot_deploy.md`）。
+- **实机上的相机**：`robot_drivers.launch.py` 按组织方的 `rs_d435i_launch.py` 配置启动 RealSense（848×480 RGB8，15 Hz），放在 `/robot_N` 下：`/robot_N/camera/color/image_raw`、`camera/color/camera_info`。驱动的帧名按 `camera_name` 取（`camera_color_optical_frame`），不带机器人编号，四台车的 TF 会冲突，所以关掉它自己的 TF；`robot_N/camera_optical_frame` 由 URDF 按相机安装参数给出。`target_detector` 用 `image_frame_id:=camera_color_optical_frame` 接收这些图像，发布的观测仍在 `robot_N/camera_optical_frame` 下。`real_robot.launch.py detector:=true` 按这些名字启动检测。
 - **深度图和点云**：目前软件栈不用（`use_depth: false`）。IMU 话题也没有节点使用。
 - 检查方法：`tools/robot_preflight.py --robot robot_N`（第 8 节）。
 
@@ -30,8 +31,8 @@
 | 速度环 | `base_driver` 的 `feedforward_duty_per_radps` 0.048、`static_duty` 0.04、`kp` 0.02、`ki` 0.15 | 架空车轮跑 `tools/base_calibration.py duty`（占空比扫描，拟合 `static_duty` 和前馈）；再落地看 `odom` 速度跟随 `cmd_vel` 的误差和振荡调 `kp`、`ki` |
 | 车体轮廓 | 轴前 0.115 m、轴后 0.315 m、半宽 0.175 m | 实测外形（含线缆、凸出件）。轮廓在多个文件里各有一份，要一起改，见下表 |
 | LiDAR 安装 | `lidar_link` (0.0125, 0.080, 0.155)，朝前 | 量位置；放在长直墙前看扫描是否和墙平行，校正朝向。检查车体是否挡住部分扫描角度（需要时设角度范围或用激光滤波） |
-| 相机安装 | `camera_link` (0.0875, 0, 0.100)，上仰 15° | 量位置和俯仰角；最终比赛的标记高度公布后复核俯仰角（`edgeai_robot_description/README.md`） |
-| 相机内参 | 仿真的理想针孔 | 用 RealSense 出厂内参（`camera_info`），检测前确认分辨率和 `camera_info` 一致；必要时自己标定 |
+| 相机安装 | 仿真 `camera_link` (0.0875, 0, 0.100)，上仰 15°；实机默认取组织方 `frames_launch.xml` 的 (0.090, 0.0175, 0.105)，水平（`real_robot.launch.py` 的 `camera_x/y/z/pitch`，从 `base_footprint` 量） | 量位置和俯仰角，和默认值不同时在启动参数里改。组织方的 `base_link` 按它驱动的转动中心理解为轴中点，需确认。D435i 的彩色光心在 `camera_link` 侧面约 1.5 cm：在一台车上用 `camera_tf:=true` 启动，`ros2 run tf2_ros tf2_echo camera_link camera_color_optical_frame` 读出偏移，加到 `camera_y`。水平安装、离地 0.10 m 时，0.75 m 以内看不全中心高 0.35 m 的标记；最终比赛的标记高度公布后复核俯仰角（`edgeai_robot_description/README.md`） |
+| 相机内参 | 仿真的理想针孔 | 用 RealSense 出厂内参（`camera_info`，848×480）；`tools/robot_preflight.py` 检查分辨率和 `camera_info` 一致；必要时自己标定 |
 | 电机极限 | 0.30 m/s、1.00 rad/s，加速度 0.5、1.5（DiffDrive 插件，开发值） | 测实际最大速度和加速度；比赛限速由看门狗按 `motion.*` 执行 |
 | 质量、惯量、IMU 位置 | 占位值 | 称重、实测（只影响仿真，软件栈不用） |
 

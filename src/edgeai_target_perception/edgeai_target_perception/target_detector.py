@@ -28,6 +28,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import Header
 
 from .aruco_core import ArucoCore, MarkerResult
 from .geometry import depth_to_meters, validate_camera_calibration
@@ -145,12 +146,18 @@ class TargetDetector(Node):
         self.declare_parameter('camera_info_topic', 'camera/camera_info')
         self.declare_parameter('camera_depth_topic', 'camera/depth_image')
         self.declare_parameter('observation_topic', 'target_observations')
+        # The frame the camera driver stamps on its images (empty: the robot's
+        # camera_optical_frame). The RealSense driver uses its own unprefixed frame names
+        # and runs without its TF, which would clash between robots; observations are
+        # always published in <robot_id>/camera_optical_frame, placed by the URDF.
+        self.declare_parameter('image_frame_id', '')
         self.robot_id = validate_robot_id(self.get_parameter('robot_id').value)
         run_mode = self.get_parameter('run_mode').value
         config_dir = self.get_parameter('config_dir').value or None
         self.parameters = resolve_parameters(run_mode, config_dir)
         self.core = ArucoCore.from_resolved_parameters(self.parameters)
         self.camera_frame = frame(self.robot_id, 'camera_optical_frame')
+        self.image_frame = self.get_parameter('image_frame_id').value or self.camera_frame
         self.depth_enabled = bool(self.get_parameter('use_depth').value)
         self.depth_sync_tolerance_s = float(
             self.get_parameter('depth_sync_tolerance_s').value)
@@ -194,11 +201,11 @@ class TargetDetector(Node):
         self.competition_received_at = time.monotonic()
 
     def _camera_info_callback(self, message):
-        if message.header.frame_id != self.camera_frame:
+        if message.header.frame_id != self.image_frame:
             self._warn_throttled(
                 'camera_frame',
                 f'ignoring CameraInfo in {message.header.frame_id!r}; '
-                f'expected {self.camera_frame!r}')
+                f'expected {self.image_frame!r}')
             self.camera_info = None
             return
         try:
@@ -231,7 +238,7 @@ class TargetDetector(Node):
             self._warn_throttled(
                 'missing_depth', 'no aligned depth image received; using PnP only')
             return None
-        if message.header.frame_id != self.camera_frame:
+        if message.header.frame_id != self.image_frame:
             raise ValueError('depth image frame does not match the camera optical frame')
         if abs(self._stamp_seconds(message.header.stamp)
                - self._stamp_seconds(image_message.header.stamp)) > self.depth_sync_tolerance_s:
@@ -247,10 +254,10 @@ class TargetDetector(Node):
         return depth_m
 
     def _image_callback(self, message):
-        if message.header.frame_id != self.camera_frame:
+        if message.header.frame_id != self.image_frame:
             self._warn_throttled(
                 'image_frame',
-                f'ignoring image in {message.header.frame_id!r}; expected {self.camera_frame!r}')
+                f'ignoring image in {message.header.frame_id!r}; expected {self.image_frame!r}')
             return
         run_id = self._current_run_id()
         if run_id is None:
@@ -270,8 +277,9 @@ class TargetDetector(Node):
                 raise ValueError(f'unsupported RGB image encoding {message.encoding!r}')
             image = self.bridge.imgmsg_to_cv2(message, desired_encoding='bgr8')
             depth = self._aligned_depth(message, image.shape[:2]) if self.depth_enabled else None
+            header = Header(stamp=message.header.stamp, frame_id=self.camera_frame)
             results, observations = detect_observations(
-                self.core, image, matrix, coefficients, message.header,
+                self.core, image, matrix, coefficients, header,
                 self.robot_id, run_id, depth)
         except (ValueError, CvBridgeError, cv2.error) as error:
             self._warn_throttled('frame_processing', f'rejecting camera frame: {error}')
