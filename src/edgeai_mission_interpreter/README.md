@@ -18,10 +18,9 @@ Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`Missi
 | `config/model.yaml` | 模型层配置：模式、模型、权重路径、GPU 层数、线程、超时 |
 | `prompts/en-v*.txt` | 英文提示词，带版本号；默认 `en-v5`（卡 05d），`en-v5b` 是它的上一稿，留给 7B 比较 |
 | `edgeai_mission_interpreter/stage3.py` | Stage 3（卡 10b）：给模型看的目标、步骤和机器人，输出约束，模型读出的意思 → Ye 的 update_json，调服务前的检查，计划的记忆 |
-| `prompts/en-s3-v1.txt` | Stage 3 英文提示词 |
-| `config/robot_names.yaml` | 机器人名字到 id 的对照表（例：Grumpy: robot_1），默认空表 |
+| `prompts/en-s3-v*.txt` | Stage 3 英文提示词；默认 `en-s3-v2`（v1 加上「暂缓」标记） |
 | `scripts/predict_stage3.py` | 用模型和调用前检查跑一份 Stage 3 用例文件（卡 08g 格式，开发评测用） |
-| `test/test_stage3.py` | 坐标换算、每条检查、车名对照、MODIFY 的完整定义、revision 和步骤的记忆；每份 update_json 都过 Ye 的 `parse_update` |
+| `test/test_stage3.py` | 坐标换算、每条检查、车名别名、两个开关、暂缓、MODIFY 的完整定义、revision 和步骤的记忆；开关关着时每份 update_json 都过 Ye 的 `parse_update` |
 | `scripts/predict_frozen.sh` | 冻结入口：启动本机 CPU 服务，调用 `predict_cases.py` 和验证器，输出一份 JSONL |
 | `test/test_converter.py` | 顺序、并行、汇合、多重依赖、优先级的转换；格式错误一律拒绝；先后词、排除、按类别选目标；目标集合检查 |
 | `test/test_model_layer.py` | 用模型替身测四种接法、10/11/12/13、请求里限定目标编号、配置和权重校验 |
@@ -225,11 +224,15 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 决赛规则书的 Stage 3 会追加指令：给已有目标加派或改派机器人，按坐标或相对已知目标新建目标，修改进行中的任务。更新交 Ye 的 `/edge/submit_rescue_update`（`SubmitRescueUpdate.srv`，说明见仓库 `docs/stage3_rescue_integration.md`）。`config/model.yaml` 的 `output` 选路：
 
 - `mission_plan`（默认）：Task 2B 的老路，计划交验证器节点，发 `/edge/mission_plan`。
-- `rescue_update`：每条指令交模型（提示词 `stage3_prompt_version`，默认 `en-s3-v1`），读出的意思由 `stage3.build_update` 转成 update_json version 1，检查通过后调 Ye 的服务；intake 照旧发。规则在这条路上不答也不否决：它不认识 S1、C1、V1 这类编号，还把坐标和机器人名当成禁止内容。
+- `rescue_update`：每条指令交模型（提示词 `stage3_prompt_version`，默认 `en-s3-v2`），读出的意思由 `stage3.build_update` 转成 update_json version 1，检查通过后调 Ye 的服务；intake 照旧发。规则在这条路上不答也不否决：它不认识 S1、C1、V1 这类编号，还把坐标和机器人名当成禁止内容。
 
 **分工**：模型只写意思（哪个目标或新目标的位置、几台、点名的车、排除的车、从哪个目标调走、先后、优先级）。代码分配 V1、V2…，把相对位置换成 map 坐标（接口规定由调用侧换算），没有未完成步骤的目标写 `ADD`，有的写 `MODIFY` 并带完整的新定义，再填 `release_step_ids` 和 `predecessor_step_ids`。
 
-**调用前的检查**（只用现有问题码）：目标不在冻结清单和本计划的虚拟目标里（102）；车不存在（13，名字按 `config/robot_names.yaml` 换成 id）；坐标出地图（13）；车数不是 1 或 2（13，接口不收 3 台及以上）；同一虚拟目标的各步骤车数不同（13）；「不要用某台车」和「取消任务」（13，接口暂不支持）。13 的 detail 以检查名开头。
+**调用前的检查**（只用现有问题码）：目标不在冻结清单和本计划的虚拟目标里（102）；车不存在或名字有歧义（13）；坐标出地图（13）；车数不是 1 或 2（13，接口不收 3 台及以上）；同一虚拟目标的各步骤车数不同（13）；同一台车既点名又排除（13）；暂缓或暂停（13，语义还没定义，不当成取消）。13 的 detail 以检查名开头。
+
+**车名**：系统内部只用 `robot_1`…`robot_4`。别名（例：Grumpy → robot_1）读仓库配置目录下的 `real_robot/robot_aliases.yaml`（`EDGEAI_CONFIG_DIR`，或节点参数 `config_dir`），文件不存在就当没有别名。大小写不同只在指向唯一一台车时算同一个名字，否则报歧义。
+
+**两个开关**（`config/model.yaml`，默认关）：Ye 12/06 同意在步骤里加 `excluded_robot_ids`（排除车）和 operation `CANCEL`（按 step_id 取消），他那边还没实现。`stage3_excluded_robots`、`stage3_cancel` 关着时，这两类指令拒绝，原因写「接口不支持」；打开后才发这两样。
 
 **计划的记忆**：节点记住 `mission_id`（第一条用新 ID，或沿用正在执行的计划）、上次服务返回的 `revision`（下次的 `base_revision`；被拒时取回复里的当前版本）和自己提交过的完整步骤定义（`MODIFY` 要用）。`update_id` 是这条指令的 ID。`run_id`、`map_id`、`map_revision`、`target_revision` 取 `/competition/state`。
 

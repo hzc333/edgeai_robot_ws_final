@@ -25,7 +25,7 @@ import jsonschema
 import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1]
-PROMPT = PACKAGE / 'prompts' / 'en-s3-v1.txt'
+PROMPT = PACKAGE / 'prompts' / 'en-s3-v2.txt'
 # Ye's parser (read only): what /edge/submit_rescue_update will accept as update_json.
 sys.path.insert(0, str(PACKAGE.parent / 'edgeai_task_coordinator'))
 from edgeai_task_coordinator.stage3 import parse_update  # noqa: E402, I100
@@ -57,17 +57,18 @@ def context(**extra_targets):
 
 
 def task(target=None, location=None, cancel=False, count=0, robots=(), avoid=(), take_from=(),
-         after=()):
-    return {'target': target, 'location': location, 'cancel': cancel, 'robots_required': count,
+         after=(), hold=False):
+    return {'target': target, 'location': location, 'cancel': cancel, 'hold': hold,
+            'robots_required': count,
             'robots': list(robots), 'avoid_robots': list(avoid), 'take_from': list(take_from),
             'after': list(after)}
 
 
-def build(*tasks, priority=(), ctx=None, names=None):
+def build(*tasks, priority=(), ctx=None, names=None, options=S.Options()):
     meaning = {'ok': True, 'tasks': list(tasks), 'priority': list(priority)}
     jsonschema.validate(meaning, S.output_schema())
-    built = S.build_update(meaning, ctx or context(), names, BOUNDS)
-    if built.ok:
+    built = S.build_update(meaning, ctx or context(), names, BOUNDS, options)
+    if built.ok and options == S.Options():
         parse_update(json.dumps(built.update))
     return built
 
@@ -200,13 +201,67 @@ def test_virtual_target_steps_must_agree_on_the_robot_count():
     assert 'robot_count_mismatch' in build(task('V1', count=2), ctx=ctx).categories
 
 
-def test_robot_names_map_to_ids_from_the_table():
+def test_robot_aliases_map_to_system_ids():
     built = build(task('S2', robots=['Grumpy']), names={'Grumpy': 'robot_1'})
     assert built.ok and steps(built)['S2']['required_robot_ids'] == ['robot_1']
+    assert build(task('S2', robots=['grumpy']), names={'Grumpy': 'robot_1'}).ok
     assert build(task('S2', robots=['Grumpy'])).categories == ['unknown_robot']
+    ambiguous = build(task('S2', robots=['grumpy']),
+                      names={'Grumpy': 'robot_1', 'GRUMPY': 'robot_2'})
+    assert ambiguous.categories == ['ambiguous_robot']
+    assert 'robot_1' in ambiguous.issues[0].detail and 'robot_2' in ambiguous.issues[0].detail
     relative = build(task(location={'ref': 'Grumpy', 'direction': 'east', 'distance_m': 1.0}),
                      names={'Grumpy': 'robot_1'})
     assert relative.update['virtual_targets'][0]['position'] == [1.5, 0.5]
+
+
+@pytest.mark.parametrize('text,expected', [
+    (None, {}),
+    ('Grumpy: robot_1\nDopey: robot_2\n', {'Grumpy': 'robot_1', 'Dopey': 'robot_2'}),
+    ('aliases:\n  Grumpy: robot_1\n', {'Grumpy': 'robot_1'}),
+    ('robot_aliases: {}\n', {}),
+], ids=['no file', 'flat', 'under aliases', 'empty'])
+def test_aliases_are_read_from_the_shared_config(tmp_path, text, expected):
+    if text is not None:
+        (tmp_path / 'real_robot').mkdir()
+        (tmp_path / S.ALIASES_FILE).write_text(text)
+    assert S.load_robot_aliases(tmp_path) == expected
+
+
+def test_a_malformed_alias_file_is_an_error(tmp_path):
+    (tmp_path / 'real_robot').mkdir()
+    (tmp_path / S.ALIASES_FILE).write_text('- Grumpy\n')
+    with pytest.raises(ValueError):
+        S.load_robot_aliases(tmp_path)
+
+
+def test_excluded_robots_behind_their_switch():
+    on = S.Options(excluded_robots=True)
+    built = build(task('C1', count=2, avoid=['robot_4']), options=on)
+    assert built.ok and steps(built)['C1']['excluded_robot_ids'] == ['robot_4']
+    clash = build(task('C1', count=2, robots=['robot_4'], avoid=['robot_4']), options=on)
+    assert clash.categories == ['robot_conflict']
+    assert build(task('C1', count=2, avoid=['robot_4'])).categories == ['unsupported']
+    assert 'excluded_robot_ids' not in steps(build(task('C1', count=2)))['C1']
+
+
+def test_cancel_behind_its_switch():
+    on = S.Options(cancel=True)
+    built = build(task('S2', cancel=True), options=on)
+    assert built.ok and built.update['steps'] == [
+        {'operation': 'CANCEL', 'step_id': 'rescue-S2', 'target_id': 'S2'}]
+    assert build(task('S3', cancel=True), options=on).categories == ['nothing_to_cancel']
+    assert build(task('S2', cancel=True)).categories == ['unsupported']
+    plan = S.Plan(steps={'rescue-S2': {'target_id': 'S2', 'robot_count': 1}})
+    plan.accept(built.update, 'mission-a', 3)
+    assert 'rescue-S2' not in plan.steps and plan.revision == 3
+
+
+def test_a_hold_is_refused_and_never_a_cancel():
+    for options in (S.Options(), S.Options(cancel=True)):
+        built = build(task('C1', hold=True), options=options)
+        assert built.categories == ['hold'] and not built.cancel_targets
+        assert not built.update['steps']
 
 
 def test_the_plan_remembers_revisions_and_full_step_definitions():
@@ -263,7 +318,10 @@ def test_config_keeps_the_task2b_output_by_default(monkeypatch):
     for var in ('EDGEAI_OUTPUT', 'EDGEAI_PROMPT_VERSION_S3'):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
-    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v1')
+    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v2')
+    assert config.stage3_options() == S.Options(excluded_robots=False, cancel=False)
+    monkeypatch.setenv('EDGEAI_S3_CANCEL', 'true')
+    assert M.load_config().stage3_options().cancel
     monkeypatch.setenv('EDGEAI_OUTPUT', 'rescue_update')
     assert M.load_config().output == 'rescue_update'
     with pytest.raises(M.ModelConfigError):

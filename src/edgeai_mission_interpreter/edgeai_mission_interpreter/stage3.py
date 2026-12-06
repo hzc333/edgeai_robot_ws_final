@@ -30,8 +30,15 @@ robots (id, status, position) and writes only what the instruction means::
 
     {"ok": true, "tasks": [task, ...], "priority": [[target id, ...], ...]}
     task = {"target": id or null, "location": null | {"x", "y"} | {"ref", "direction",
-            "distance_m"} | {"between": [id, id]}, "cancel": bool, "robots_required": int,
-            "robots": [name], "avoid_robots": [name], "take_from": [id], "after": [n or id]}
+            "distance_m"} | {"between": [id, id]}, "cancel": bool, "hold": bool,
+            "robots_required": int, "robots": [name], "avoid_robots": [name],
+            "take_from": [id], "after": [n or id]}
+
+Ye agreed (12/06) to add ``excluded_robot_ids`` to a step and an operation ``CANCEL`` by
+step_id; neither is in his coordinator yet, so both sit behind ``Options`` switches that are
+off by default, and an instruction that needs them is refused ("接口不支持") while they are
+off. A hold or postponement ("don't rescue C1 yet") is never a cancel: its meaning is not
+defined yet and it is refused.
 
 ``build_update`` does the rest: virtual target ids V1, V2, ...; map coordinates of relative
 positions (the caller's job in Ye's interface; east=+x, north=+y is an ASSUMPTION until the
@@ -46,8 +53,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import math
+from pathlib import Path
 import re
 from typing import Any, Mapping
+
+import yaml
 
 from .converter import INTERMEDIATE_CODES
 from .interpreter import Issue
@@ -60,6 +70,8 @@ TARGET_ID, POSITION = 'target_id', 'position'
 OPERATION, STEP_ID, ROBOT_COUNT, PRIORITY = 'operation', 'step_id', 'robot_count', 'priority'
 PREDECESSORS, REQUIRED, RELEASE = 'predecessor_step_ids', 'required_robot_ids', 'release_step_ids'
 ADD, MODIFY = 'ADD', 'MODIFY'
+# Agreed with Ye on 12/06, not implemented on his side yet (switches in Options, off).
+EXCLUDED, CANCEL = 'excluded_robot_ids', 'CANCEL'
 # The coordinator takes one or two robots per step and refuses three or more.
 ROBOT_COUNTS = (1, 2)
 TYPE_COUNTS = {'normal': 1, 'cooperative': 2}
@@ -82,14 +94,21 @@ CODE_INSTRUCTION_AMBIGUOUS = 13
 CHECKS = {
     'unknown_target': (CODE_UNKNOWN_TARGET, '未知目标'),
     'unknown_robot': (CODE_INSTRUCTION_AMBIGUOUS, '未知机器人'),
+    'ambiguous_robot': (CODE_INSTRUCTION_AMBIGUOUS, '机器人名字有歧义'),
+    'robot_conflict': (CODE_INSTRUCTION_AMBIGUOUS, '同一台车既点名又排除'),
+    'nothing_to_cancel': (CODE_INSTRUCTION_AMBIGUOUS, '要取消的目标没有未完成的步骤'),
+    'hold': (CODE_INSTRUCTION_AMBIGUOUS, '暂缓或暂停（语义还没定义）'),
     'out_of_map': (CODE_INSTRUCTION_AMBIGUOUS, '超出地图'),
     'robot_count_unsupported': (CODE_INSTRUCTION_AMBIGUOUS, '人数不支持（接口只收 1 或 2 台）'),
     'robot_count_mismatch': (CODE_INSTRUCTION_AMBIGUOUS, '同一虚拟目标的步骤车数不同'),
     'unsupported': (CODE_INSTRUCTION_AMBIGUOUS, '接口不支持'),
 }
+# Robot aliases (Grumpy -> robot_1), shared with the real robot setup; the interpreter only
+# reads it. Missing file: no aliases.
+ALIASES_FILE = Path('real_robot') / 'robot_aliases.yaml'
 # --------------------------------------------------------------------------------
 
-PROMPT_VERSION = 'en-s3-v1'
+PROMPT_VERSION = 'en-s3-v2'
 _ID = {'type': 'string', 'pattern': '^[A-Za-z][A-Za-z0-9_-]{0,23}$'}
 _V_NUMBER = re.compile(rf'^{VIRTUAL_PREFIX}(\d+)$')
 DONE = ('completed', 'failed', 'cancelled')
@@ -100,11 +119,38 @@ def step_id_for(target_id: str) -> str:
     return STEP_PREFIX + target_id
 
 
+def load_robot_aliases(config_dir: Path) -> dict[str, str]:
+    """
+    Read ``<config_dir>/real_robot/robot_aliases.yaml`` as {alias: robot id}.
+
+    The file is a mapping of aliases to system ids, at the top level or under ``aliases``
+    or ``robot_aliases``; a missing file means no aliases. A malformed file raises ValueError.
+    """
+    path = Path(config_dir) / ALIASES_FILE
+    if not path.is_file():
+        return {}
+    data = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+    if isinstance(data, dict) and set(data) <= {'aliases', 'robot_aliases'} and data:
+        data = next(iter(data.values())) or {}
+    if not isinstance(data, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and k and v for k, v in data.items()):
+        raise ValueError(f'{path}: expected a mapping of robot aliases to robot ids')
+    return dict(data)
+
+
 def check_issue(category: str, detail: str, target_id: str = '') -> Issue:
     """Return the Issue of a failed check; the detail starts with the check's name."""
     code, label = CHECKS[category]
     return Issue(code=code, target_id=target_id,
                  detail=f'{label}：{detail}' if detail else label)
+
+
+@dataclass(frozen=True)
+class Options:
+    """Interface parts agreed with Ye but not in his coordinator yet; off by default."""
+
+    excluded_robots: bool = False
+    cancel: bool = False
 
 
 @dataclass
@@ -162,7 +208,10 @@ class Plan:
         for t in update[VIRTUAL_TARGETS]:
             self.virtual[t[TARGET_ID]] = list(t[POSITION])
         for s in update[STEPS]:
-            self.steps[s[STEP_ID]] = {k: v for k, v in s.items() if k != OPERATION}
+            if s[OPERATION] == CANCEL:
+                self.steps.pop(s[STEP_ID], None)
+            else:
+                self.steps[s[STEP_ID]] = {k: v for k, v in s.items() if k != OPERATION}
 
 
 @dataclass
@@ -199,12 +248,13 @@ def output_schema() -> dict:
                                     'items': _ID}}}]}
     names = {'type': 'array', 'items': _ID}
     task = {'type': 'object', 'additionalProperties': False,
-            'required': ['target', 'location', 'cancel', 'robots_required', 'robots',
+            'required': ['target', 'location', 'cancel', 'hold', 'robots_required', 'robots',
                          'avoid_robots', 'take_from', 'after'],
             'properties': {
                 'target': {'anyOf': [{'type': 'null'}, _ID]},
                 'location': location,
                 'cancel': {'type': 'boolean'},
+                'hold': {'type': 'boolean'},
                 'robots_required': {'type': 'integer', 'minimum': 0, 'maximum': 9},
                 'robots': names, 'avoid_robots': names, 'take_from': names,
                 'after': {'type': 'array', 'items': {'anyOf': [
@@ -243,21 +293,35 @@ class _Builder:
                 return known
         return tid.upper() if re.fullmatch(r'[A-Za-z]{1,3}\d+', tid) else tid
 
-    def robot(self, name):
-        """Return the robot id for an id or a name in the table, or None."""
+    def matches(self, name):
+        """Return the robot ids a name may mean: an exact id or alias, else any case."""
         if name in self.context.robots:
-            return name
+            return {name}
         if name in self.names:
-            return self.names[name]
-        return {r.lower(): r for r in self.context.robots}.get(name.lower())
+            return {self.names[name]}
+        found = {r for r in self.context.robots if r.lower() == name.lower()}
+        return found | {rid for alias, rid in self.names.items() if alias.lower() == name.lower()}
+
+    def robot(self, name, target_id=''):
+        """Return the robot id for an id or an alias, or None after a failed check."""
+        matches = self.matches(name)
+        if len(matches) == 1:
+            return matches.pop()
+        if matches:
+            self.fail('ambiguous_robot', f'{name} 可能是 {"、".join(sorted(matches))}', target_id)
+        else:
+            self.fail('unknown_robot', name, target_id)
+        return None
 
     def position(self, ref):
         """Return the map position of a target, virtual target or robot, or None."""
         tid = self.target(ref)
         if tid in self.context.targets:
             return self.context.targets[tid]['position']
-        rid = self.robot(ref)
-        return None if rid is None else self.context.robots[rid].get('position')
+        matches = self.matches(ref)
+        if len(matches) != 1:
+            return None
+        return self.context.robots.get(matches.pop(), {}).get('position')
 
     def locate(self, tid, location):
         """Return [x, y] of a new target in the map frame, or None after a failed check."""
@@ -288,7 +352,8 @@ class _Builder:
 
 def build_update(meaning: Mapping[str, Any], context: Context,
                  robot_names: Mapping[str, str] | None,
-                 bounds: tuple[float, float, float, float]) -> Built:
+                 bounds: tuple[float, float, float, float],
+                 options: Options = Options()) -> Built:
     """Turn the model's reading into update_json version 1 and run the checks."""
     b = _Builder(context, robot_names, bounds)
     tasks = meaning['tasks']
@@ -329,18 +394,27 @@ def build_update(meaning: Mapping[str, Any], context: Context,
     for number, (task, tid) in enumerate(zip(tasks, ids), 1):
         if tid not in new and tid not in context.targets:
             b.fail('unknown_target', f'{tid} 不在冻结清单和本计划的虚拟目标里', tid)
-        robots = []
-        for name in dict.fromkeys(task['robots']):
-            rid = b.robot(name)
-            if rid is None:
-                b.fail('unknown_robot', name, tid)
-            robots.append(rid or name)
-        if task['avoid_robots']:
-            excluded[tid] = [b.robot(n) or n for n in task['avoid_robots']]
-            b.fail('unsupported', f'排除某台车（{", ".join(task["avoid_robots"])}）', tid)
+        robots = [b.robot(n, tid) or n for n in dict.fromkeys(task['robots'])]
+        avoid = [b.robot(n, tid) or n for n in dict.fromkeys(task['avoid_robots'])]
+        if avoid:
+            excluded[tid] = avoid
+            if not options.excluded_robots:
+                b.fail('unsupported', f'排除某台车（{", ".join(task["avoid_robots"])}）', tid)
+            both = sorted(set(robots) & set(avoid))
+            if both:
+                b.fail('robot_conflict', '、'.join(both), tid)
+        if task.get('hold'):
+            b.fail('hold', f'{tid}；没有当成取消', tid)
+            continue
         if task['cancel']:
             cancel.append(tid)
-            b.fail('unsupported', f'取消任务 {tid}', tid)
+            if not options.cancel:
+                b.fail('unsupported', f'取消任务 {tid}', tid)
+            elif tid in new or context.step_of(tid) is None:
+                b.fail('nothing_to_cancel', tid, tid)
+            else:
+                steps.append({OPERATION: CANCEL, STEP_ID: context.step_of(tid), TARGET_ID: tid})
+            continue
         sid = step_ids[tid]
         old = context.steps.get(sid)
         kind = context.targets.get(tid, {}).get('type')
@@ -376,13 +450,16 @@ def build_update(meaning: Mapping[str, Any], context: Context,
                 b.fail('unknown_target', f'调离来源 {source} 不是已知目标', tid)
             else:
                 b.notes.append(f'{tid}：{source} 没有在执行的步骤，不写 release_step_ids')
-        steps.append({
+        step = {
             OPERATION: MODIFY if old else ADD, STEP_ID: sid, TARGET_ID: tid,
             ROBOT_COUNT: count,
             PRIORITY: priority.get(tid, old.get(PRIORITY, 0) if old else 0),
             PREDECESSORS: after or (list(old.get(PREDECESSORS, [])) if old else []),
             REQUIRED: robots or (list(old.get(REQUIRED, [])) if old else []),
-            RELEASE: release})
+            RELEASE: release}
+        if options.excluded_robots and (avoid or (old and old.get(EXCLUDED))):
+            step[EXCLUDED] = avoid or list(old[EXCLUDED])
+        steps.append(step)
 
     submitted = {s[STEP_ID] for s in steps}
     counts: dict[str, set[int]] = {}
@@ -391,6 +468,8 @@ def build_update(meaning: Mapping[str, Any], context: Context,
         if sid not in submitted and context.targets.get(tid, {}).get('type') == 'virtual':
             counts.setdefault(tid, set()).add(s[ROBOT_COUNT])
     for s in steps:
+        if s[OPERATION] == CANCEL:
+            continue
         if s[TARGET_ID] in new or context.targets.get(s[TARGET_ID], {}).get('type') == 'virtual':
             counts.setdefault(s[TARGET_ID], set()).add(s[ROBOT_COUNT])
     for tid, n in counts.items():

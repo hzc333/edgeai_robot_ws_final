@@ -54,8 +54,11 @@ import yaml  # noqa: E402
 _BUSY = re.compile(r'busy with (\S+)', re.I)
 # Failed check -> refuse_reason of the score; the first in this order decides.
 REASONS = (('unknown_target', 'unknown_target'), ('unknown_robot', 'unknown_robot'),
-           ('out_of_map', 'out_of_map'), ('robot_count_unsupported', 'robot_count_unsupported'),
-           ('robot_count_mismatch', 'unsupported'), ('unsupported', 'unsupported'))
+           ('ambiguous_robot', 'unknown_robot'), ('out_of_map', 'out_of_map'),
+           ('robot_count_unsupported', 'robot_count_unsupported'),
+           ('robot_conflict', 'contradiction'), ('robot_count_mismatch', 'unsupported'),
+           ('nothing_to_cancel', 'unsupported'), ('hold', 'unsupported'),
+           ('unsupported', 'unsupported'))
 DECLINED = {12: 'off_topic', 13: 'ambiguous'}
 
 
@@ -135,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
             'seed': config.seed, 'cache_prompt': config.cache_prompt,
             'n_gpu_layers': config.n_gpu_layers, 'timeout_s': config.timeout_s,
             'prompt_version': config.stage3_prompt_version,
+            'options': vars(config.stage3_options()),
             'prompt_sha256': hashlib.sha256(prompt.read_bytes()).hexdigest(),
             'bounds': bounds, 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z')}
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -146,7 +150,8 @@ def main(argv: list[str] | None = None) -> int:
             context = case_context(case)
             begin = time.perf_counter()
             result = interp.interpret_update(case['instruction'], context)
-            built = S.build_update(result.meaning, context, None, bounds) if result.ok else None
+            built = (S.build_update(result.meaning, context, None, bounds,
+                                    config.stage3_options()) if result.ok else None)
             total = time.perf_counter() - begin
             pred, understood = prediction(case['id'], result, built)
             out.write(json.dumps(pred, ensure_ascii=False) + '\n')

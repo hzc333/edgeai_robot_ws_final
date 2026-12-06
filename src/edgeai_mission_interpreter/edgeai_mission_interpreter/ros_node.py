@@ -34,6 +34,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
+from edgeai_common.config import find_config_dir
 from edgeai_rescue_coordinator.ros_support import ContextNode
 from edgeai_robot_interfaces.msg import CompetitionState, MissionExecutionState
 from edgeai_robot_interfaces.msg import MissionIntakeResult, MissionPlan, MissionStep
@@ -42,11 +43,10 @@ from edgeai_robot_interfaces.msg import RobotStateArray
 from edgeai_robot_interfaces.srv import SubmitMission, SubmitRescueUpdate, ValidateMission
 import rclpy
 from std_srvs.srv import Trigger
-import yaml
 
 from . import stage3
 from .interpreter import registry_from_target_list
-from .model import _share_file, load_config, ModelInterpreter
+from .model import load_config, ModelInterpreter
 
 EXPORT_SERVICE = '/edge/export_interpreter_records'
 # MissionStepState -> the status words of the Stage 3 prompt.
@@ -61,12 +61,6 @@ ROBOT_STATUS = {RobotState.MODE_STANDBY: 'idle', RobotState.MODE_NAVIGATING: 'bu
                 RobotState.MODE_HOLDING: 'busy', RobotState.MODE_EXPLORING: 'exploring',
                 RobotState.MODE_OFFLINE: 'offline', RobotState.MODE_SAFE: 'safe',
                 RobotState.MODE_ESTOP: 'estop', RobotState.MODE_ERROR: 'error'}
-
-
-def load_robot_names() -> dict[str, str]:
-    """Read config/robot_names.yaml: {name: robot_id}, empty by default."""
-    data = yaml.safe_load(_share_file('config', 'robot_names.yaml').read_text(encoding='utf-8'))
-    return dict((data or {}).get('robot_names') or {})
 
 
 def map_bounds(targets: dict) -> tuple[float, float, float, float]:
@@ -96,7 +90,8 @@ class MissionInterpreter(ContextNode):
         self.validator = self.create_client(ValidateMission, self.service('validate_mission'))
         self.stage3 = config.output == 'rescue_update'
         if self.stage3:
-            self.robot_names = load_robot_names()
+            config_dir = find_config_dir(self.get_parameter('config_dir').value or None)
+            self.robot_names = stage3.load_robot_aliases(config_dir)
             self.plan = stage3.Plan()
             self.competition = None
             self.stage_started = None
@@ -115,7 +110,7 @@ class MissionInterpreter(ContextNode):
             self.create_service(Trigger, EXPORT_SERVICE, self.export)
             self.get_logger().info(
                 f'Stage 3: prompt {config.stage3_prompt_version}, updates to {stage3.SERVICE}, '
-                f'{len(self.robot_names)} robot names')
+                f'{len(self.robot_names)} robot aliases from {config_dir / stage3.ALIASES_FILE}')
         self.create_service(SubmitMission, self.service('submit_mission'), self.submit)
         self.create_timer(0.05, self.tick)
 
@@ -189,7 +184,8 @@ class MissionInterpreter(ContextNode):
                                     for i in result.issues])
             return
         built = stage3.build_update(result.meaning, ctx, self.robot_names,
-                                    map_bounds(self.targets))
+                                    map_bounds(self.targets),
+                                    self.interpreter.config.stage3_options())
         record.update(update_json=built.update, checks=built.categories, notes=built.notes)
         if not built.ok:
             record['issues'] = [vars(i).copy() for i in built.issues]

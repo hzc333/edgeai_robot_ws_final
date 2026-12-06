@@ -136,7 +136,14 @@ class ModelConfig:
     # mission_plan: the Task 2B path (validator node, /edge/mission_plan). rescue_update:
     # Stage 3, prompt stage3_prompt_version, checked updates to /edge/submit_rescue_update.
     output: str = 'mission_plan'
-    stage3_prompt_version: str = 'en-s3-v1'
+    stage3_prompt_version: str = 'en-s3-v2'
+    # Agreed with Ye, not in his coordinator yet: send excluded_robot_ids / CANCEL steps.
+    stage3_excluded_robots: bool = False
+    stage3_cancel: bool = False
+
+    def stage3_options(self) -> stage3.Options:
+        return stage3.Options(excluded_robots=self.stage3_excluded_robots,
+                              cancel=self.stage3_cancel)
 
     @property
     def spec(self) -> ModelSpec:
@@ -163,6 +170,10 @@ def default_config_path() -> Path:
     return _share_file('config', 'model.yaml')
 
 
+def _flag(value: Any) -> bool:
+    return str(value).lower() in ('true', '1', 'yes')
+
+
 def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig:
     """
     Read config/model.yaml.
@@ -171,7 +182,8 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
     CPU and on a GPU node: ``EDGEAI_MODEL_MODE``, ``EDGEAI_MODEL``,
     ``EDGEAI_MODEL_DIR``, ``EDGEAI_LLAMA_SERVER``, ``EDGEAI_N_GPU_LAYERS``,
     ``EDGEAI_MODEL_THREADS``, ``EDGEAI_CACHE_PROMPT``, ``EDGEAI_PROMPT_VERSION``,
-    ``EDGEAI_OUTPUT``, ``EDGEAI_PROMPT_VERSION_S3``.
+    ``EDGEAI_OUTPUT``, ``EDGEAI_PROMPT_VERSION_S3``, ``EDGEAI_S3_EXCLUDED_ROBOTS``,
+    ``EDGEAI_S3_CANCEL``.
     Keyword ``overrides`` win over both.
     """
     path = Path(path) if path is not None else default_config_path()
@@ -182,7 +194,9 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
            'llama_server': 'EDGEAI_LLAMA_SERVER', 'n_gpu_layers': 'EDGEAI_N_GPU_LAYERS',
            'threads': 'EDGEAI_MODEL_THREADS', 'cache_prompt': 'EDGEAI_CACHE_PROMPT',
            'prompt_version': 'EDGEAI_PROMPT_VERSION', 'output': 'EDGEAI_OUTPUT',
-           'stage3_prompt_version': 'EDGEAI_PROMPT_VERSION_S3'}
+           'stage3_prompt_version': 'EDGEAI_PROMPT_VERSION_S3',
+           'stage3_excluded_robots': 'EDGEAI_S3_EXCLUDED_ROBOTS',
+           'stage3_cancel': 'EDGEAI_S3_CANCEL'}
     for key, var in env.items():
         if os.environ.get(var):
             data[key] = os.environ[var]
@@ -200,7 +214,9 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
             max_tokens=int(data['max_tokens']), prompt_version=str(data['prompt_version']),
             cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'),
             output=str(data.get('output', 'mission_plan')),
-            stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v1')))
+            stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v2')),
+            stage3_excluded_robots=_flag(data.get('stage3_excluded_robots', False)),
+            stage3_cancel=_flag(data.get('stage3_cancel', False)))
     except (KeyError, TypeError, ValueError) as err:
         raise ModelConfigError(f'{path}: {err!r}') from err
     if config.mode not in MODES:
