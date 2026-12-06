@@ -19,7 +19,7 @@ Nav2 controller_server ─cmd_vel_nav─> velocity_smoother ─cmd_vel_smoothed�
 
 - `/robot_N/safety_watchdog`是`/robot_N/cmd_vel`的**唯一**发布者，以固定20 Hz发布；门控生效时持续发布零速度。
 - 其他任何节点（包括边缘端节点和调试脚本）都不能发布`/robot_N/cmd_vel`。
-- `robot_agent`结束目标时取消Nav2目标让上游停止输出，再由看门狗的输入超时兜底。它只在一种情况下发布速度：碰撞监视器停车后的直线脱困（几厘米到0.35 m），发布在`cmd_vel_nav`上，和Nav2一样经过平滑器、碰撞监视器和看门狗，结束时发布零速度。Nav2的`drive_on_heading`/`backup`在起点也检查局部代价地图，障碍落在车身轮廓边上的格子时连远离它的直行都拒绝，所以脱困不用它们。
+- `robot_agent`结束目标时取消Nav2目标让上游停止输出，再由看门狗的输入超时兜底。它只在短距离直线移动时发布速度：碰撞监视器停车后的直线脱困（几厘米到0.35 m），以及救援的直线进入和退出（最长`rescue_straight_max_m`），发布在`cmd_vel_nav`上，和Nav2一样经过平滑器、碰撞监视器和看门狗，结束时发布零速度。Nav2的`drive_on_heading`/`backup`在起点也检查局部代价地图，障碍或队友留下的轮廓落在车身轮廓边上的格子时连远离它的直行都拒绝，所以这些移动不用它们。
 
 ### 2. 门控规则
 

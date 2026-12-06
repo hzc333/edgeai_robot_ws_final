@@ -22,9 +22,10 @@ that a rescue is complete: the edge rescue_verifier does, and the coordinator
 then cancels the action to release the robot. The edge never
 calls Nav2 directly. To end a goal the agent cancels Nav2 and relies on
 safety_watchdog (ADR-0003) to output zero, then confirms the stop from
-odometry before returning a result. It publishes velocities only for the
-short straight move out of a collision-monitor stop, on cmd_vel_nav ahead of
-the velocity smoother, collision monitor and watchdog.
+odometry before returning a result. It publishes velocities only for short
+straight moves (out of a collision-monitor stop, and into or back out of a
+rescue slot), on cmd_vel_nav ahead of the velocity smoother, collision monitor
+and watchdog.
 """
 
 from dataclasses import dataclass
@@ -48,10 +49,8 @@ from edgeai_robot_interfaces.msg import (
     TaskReason,
 )
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
-from nav2_msgs.action import (BackUp, ComputePathToPose, DriveOnHeading, FollowPath,
-                              NavigateToPose, Spin)
+from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose, Spin
 from nav2_msgs.msg import CollisionMonitorState
-from nav2_msgs.srv import ClearEntireCostmap
 from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
@@ -112,9 +111,9 @@ PEER_POINTS_MAX_AGE_S = 1.0
 # faces its rescue zone's heading only when no obstacle point lies inside it.
 SPIN_CLEAR_RADIUS_M = math.hypot(TURN_ZONE_REAR_X, TURN_ZONE_HALF_WIDTH)
 FACE_MIN_TURN_RAD = 0.2
-# After clearing the local costmap: several scan and peer_footprints updates (10 Hz) and a
-# costmap update mark the current obstacles again before the next move is checked.
-COSTMAP_REMARK_S = 1.0
+# A straight rescue move the collision monitor holds this long is given up (Nav2 takes
+# over) instead of waiting for the blocked timeout, which would end the rescue.
+STRAIGHT_HELD_S = 1.0
 # Navigation timeouts count ROS time (simulation time in simulation, where a loaded machine
 # runs slower than real time). A stalled clock still times out after this many times the
 # limit in wall time.
@@ -361,9 +360,9 @@ class RobotAgent(Node):
         # Rescue completion does not depend on orientation (rule 3.3): approach with the
         # heading of travel so Nav2 does not spend time turning to the zone's yaw.
         self.rescue_ignore_orientation = p('rescue_ignore_orientation', True).value
-        # A robot pushed along its heading drives straight back with the Nav2 BackUp or
-        # DriveOnHeading behavior: turning on the spot to face the target can swing the
-        # long rear overhang into a nearby wall and trip the collision monitor.
+        # A robot pushed along its heading drives straight back (_drive_straight):
+        # turning on the spot to face the target can swing the long rear overhang into
+        # a nearby wall and trip the collision monitor.
         # rescue_straight_max_m should cover the approach -> slot legs plus the approach
         # tolerance, so robots enter slots straight instead of being turned next to walls.
         self.straight_max_m = float(p('rescue_straight_max_m', 0.6).value)
@@ -451,18 +450,12 @@ class RobotAgent(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=False)
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose',
                                        callback_group=group)
-        self.backup_client = ActionClient(self, BackUp, 'backup', callback_group=group)
         self.spin_client = ActionClient(self, Spin, 'spin', callback_group=group)
-        self.drive_client = ActionClient(self, DriveOnHeading, 'drive_on_heading',
-                                         callback_group=group)
-        # The move out of a collision-monitor stop is driven here (_drive_out), into the
-        # velocity chain ahead of the smoother, collision monitor and watchdog (ADR-0003).
+        # Straight moves are driven here (_drive_out), into the velocity chain ahead of
+        # the smoother, collision monitor and watchdog (ADR-0003).
         self.drive_out_pub = self.create_publisher(Twist, 'cmd_vel_nav', 10)
         self.nav_active_client = self.create_client(
             Trigger, 'lifecycle_manager_navigation/is_active', callback_group=group)
-        self.clear_local_client = self.create_client(
-            ClearEntireCostmap, 'local_costmap/clear_entirely_local_costmap',
-            callback_group=group)
         self.nav_server = ActionServer(
             self, ExecuteNavigationGoal, 'execute_navigation_goal',
             execute_callback=self._execute_navigation,
@@ -872,43 +865,53 @@ class RobotAgent(Node):
         self.get_logger().warning(
             f'held by the collision monitor; driving {abs(move_m):.2f} m '
             f'{"forward" if move_m > 0 else "back"} before replanning')
-        if not self._drive_out(goal_handle, move_m, timeout, cancel_reason,
-                               lambda elapsed: feedback(time.monotonic() - start)):
+        if not self._drive_out(goal_handle, move_m, self._goal_start(), timeout,
+                               cancel_reason, lambda: feedback(time.monotonic() - start)):
             return False
         # The stop the robot drove out of is over; the monitor reports state changes only,
         # and a remembered start would end the replanned goal as blocked at once.
         self.collision_stop_since = None
         return True
 
-    def _drive_out(self, goal_handle, distance, timeout, cancel_reason, feedback):
+    def _drive_out(self, goal_handle, distance, start, timeout, cancel_reason, feedback,
+                   held_s=None):
         """
         Drive `distance` m along the heading (negative: back) on cmd_vel_nav; True if done.
 
-        Not with DriveOnHeading or BackUp: they check the local costmap at the start pose
-        too, and an obstacle close enough to stop the robot can mark a cell under the
-        footprint's edge, so they refuse even a move away from it (a free-standing marker
-        just behind the robot, 2-robot Task 2B). escape_move chose a move the StopZone
-        allows; the collision monitor and the watchdog still check every command. False
-        when the time allowance runs out first.
+        Not with Nav2's DriveOnHeading or BackUp: they check the local costmap at the
+        start pose too, and an obstacle close enough to stop the robot can mark a cell
+        under the footprint's edge, so they refuse even a move away from it (a
+        free-standing marker just behind the robot, 2-robot Task 2B). A teammate that
+        drove past leaves its outline there as well. The collision monitor and the
+        watchdog still check every command. `start` and `timeout` bound the whole step;
+        False when the move's own time allowance runs out first or, with `held_s`, when
+        the collision monitor holds the move that long.
         """
         origin = self.pose[:2]
         sign = math.copysign(1.0, distance)
         command = Twist()
         command.linear.x = sign * self.straight_speed
         allowance = abs(distance) / self.straight_speed * 2.0 + 5.0
-        start = self._goal_start()
+        move_start = self._goal_start()
         last_feedback = 0.0
         try:
             while True:
-                elapsed = self._check_goal(goal_handle, start, timeout, cancel_reason)
+                stop_since = self.collision_stop_since
+                if held_s is not None and stop_since is not None and \
+                        time.monotonic() - max(stop_since, move_start) > held_s:
+                    self.get_logger().info('straight move held by the collision monitor; '
+                                           'giving it up')
+                    return False
+                self._check_goal(goal_handle, start, timeout, cancel_reason)
                 if sign * travelled_along(origin, self.pose[:3]) >= abs(distance):
                     return True
-                if elapsed > allowance:
+                elapsed = time.monotonic() - move_start
+                if self._spent(move_start, elapsed) > allowance:
                     return False
                 self.drive_out_pub.publish(command)
                 if elapsed - last_feedback >= 0.5:
                     last_feedback = elapsed
-                    feedback(elapsed)
+                    feedback()
                 time.sleep(0.05)
         finally:
             self.drive_out_pub.publish(Twist())
@@ -1001,52 +1004,11 @@ class RobotAgent(Node):
 
     def _drive_straight(self, goal_handle, distance, target, start):
         """Drive `distance` metres along the heading (negative: back up); True on success."""
-        client, action = (self.drive_client, DriveOnHeading) if distance > 0.0 else \
-            (self.backup_client, BackUp)
-        if not client.wait_for_server(timeout_sec=0.5):
-            return False
-        goal = action.Goal()
-        goal.target.x = abs(distance)       # BackUp reverses on its own
-        goal.speed = self.straight_speed
-        goal.time_allowance.sec = int(abs(distance) / self.straight_speed * 2.0) + 5
-        for attempt in (1, 2):
-            handle = self._send_goal(client, goal)
-            if handle is None:
-                return False
-            try:
-                outcome = self._follow(
-                    goal_handle, handle, start, self.navigation_default_s,
-                    self._release_reason,
-                    lambda _elapsed: self._rescue_feedback(
-                        goal_handle, ExecuteRescueTask.Feedback.STATE_NAVIGATING, target))
-            except _GoalEnd:
-                self._cancel_nav2(handle)
-                raise
-            if outcome.status == GoalStatus.STATUS_SUCCEEDED:
-                return True
-            # The behaviour refuses on the local costmap, where a teammate that drove past
-            # leaves its outline: only the scan's ray tracing clears peer marks (4-robot
-            # Task 2A, C1 slot). Clear once and try again; real obstacles are marked again
-            # from the next scan and peer outline, and the collision monitor still guards.
-            if (attempt == 2 or outcome.result.error_code != action.Result.COLLISION_AHEAD
-                    or not self._clear_local_costmap()):
-                return False
-            self.get_logger().info('straight move refused on the local costmap; '
-                                   'cleared it to drop stale marks, trying again')
-        return False
-
-    def _clear_local_costmap(self):
-        """Clear the local costmap and give it time to mark again; True if it was cleared."""
-        if not self.clear_local_client.service_is_ready():
-            return False
-        future = self.clear_local_client.call_async(ClearEntireCostmap.Request())
-        end = time.monotonic() + 2.0
-        while not future.done() and time.monotonic() < end:
-            time.sleep(0.02)
-        if not future.done():
-            return False
-        time.sleep(COSTMAP_REMARK_S)
-        return True
+        return self._drive_out(
+            goal_handle, distance, start, self.navigation_default_s, self._release_reason,
+            lambda: self._rescue_feedback(
+                goal_handle, ExecuteRescueTask.Feedback.STATE_NAVIGATING, target),
+            held_s=min(STRAIGHT_HELD_S, self.blocked_after_s))
 
     def _spin(self, goal_handle, turn, target, start):
         """Turn in place by `turn` rad (Nav2 spin behaviour); True on success."""

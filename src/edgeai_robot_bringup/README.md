@@ -14,7 +14,7 @@
 | 文件 | 作用 |
 |---|---|
 | `edgeai_robot_bringup/safety_watchdog.py` | 看门狗节点，入口`ros2 run edgeai_robot_bringup safety_watchdog`；门控逻辑是纯函数`decide()`，便于测试 |
-| `edgeai_robot_bringup/robot_agent.py` | 机器人代理节点，入口`ros2 run edgeai_robot_bringup robot_agent`：10 Hz发布`state`、2 Hz发布`phase_ack`，提供`execute_navigation_goal`（内部调用Nav2 `navigate_to_pose`，到达后检查目标自身容差，不满足时再逼近一次；结束时取消Nav2并等待里程计确认停车，超时则报告`CODE_COMMAND_TIMEOUT`）。Nav2错误码104～106映射为BLOCKED，其余为FAILED；碰撞监视器持续停车超过5 s也判BLOCKED。因碰撞监视器停车而BLOCKED时先脱困一次：按最新激光点找离车身最近的障碍，朝远离它的方向直线开0.15～0.35 m（该方向的直行停车区内有障碍则换另一方向，两边都不通则不动），然后重新规划。脱困由代理自己在`cmd_vel_nav`上发布速度（仍经过平滑器、碰撞监视器和看门狗），不用`drive_on_heading`/`backup`：它们在起点检查局部代价地图，障碍落在车身轮廓边上时会拒绝 |
+| `edgeai_robot_bringup/robot_agent.py` | 机器人代理节点，入口`ros2 run edgeai_robot_bringup robot_agent`：10 Hz发布`state`、2 Hz发布`phase_ack`，提供`execute_navigation_goal`（内部调用Nav2 `navigate_to_pose`，到达后检查目标自身容差，不满足时再逼近一次；结束时取消Nav2并等待里程计确认停车，超时则报告`CODE_COMMAND_TIMEOUT`）。Nav2错误码104～106映射为BLOCKED，其余为FAILED；碰撞监视器持续停车超过5 s也判BLOCKED。因碰撞监视器停车而BLOCKED时先脱困一次：按最新激光点找离车身最近的障碍，朝远离它的方向直线开0.15～0.35 m（该方向的直行停车区内有障碍则换另一方向，两边都不通则不动），然后重新规划。脱困和救援的直线进入、退出都由代理自己在`cmd_vel_nav`上发布速度（仍经过平滑器、碰撞监视器和看门狗），不用`drive_on_heading`/`backup`：它们在起点检查局部代价地图，障碍或队友留下的轮廓落在车身边上时会拒绝 |
 | `test/test_robot_agent.py` | 代理测试：纯逻辑（模式优先级、错误码映射、容差和协方差判定）和使用模拟Nav2/TF/里程计/AMCL/原地转向的19项行为测试 |
 | `launch/robot_stack.launch.py` | 在`/robot_N`命名空间启动一台机器人的软件栈：看门狗、机器人代理，以及`nav_mode`不为`none`时的Nav2；按运行模式解析参数 |
 | `launch/sim_multi_robot.launch.py` | 启动Gazebo世界、1～4台仿真机器人以及各自的软件栈，可选RViz；`robots_file`选出生位姿文件，`nav_modes`、`parked`、`parked_map_origin`按机器人覆盖导航模式和停放；`rescue_straight_max_m`传给每台机器人的软件栈 |
@@ -126,7 +126,7 @@
 
 - **接受条件**：与3.2节相同，另外`rescue_pose`必须在`map`中，`arrival_xy_tolerance_m > 0`。同一时刻只允许一个活动目标（导航或救援）。
 - **逼近**：用Nav2导航到`rescue_pose`；到达判据只看位置（规则3.3），距离 ≤ `arrival_xy_tolerance_m`（开发值0.08 m，必须小于验证器的救援区容差0.15 m）；不满足时再逼近一次，仍不满足返回FAILED。`rescue_ignore_orientation`为真（默认）时，发给Nav2的目标朝向换成“当前位置指向目标”的方向，避免到达后再原地转向。
-- **直线回位**：目标在车头或车尾方向上（距离 ≤ `rescue_straight_max_m`，横向偏差 ≤ 0.75倍到达容差）时，先用Nav2的`drive_on_heading`或`backup`行为直线开过去，不转向；横向偏差较大但只需小角度（≤ `rescue_align_max_turn_rad`）时，先在原地小转对准再直线进入。原地对准最多做3次：转向前读到的位姿可能是旧的，一次转向会转多或转少；交给Nav2则会沿曲线开进停车点、歪着停下。到达容差内即完成。原因：机器人大部分车身在轮轴后方，靠墙原地掉头时车尾会扫进碰撞监视器的停车区，机器人会卡住。
+- **直线回位**：目标在车头或车尾方向上（距离 ≤ `rescue_straight_max_m`，横向偏差 ≤ 0.75倍到达容差）时，先直线开过去，不转向（代理在`cmd_vel_nav`上发布速度；碰撞监视器挡住超过1 s就放弃直线，改由Nav2逼近）；横向偏差较大但只需小角度（≤ `rescue_align_max_turn_rad`）时，先在原地小转对准再直线进入。原地对准最多做3次：转向前读到的位姿可能是旧的，一次转向会转多或转少；交给Nav2则会沿曲线开进停车点、歪着停下。到达容差内即完成。原因：机器人大部分车身在轮轴后方，靠墙原地掉头时车尾会扫进碰撞监视器的停车区，机器人会卡住。
 - **直线进入没到容差时退回重进**：直线行驶只保持里程计朝向，实际路线可能偏几度。这时不交给Nav2在停车点旁原地补（墙或已停好的另一台可能不留转身空间），而是沿原线直线退回接近点，把上次的偏差反向补进瞄准点（总补偿 ≤ 0.20 m），在接近点小转对准后再进入；最多重试`rescue_straight_retries`次，仍不行才用Nav2逼近。每次转向或直线移动后等机器人停稳、并拿到停稳之后的位姿再计算（仿真变慢时，固定等待0.2 s拿到的是旧位姿）。
 - **保持**：`mode=MODE_HOLDING`，反馈`STATE_HOLDING`和`distance_to_rescue_pose_m`（2 Hz）。Nav2空闲，看门狗输出零速度。
 - **被推离**：距离超过“到达容差 + 0.03 m”（滞回）、阶段允许运动且机器人已停稳（推动结束）时，退出保持并重新逼近，回到后再次保持。被沿车身方向推开时通常走直线回位。
