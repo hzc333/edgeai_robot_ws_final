@@ -114,6 +114,8 @@ class Assignment:
     # Robots sent aside for this assignment's blocked robot; it retries once they stop.
     making_way: set = field(default_factory=set)
     scoring_center: tuple | None = None
+    excluded_robot_ids: frozenset = field(default_factory=frozenset)
+    cancel_reason: TaskReason | None = None
 
 
 class MissionExecution:
@@ -357,8 +359,16 @@ class MissionExecution:
                 raise ValueError('invalid or duplicate virtual target')
             centers[target.target_id] = tuple(target.position)
 
+        cancel = {step.step_id for step in steps if step.operation == 'CANCEL'}
+        active = {a.task.step_id: a for a in self.assigned.values() if not a.ending}
+        cancelling = {a.task.step_id for a in self.assigned.values() if a.cancel_reason}
+        if cancelling.intersection(step.step_id for step in steps):
+            raise ValueError('step cancellation is already in progress')
+
         additions, replacements, layouts = [], {}, {}
         for step in steps:
+            if step.operation == 'CANCEL':
+                continue
             definition, layout = self._updated_step(step, centers)
             layouts[step.step_id] = layout
             if step.operation == 'ADD':
@@ -370,8 +380,10 @@ class MissionExecution:
         stamp = to_dict(self.node.get_clock().now().to_msg())
         requeue = self._reassigned_steps(steps)
         if existing:
-            scheduler = self.scheduler.revised(additions, replacements, stamp, requeue=requeue)
-        elif replacements or requeue:
+            scheduler = self.scheduler.revised(
+                additions, replacements, stamp, requeue=requeue,
+                cancel_pending=cancel - active.keys())
+        elif replacements or requeue or cancel:
             raise ValueError('the first update can only add steps')
         else:
             scheduler = DependencyScheduler({
@@ -384,6 +396,8 @@ class MissionExecution:
         # The event logger records a virtual target as normal or cooperative by its robot count.
         uses = dict(self.virtual_steps) if existing else {}
         for step in steps:
+            if step.operation == 'CANCEL':
+                continue
             uses.pop(step.step_id, None)
             if step.target_id in centers:
                 uses[step.step_id] = (step.target_id, step.robot_count)
@@ -398,6 +412,11 @@ class MissionExecution:
                 self._event(assignment, RescueEvent.EVENT_CANCELLED, TaskReason(
                     code=TaskReason.RELEASED_BY_COORDINATOR, detail=f'superseded by {update_id}'))
                 assignment.ending = True
+        for sid in sorted(cancel & active.keys()):
+            assignment = active[sid]
+            assignment.cancel_reason = TaskReason(
+                code=TaskReason.USER_REQUEST, detail=f'cancelled by {update_id}')
+            assignment.ending = True
         if not existing:
             self.seen.add(mission_id)
             self.seen_updates.clear()
@@ -412,7 +431,8 @@ class MissionExecution:
             'type': 'MISSION_UPDATED', 'sim_time': stamp['sec'] + stamp['nanosec'] * 1e-9,
             'scoring_stage': RescueTask.STAGE_TASK2B, 'mission_id': mission_id,
             'update_id': update_id, 'revision': self.mission_revision,
-            'steps': [asdict(step) for step in steps],
+            'steps': [{'operation': 'CANCEL', 'step_id': step.step_id}
+                      if step.operation == 'CANCEL' else asdict(step) for step in steps],
             'virtual_targets': [asdict(target) for target in virtual_targets],
         })
         self._publish_virtual_targets()
@@ -459,6 +479,14 @@ class MissionExecution:
                 or not len(set(named)) == len(named) <= step.robot_count
                 or not set(named).issubset(self.node.config.robots)):
             raise ValueError(f'{step.step_id}: unsupported robot count or required robot IDs')
+        excluded = set(step.excluded_robot_ids)
+        if (len(excluded) != len(step.excluded_robot_ids)
+                or not excluded.issubset(self.node.config.robots)):
+            raise ValueError(f'{step.step_id}: invalid excluded_robot_ids')
+        if excluded.intersection(named):
+            raise ValueError(f'{step.step_id}: required and excluded robots overlap')
+        if len(set(self.node.config.robots) - excluded) < step.robot_count:
+            raise ValueError(f'{step.step_id}: not enough configured robots after exclusions')
         data = self.targets.get(step.target_id)
         if data and len(data['slots']) == step.robot_count:
             layout = data
@@ -470,7 +498,8 @@ class MissionExecution:
                                 self.node.grid, self.node.config.settings)
         return {'step_id': step.step_id, 'target_id': step.target_id, 'priority': step.priority,
                 'predecessor_step_ids': list(step.predecessor_step_ids),
-                'required_robot_ids': list(named), 'reassign': bool(step.release_step_ids)}, layout
+                'required_robot_ids': list(named), 'excluded_robot_ids': sorted(excluded),
+                'reassign': bool(step.release_step_ids)}, layout
 
     def _active(self):
         return self.scheduler is not None and self.last_state['state'] in (
@@ -710,7 +739,11 @@ class MissionExecution:
                                             if not a.ending),
                    'error': self.node.last_error or self.node.collision.error}
         if self.mission_revision:
-            payload.update(mission_revision=self.mission_revision, waiting_steps=self.waiting_steps)
+            payload.update(
+                mission_revision=self.mission_revision, waiting_steps=self.waiting_steps,
+                cancelling_steps=sorted(a.task.step_id for a in self.assigned.values()
+                                        if a.cancel_reason),
+            )
         if payload != self.last_status:
             self.status_pub.publish(String(data=json.dumps(payload)))
             self.last_status = payload
@@ -744,8 +777,9 @@ class MissionExecution:
             slots = data['slots']
             count = len(slots)
             named = set(step.get('required_robot_ids', ()))
+            excluded = set(step.get('excluded_robot_ids', ()))
             candidates = {rid: robot for rid, robot in available.items()
-                          if claimed.get(rid, sid) == sid}
+                          if rid not in excluded and claimed.get(rid, sid) == sid}
             missing = named - candidates.keys()
             if len(candidates) < count or missing:
                 if sid in self.step_layouts:
@@ -868,7 +902,8 @@ class MissionExecution:
             task.predecessor_task_ids = [s['task_id'] for s in self.last_state['steps']
                                          if s['step_id'] in predecessors]
         assignment = Assignment(task, target, time.monotonic() + self.step_timeout,
-                                scoring_center=scoring_center)
+                                scoring_center=scoring_center,
+                                excluded_robot_ids=frozenset(step.get('excluded_robot_ids', ())))
         assignment.origins = {r: (node.robots[r].x, node.robots[r].y) for r in robots}
         assignment.pending = self._departure_order(assignment)
         self.assigned[task.task_id] = assignment
@@ -1050,7 +1085,7 @@ class MissionExecution:
         reserved = {robot for other in self.assigned.values()
                     for robot in other.task.assigned_robot_ids}
         for pid, peer in sorted(node.robots.items()):
-            if (pid in reserved or pid in self.yields
+            if (pid in assignment.excluded_robot_ids or pid in reserved or pid in self.yields
                     or not peer.idle(now, settings.state_stale_s)
                     or not node.hardware_robot_ready(pid, now)
                     or not node.action_clients[(pid, 'navigation')].server_is_ready()
@@ -1177,8 +1212,22 @@ class MissionExecution:
             if assignment.ending and wall >= assignment.retry_cancel_at:
                 assignment.retry_cancel_at = wall + 0.5
                 changed = self._poll_goals(assignment.goals, wall)
+                if assignment.cancel_reason:
+                    assignment.making_way &= self.yields.keys()
+                    for rid in assignment.making_way:
+                        handle = self.yields[rid]
+                        if handle is not None:
+                            handle.cancel_goal_async()
+                    if assignment.making_way:
+                        if changed:
+                            self._save()
+                        continue
                 if not assignment.goals:
                     del self.assigned[key]
+                    if assignment.cancel_reason and self._active():
+                        self._event(assignment, RescueEvent.EVENT_CANCELLED,
+                                    assignment.cancel_reason)
+                        self._apply('cancel', assignment, assignment.cancel_reason)
                 if changed:
                     self._save()
 

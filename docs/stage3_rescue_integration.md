@@ -25,7 +25,9 @@ ros2 launch edgeai_task_coordinator frozen_rescue.launch.py \
 - `mission_id` 使用当前计划的 ID。若以更新服务开始一个新计划，使用未用过的 ID，首批操作都是 `ADD`，`base_revision` 为 0。现有 `MissionPlan` 启动的计划也从版本 0 开始。
 - `update_id` 在该计划内唯一。同一 ID 重发相同请求时，返回原来接受的版本。每次更新使用上次成功返回的 `revision`。内容修改时使用新 ID。拒绝响应带当前版本和原因。
 - `update_json` 的 `version` 为 1，包含 `steps` 及可选的 `virtual_targets`。示例中的物理目标 ID 必须来自本轮冻结清单。虚拟目标 ID 在同一计划内不可重复，`position` 是共享 `map` 坐标系下的 `[x, y]` 米。相对位置由调用侧换算后再传。
-- 每步必填 `operation`（`ADD` 或 `MODIFY`）、`step_id`、`target_id`、`robot_count`。可选 `priority`（默认 0）、`predecessor_step_ids`、`required_robot_ids`、`release_step_ids`（默认空数组）。`MODIFY` 提交该步骤的完整新定义，目前保持原目标 ID。已完成步骤保存原结果，附加要求使用新步骤。
+- `ADD` 和 `MODIFY` 必填 `operation`、`step_id`、`target_id`、`robot_count`。可选 `priority`（默认 0）、`predecessor_step_ids`、`required_robot_ids`、`excluded_robot_ids` 和 `release_step_ids`（默认空数组）。`MODIFY` 提交该步骤的完整新定义，目前保持原目标 ID。已完成步骤保存原结果，附加要求使用新步骤。
+- `excluded_robot_ids` 使用配置中的系统 ID。必选与排除重叠、排除后配置的可用名额少于 `robot_count`、ID 未知或重复时拒绝。允许运行的车辆只是暂时忙时，步骤会等待。被排除的车辆也不会为该步骤执行让行。
+- `CANCEL` 只传 `operation` 和 `step_id`。待执行步骤直接取消；执行中步骤先停止动作，确认释放后标为 `CANCELLED`。等待期间可通过 `/edge/rescue/status` 的 `cancelling_steps` 查看进度。依赖步骤标为 `BLOCKED`，独立任务继续，已完成成绩保持原样。未知或已进入终态的步骤会被拒绝。
 - 单车或双车任务分别使用 0.5 m 和 0.7 m 目标中心半径及连续停留判定。3 台及以上的单目标任务会被明确拒绝，等待组织方公布计分规则。
 
 示例更新在原计划中新增虚拟目标，并将正在执行 `scan-assist` 的 `robot_2` 改派过去。若该车空闲或只需等它释放，省略 `release_step_ids`。
@@ -50,6 +52,24 @@ ros2 launch edgeai_task_coordinator frozen_rescue.launch.py \
 ```
 
 改派来源必须仍在执行且持有指定车辆。同批请求中，每个来源只可释放一次，且不能同时修改该来源步骤。目的步骤的前置条件必须已满足。协调器会取消来源的旧动作并确认释放，优先把指定车辆交给目的步骤，再按原约束重新分配来源步骤；被取消的尝试及后续分配均保留证据。有效更新以整批为单位接受。接受表示进入调度，实际执行仍受地图、车辆状态和安全检查约束。调用侧通过 `/edge/mission_state` 和 `/edge/rescue/status` 观察执行状态及等待原因。
+
+例如，取消尚未完成的 `rescue-s2`，同时新增一条排除 `robot_1` 的救援步骤。两项操作沿用同一外层请求和版本。
+
+```json
+{
+  "version": 1,
+  "steps": [
+    {"operation": "CANCEL", "step_id": "rescue-s2"},
+    {
+      "operation": "ADD",
+      "step_id": "rescue-s3",
+      "target_id": "S3",
+      "robot_count": 1,
+      "excluded_robot_ids": ["robot_1"]
+    }
+  ]
+}
+```
 
 每次接受更新后，协调器在 `/edge/virtual_targets`（`TargetArray`）发布当前计划使用的虚拟目标：单车步骤记为普通目标，双车步骤记为协同目标，事件日志据此记录虚拟目标的救援事件。同一虚拟目标的各步骤必须使用相同车辆数。
 

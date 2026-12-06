@@ -38,16 +38,17 @@ class VirtualTarget:
 
 @dataclass(frozen=True)
 class StepUpdate:
-    """Full replacement or addition of a local Stage 3 step definition."""
+    """Addition, replacement or cancellation of a Stage 3 step."""
 
     operation: str
     step_id: str
-    target_id: str
-    robot_count: int
+    target_id: str = ''
+    robot_count: int = 0
     required_robot_ids: tuple = ()
     predecessor_step_ids: tuple = ()
     priority: int = 0
     release_step_ids: tuple = ()
+    excluded_robot_ids: tuple = ()
 
 
 def parse_update(payload):
@@ -63,18 +64,26 @@ def parse_update(payload):
         if not isinstance(row, dict):
             raise ValueError('each step must be an object')
         row = dict(row)
-        for key in ('required_robot_ids', 'predecessor_step_ids', 'release_step_ids'):
+        operation = row.get('operation')
+        if (not isinstance(row.get('step_id'), str) or not row['step_id']
+                or operation not in ('ADD', 'MODIFY', 'CANCEL')):
+            raise ValueError('expected ADD, MODIFY or CANCEL with a nonempty step_id')
+        if operation == 'CANCEL':
+            if row.keys() != {'operation', 'step_id'}:
+                raise ValueError('CANCEL only accepts operation and step_id')
+            steps.append(StepUpdate(**row))
+            continue
+        if not isinstance(row.get('target_id'), str) or not row['target_id']:
+            raise ValueError('ADD and MODIFY require a nonempty target_id')
+        for key in ('required_robot_ids', 'excluded_robot_ids', 'predecessor_step_ids',
+                    'release_step_ids'):
             if key in row:
                 values = row[key]
                 if (not isinstance(values, list) or not all(
                         isinstance(value, str) and value for value in values)):
                     raise ValueError(f'{key} must be an array of nonempty IDs')
                 row[key] = tuple(values)
-        step = StepUpdate(**row)
-        if not all(isinstance(s, str) and s for s in (
-                step.step_id, step.target_id, step.operation)):
-            raise ValueError('step_id, target_id and operation must be nonempty strings')
-        steps.append(step)
+        steps.append(StepUpdate(**row))
     targets = []
     for row in data.get('virtual_targets', []):
         if (not isinstance(row, dict) or row.keys() != {'target_id', 'position'}

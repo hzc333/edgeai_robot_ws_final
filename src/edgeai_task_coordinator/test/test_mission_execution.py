@@ -19,6 +19,7 @@ import json
 import math
 from pathlib import Path
 import re
+from threading import Event
 import time
 
 from edgeai_common.config import load_runtime_contract
@@ -146,7 +147,11 @@ class MissionHarness(Harness):
         return response
 
     def start_upstream(self):
-        self.upstream = [MissionInterpreter(), MissionValidator()]
+        # These integration cases exercise dispatch without launching a model server.
+        with pytest.MonkeyPatch.context() as environment:
+            environment.setenv('EDGEAI_MODEL_MODE', 'rule')
+            interpreter = MissionInterpreter()
+        self.upstream = [interpreter, MissionValidator()]
         for node in self.upstream:
             self.executor.add_node(node)
         self.submit_client = self.control.create_client(SubmitMission, '/edge/submit_mission')
@@ -456,6 +461,125 @@ def test_stage3_ros_reassigns_explicit_source_and_exports_frozen_stage(mission_h
     assert all(float(row['completed_at_s']) >= 0 for row in rows)
     with (directory / 'robots.csv').open() as stream:
         assert len(list(csv.DictReader(stream))) == 3
+
+
+def wire_update(h, client, update_id, revision, steps):
+    future = client.call_async(SubmitRescueUpdate.Request(
+        **h.context, mission_id='constraints', update_id=update_id, base_revision=revision,
+        update_json=json.dumps({'version': 1, 'steps': steps})))
+    assert wait_for(future.done, timeout=5)
+    return future.result()
+
+
+def test_stage3_exclusions_reject_conflicts_and_wait_for_allowed_robot(mission_harness):
+    h = mission_harness
+    update = h.control.create_client(SubmitRescueUpdate, '/edge/submit_rescue_update')
+    assert update.wait_for_service(timeout_sec=5)
+    assert wait_for(lambda: h.coordinator.mission.journal is not None)
+    first = {'operation': 'ADD', 'step_id': 'first', 'target_id': 'T1', 'robot_count': 1,
+             'priority': 10, 'excluded_robot_ids': ['robot_1']}
+    conflict = wire_update(h, update, 'overlap', 0, [
+        {**first, 'required_robot_ids': ['robot_1']},
+    ])
+    assert not conflict.accepted and 'overlap' in conflict.message
+    insufficient = wire_update(h, update, 'shortage', 0, [
+        {**first, 'target_id': 'TC1', 'robot_count': 2},
+    ])
+    assert not insufficient.accepted and 'not enough configured robots' in insufficient.message
+    unknown = wire_update(h, update, 'unknown', 0, [
+        {**first, 'excluded_robot_ids': ['robot_9']},
+    ])
+    assert not unknown.accepted and 'invalid excluded_robot_ids' in unknown.message
+    accepted = wire_update(h, update, 'accepted', 0, [
+        first, {**first, 'step_id': 'waiting', 'target_id': 'T2', 'priority': 0},
+    ])
+    assert accepted.accepted and accepted.revision == 1, accepted.message
+    assert wait_for(lambda: h.holding('T1'))
+    assert list(h.tasks['T1'].assigned_robot_ids) == ['robot_2']
+    assert wait_for(lambda: any(
+        state.get('waiting_steps', {}).get('waiting') == 'insufficient available robots'
+        for state in h.rescue_status))
+    assert 'T2' not in h.tasks
+    h.outcome('T1')
+    assert wait_for(lambda: h.holding('T2'))
+    assert list(h.tasks['T2'].assigned_robot_ids) == ['robot_2']
+    h.outcome('T2')
+    h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    h.wait_released()
+
+
+def test_stage3_cancel_releases_before_reuse_and_blocks_dependants(mission_harness, monkeypatch):
+    h = mission_harness
+    update = h.control.create_client(SubmitRescueUpdate, '/edge/submit_rescue_update')
+    assert update.wait_for_service(timeout_sec=5)
+    assert wait_for(lambda: h.coordinator.mission.journal is not None)
+    first = wire_update(h, update, 'start', 0, [
+        {'operation': 'ADD', 'step_id': 'active', 'target_id': 'T1', 'robot_count': 1,
+         'required_robot_ids': ['robot_1']},
+        {'operation': 'ADD', 'step_id': 'dependent', 'target_id': 'TC1', 'robot_count': 2,
+         'predecessor_step_ids': ['active']},
+        {'operation': 'ADD', 'step_id': 'independent', 'target_id': 'T2', 'robot_count': 1,
+         'required_robot_ids': ['robot_2']},
+        {'operation': 'ADD', 'step_id': 'pending', 'target_id': 'T3', 'robot_count': 1,
+         'predecessor_step_ids': ['independent']},
+    ])
+    assert first.accepted, first.message
+    assert wait_for(lambda: h.holding('T1') and h.holding('T2'))
+    release = Event()
+    executor = h.coordinator.mission
+    poll = executor._poll_goals
+    monkeypatch.setattr(executor, '_poll_goals',
+                        lambda goals, wall: poll(goals, wall) if release.is_set() else False)
+
+    def states():
+        return {step.step_id: step.state for step in h.states[-1].steps}
+
+    steps = [
+        {'operation': 'CANCEL', 'step_id': 'active'},
+        {'operation': 'CANCEL', 'step_id': 'pending'},
+        {'operation': 'ADD', 'step_id': 'reuse', 'target_id': 'T3', 'robot_count': 1,
+         'required_robot_ids': ['robot_1']},
+    ]
+    try:
+        response = wire_update(h, update, 'cancel', 1, steps)
+        assert response.accepted and response.revision == 2, response.message
+        assert wire_update(h, update, 'cancel', 1, steps).revision == 2
+        assert wait_for(lambda: states()['pending'] == MissionStepState.STATE_CANCELLED)
+        assert states()['active'] == MissionStepState.STATE_IN_PROGRESS
+        assert states()['dependent'] == MissionStepState.STATE_WAITING_FOR_PREDECESSORS
+        assert h.holding('T2') and 'T3' not in h.tasks
+    finally:
+        release.set()
+    assert wait_for(lambda: states()['active'] == MissionStepState.STATE_CANCELLED)
+    assert states()['dependent'] == MissionStepState.STATE_BLOCKED
+    assert 'TC1' not in h.tasks
+    assert wait_for(lambda: h.holding('T3'))
+    assert h.tasks['T3'].step_id == 'reuse'
+    assert list(h.tasks['T3'].assigned_robot_ids) == ['robot_1']
+    h.outcome('T2')
+    assert wait_for(lambda: states()['independent'] == MissionStepState.STATE_COMPLETED)
+    response = wire_update(h, update, 'after-score', 2, [
+        {'operation': 'CANCEL', 'step_id': 'independent'},
+    ])
+    assert not response.accepted and response.revision == 2
+    assert states()['independent'] == MissionStepState.STATE_COMPLETED
+    h.outcome('T3')
+    h.wait_state(MissionExecutionState.STATE_FAILED)
+    h.wait_released()
+    h.phase = CompetitionState.PHASE_FINISHED
+    h.phase_sequence += 1
+    h._publish_phase()
+    assert wait_for(lambda: h.coordinator.phase.phase == CompetitionState.PHASE_FINISHED)
+    exporter = h.control.create_client(Trigger, '/edge/export_rescue_results')
+    assert exporter.wait_for_service(timeout_sec=5)
+    future = exporter.call_async(Trigger.Request())
+    assert wait_for(future.done, timeout=5)
+    report = future.result()
+    assert report.success, report.message
+    with (Path(report.message) / 'rescue_results.csv').open() as stream:
+        rows = {r['step_id']: r['status'] for r in csv.DictReader(stream)}
+    assert rows == {'active': 'cancelled', 'pending': 'cancelled', 'dependent': 'blocked',
+                    'independent': 'completed', 'reuse': 'completed'}
 
 
 def test_stage3_export_retains_earlier_missions_blocked_steps(mission_harness):
