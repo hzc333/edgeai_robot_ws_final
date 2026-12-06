@@ -137,9 +137,9 @@ class ModelConfig:
     # Stage 3, prompt stage3_prompt_version, checked updates to /edge/submit_rescue_update.
     output: str = 'mission_plan'
     stage3_prompt_version: str = 'en-s3-v3'
-    # Agreed with Ye, not in his coordinator yet: send excluded_robot_ids / CANCEL steps.
-    stage3_excluded_robots: bool = False
-    stage3_cancel: bool = False
+    # Send excluded_robot_ids / CANCEL steps (Ye's 1bdad3e); off refuses such instructions.
+    stage3_excluded_robots: bool = True
+    stage3_cancel: bool = True
 
     def stage3_options(self) -> stage3.Options:
         return stage3.Options(excluded_robots=self.stage3_excluded_robots,
@@ -215,8 +215,8 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
             cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'),
             output=str(data.get('output', 'mission_plan')),
             stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v3')),
-            stage3_excluded_robots=_flag(data.get('stage3_excluded_robots', False)),
-            stage3_cancel=_flag(data.get('stage3_cancel', False)))
+            stage3_excluded_robots=_flag(data.get('stage3_excluded_robots', True)),
+            stage3_cancel=_flag(data.get('stage3_cancel', True)))
     except (KeyError, TypeError, ValueError) as err:
         raise ModelConfigError(f'{path}: {err!r}') from err
     if config.mode not in MODES:

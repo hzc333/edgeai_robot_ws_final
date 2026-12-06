@@ -64,17 +64,20 @@ def task(target=None, location=None, cancel=False, count=0, robots=(), avoid=(),
             'after': list(after)}
 
 
+OFF = S.Options(excluded_robots=False, cancel=False)
+
+
 def build(*tasks, priority=(), ctx=None, names=None, options=S.Options()):
     meaning = {'ok': True, 'tasks': list(tasks), 'priority': list(priority)}
     jsonschema.validate(meaning, S.output_schema())
     built = S.build_update(meaning, ctx or context(), names, BOUNDS, options)
-    if built.ok and options == S.Options():
+    if built.ok:
         parse_update(json.dumps(built.update))
     return built
 
 
 def steps(built):
-    return {s['target_id']: s for s in built.update['steps']}
+    return {s.get('target_id', s['step_id']): s for s in built.update['steps']}
 
 
 def test_prompt_examples_fit_the_schema():
@@ -175,11 +178,12 @@ def test_virtual_ids_continue_and_a_later_target_may_refer_to_an_earlier_one():
     ([task('C1', count=3)], 'robot_count_unsupported', 13),
     ([task('C1', count=5)], 'too_many_robots', 13),
     ([task('S2', robots=['robot_1', 'robot_2', 'robot_4'])], 'robot_count_unsupported', 13),
-    ([task('C1', count=2, avoid=['robot_4'])], 'unsupported', 13),
-    ([task('S2', cancel=True)], 'unsupported', 13),
+    ([task('C1', count=2, robots=['robot_4'], avoid=['robot_4'])], 'robot_conflict', 13),
+    ([task('S3', cancel=True)], 'nothing_to_cancel', 13),
+    ([task('C1', hold=True)], 'hold', 13),
 ], ids=['unknown target', 'unknown reference', 'unknown release source', 'unknown robot',
         'outside the map', 'three robots', 'five robots', 'three named robots',
-        'excluded robot', 'cancel'])
+        'named and excluded', 'nothing to cancel', 'hold'])
 def test_each_check_refuses_with_its_code_and_names_the_check(tasks, category, code):
     built = build(*tasks)
     assert not built.ok and category in built.categories
@@ -188,7 +192,7 @@ def test_each_check_refuses_with_its_code_and_names_the_check(tasks, category, c
 
 
 def test_excluded_robots_and_cancellations_are_kept_as_read():
-    built = build(task('C1', count=2, avoid=['robot_4']), task('S2', cancel=True))
+    built = build(task('C1', count=2, avoid=['robot_4']), task('S2', cancel=True), options=OFF)
     assert built.excluded_robots == {'C1': ['robot_4']} and built.cancel_targets == ['S2']
 
 
@@ -238,29 +242,29 @@ def test_a_malformed_alias_file_is_an_error(tmp_path):
 
 
 def test_excluded_robots_behind_their_switch():
-    on = S.Options(excluded_robots=True)
-    built = build(task('C1', count=2, avoid=['robot_4']), options=on)
+    built = build(task('C1', count=2, avoid=['robot_4']))
     assert built.ok and steps(built)['C1']['excluded_robot_ids'] == ['robot_4']
-    clash = build(task('C1', count=2, robots=['robot_4'], avoid=['robot_4']), options=on)
-    assert clash.categories == ['robot_conflict']
-    assert build(task('C1', count=2, avoid=['robot_4'])).categories == ['unsupported']
+    named = build(task('C1', count=2, avoid=['Dopey']), names={'Dopey': 'robot_2'})
+    assert steps(named)['C1']['excluded_robot_ids'] == ['robot_2'], 'aliases become ids'
+    off = build(task('C1', count=2, avoid=['robot_4']), options=OFF)
+    assert off.categories == ['unsupported'] and off.issues[0].detail.startswith('接口不支持')
     assert 'excluded_robot_ids' not in steps(build(task('C1', count=2)))['C1']
 
 
 def test_cancel_behind_its_switch():
-    on = S.Options(cancel=True)
-    built = build(task('S2', cancel=True), options=on)
-    assert built.ok and built.update['steps'] == [
-        {'operation': 'CANCEL', 'step_id': 'rescue-S2', 'target_id': 'S2'}]
-    assert build(task('S3', cancel=True), options=on).categories == ['nothing_to_cancel']
-    assert build(task('S2', cancel=True)).categories == ['unsupported']
+    built = build(task('S2', cancel=True), task('S3', robots=['robot_1'], avoid=['robot_4']))
+    assert built.ok and built.update['steps'][0] == {'operation': 'CANCEL',
+                                                     'step_id': 'rescue-S2'}
+    assert built.update['steps'][1]['excluded_robot_ids'] == ['robot_4']
+    assert build(task('S3', cancel=True)).categories == ['nothing_to_cancel']
+    assert build(task('S2', cancel=True), options=OFF).categories == ['unsupported']
     plan = S.Plan(steps={'rescue-S2': {'target_id': 'S2', 'robot_count': 1}})
     plan.accept(built.update, 'mission-a', 3)
     assert 'rescue-S2' not in plan.steps and plan.revision == 3
 
 
 def test_a_hold_is_refused_and_never_a_cancel():
-    for options in (S.Options(), S.Options(cancel=True)):
+    for options in (S.Options(), OFF):
         built = build(task('C1', hold=True), options=options)
         assert built.categories == ['hold'] and not built.cancel_targets
         assert not built.update['steps']
@@ -321,9 +325,9 @@ def test_config_keeps_the_task2b_output_by_default(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
     assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v3')
-    assert config.stage3_options() == S.Options(excluded_robots=False, cancel=False)
-    monkeypatch.setenv('EDGEAI_S3_CANCEL', 'true')
-    assert M.load_config().stage3_options().cancel
+    assert config.stage3_options() == S.Options(excluded_robots=True, cancel=True)
+    monkeypatch.setenv('EDGEAI_S3_CANCEL', 'false')
+    assert not M.load_config().stage3_options().cancel
     monkeypatch.setenv('EDGEAI_OUTPUT', 'rescue_update')
     assert M.load_config().output == 'rescue_update'
     with pytest.raises(M.ModelConfigError):

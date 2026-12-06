@@ -232,7 +232,7 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 
 **车名**：系统内部只用 `robot_1`…`robot_4`。别名（例：Grumpy → robot_1）读仓库配置目录下的 `real_robot/robot_aliases.yaml`（`EDGEAI_CONFIG_DIR`，或节点参数 `config_dir`），文件不存在就当没有别名。大小写不同只在指向唯一一台车时算同一个名字，否则报歧义。
 
-**两个开关**（`config/model.yaml`，默认关）：Ye 12/06 同意在步骤里加 `excluded_robot_ids`（排除车）和 operation `CANCEL`（按 step_id 取消），他那边还没实现。`stage3_excluded_robots`、`stage3_cancel` 关着时，这两类指令拒绝，原因写「接口不支持」；打开后才发这两样。
+**两个开关**（`config/model.yaml`，默认开）：Ye 在共享分支 `feature/stage3-assignment-constraints`（1bdad3e）实现了步骤里的 `excluded_robot_ids`（排除车，系统 ID）和 `{"operation": "CANCEL", "step_id": ...}`（取消，只带这两项）。`stage3_excluded_robots`、`stage3_cancel` 打开时发这两样；关掉时这两类指令拒绝，原因写「接口不支持」。要取消的目标在计划里没有未完成步骤时拒绝。
 
 **计划的记忆**：节点记住 `mission_id`（第一条用新 ID，或沿用正在执行的计划）、上次服务返回的 `revision`（下次的 `base_revision`；被拒时取回复里的当前版本）和自己提交过的完整步骤定义（`MODIFY` 要用）。`update_id` 是这条指令的 ID。`run_id`、`map_id`、`map_revision`、`target_revision` 取 `/competition/state`。
 

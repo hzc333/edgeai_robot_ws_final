@@ -34,11 +34,11 @@ robots (id, status, position) and writes only what the instruction means::
             "robots_required": int, "robots": [name], "avoid_robots": [name],
             "take_from": [id], "after": [n or id]}
 
-Ye agreed (12/06) to add ``excluded_robot_ids`` to a step and an operation ``CANCEL`` by
-step_id; neither is in his coordinator yet, so both sit behind ``Options`` switches that are
-off by default, and an instruction that needs them is refused ("接口不支持") while they are
-off. A hold or postponement ("don't rescue C1 yet") is never a cancel: its meaning is not
-defined yet and it is refused.
+Ye's coordinator (shared branch feature/stage3-assignment-constraints, 1bdad3e) takes
+``excluded_robot_ids`` on ADD and MODIFY and ``{"operation": "CANCEL", "step_id"}``. Both
+sit behind ``Options`` switches, on by default; with a switch off an instruction that needs
+it is refused ("接口不支持"). A hold or postponement ("don't rescue C1 yet") is never a
+cancel: its meaning is not defined yet and it is refused.
 
 ``build_update`` does the rest: virtual target ids V1, V2, ...; map coordinates of relative
 positions (the caller's job in Ye's interface; east=+x, north=+y is an ASSUMPTION until the
@@ -70,7 +70,7 @@ TARGET_ID, POSITION = 'target_id', 'position'
 OPERATION, STEP_ID, ROBOT_COUNT, PRIORITY = 'operation', 'step_id', 'robot_count', 'priority'
 PREDECESSORS, REQUIRED, RELEASE = 'predecessor_step_ids', 'required_robot_ids', 'release_step_ids'
 ADD, MODIFY = 'ADD', 'MODIFY'
-# Agreed with Ye on 12/06, not implemented on his side yet (switches in Options, off).
+# Ye's 1bdad3e (switches in Options, on by default).
 EXCLUDED, CANCEL = 'excluded_robot_ids', 'CANCEL'
 # The coordinator takes one or two robots per step and refuses three or more.
 ROBOT_COUNTS = (1, 2)
@@ -150,10 +150,10 @@ def check_issue(category: str, detail: str, target_id: str = '') -> Issue:
 
 @dataclass(frozen=True)
 class Options:
-    """Interface parts agreed with Ye but not in his coordinator yet; off by default."""
+    """Interface parts that can be switched off (both in Ye's 1bdad3e); on by default."""
 
-    excluded_robots: bool = False
-    cancel: bool = False
+    excluded_robots: bool = True
+    cancel: bool = True
 
 
 @dataclass
@@ -419,7 +419,8 @@ def build_update(meaning: Mapping[str, Any], context: Context,
             elif tid in new or context.step_of(tid) is None:
                 b.fail('nothing_to_cancel', tid, tid)
             else:
-                steps.append({OPERATION: CANCEL, STEP_ID: context.step_of(tid), TARGET_ID: tid})
+                # Ye's CANCEL carries only operation and step_id.
+                steps.append({OPERATION: CANCEL, STEP_ID: context.step_of(tid)})
             continue
         sid = step_ids[tid]
         old = context.steps.get(sid)
