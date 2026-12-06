@@ -65,6 +65,7 @@ import urllib.request
 
 import yaml
 
+from . import stage3
 from .converter import ConversionError, convert, INTERMEDIATE_CODES, PolicyRefusal
 from .converter import offered_targets, semantic_problem
 from .interpreter import (CODE_INSTRUCTION_AMBIGUOUS, CODE_OUTPUT_UNSTRUCTURED, interpret,
@@ -77,6 +78,7 @@ CODE_MODEL_UNAVAILABLE = 10
 CODE_MODEL_TIMEOUT = 11
 
 MODES = ('rule', 'model', 'stacked', 'model_veto')
+OUTPUTS = ('mission_plan', 'rescue_update')
 # Modes where every instruction goes to the model first (card 10a).
 MODEL_FIRST = ('model', 'model_veto')
 ALLOWED_HOSTS = ('127.0.0.1', 'localhost')
@@ -131,6 +133,10 @@ class ModelConfig:
     max_tokens: int
     prompt_version: str
     cache_prompt: bool = True
+    # mission_plan: the Task 2B path (validator node, /edge/mission_plan). rescue_update:
+    # Stage 3, prompt stage3_prompt_version, checked updates to /edge/submit_rescue_update.
+    output: str = 'mission_plan'
+    stage3_prompt_version: str = 'en-s3-v1'
 
     @property
     def spec(self) -> ModelSpec:
@@ -164,7 +170,8 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
     Environment variables override the file so the same code runs on a laptop
     CPU and on a GPU node: ``EDGEAI_MODEL_MODE``, ``EDGEAI_MODEL``,
     ``EDGEAI_MODEL_DIR``, ``EDGEAI_LLAMA_SERVER``, ``EDGEAI_N_GPU_LAYERS``,
-    ``EDGEAI_MODEL_THREADS``, ``EDGEAI_CACHE_PROMPT``, ``EDGEAI_PROMPT_VERSION``.
+    ``EDGEAI_MODEL_THREADS``, ``EDGEAI_CACHE_PROMPT``, ``EDGEAI_PROMPT_VERSION``,
+    ``EDGEAI_OUTPUT``, ``EDGEAI_PROMPT_VERSION_S3``.
     Keyword ``overrides`` win over both.
     """
     path = Path(path) if path is not None else default_config_path()
@@ -174,7 +181,8 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
     env = {'mode': 'EDGEAI_MODEL_MODE', 'model': 'EDGEAI_MODEL', 'model_dir': 'EDGEAI_MODEL_DIR',
            'llama_server': 'EDGEAI_LLAMA_SERVER', 'n_gpu_layers': 'EDGEAI_N_GPU_LAYERS',
            'threads': 'EDGEAI_MODEL_THREADS', 'cache_prompt': 'EDGEAI_CACHE_PROMPT',
-           'prompt_version': 'EDGEAI_PROMPT_VERSION'}
+           'prompt_version': 'EDGEAI_PROMPT_VERSION', 'output': 'EDGEAI_OUTPUT',
+           'stage3_prompt_version': 'EDGEAI_PROMPT_VERSION_S3'}
     for key, var in env.items():
         if os.environ.get(var):
             data[key] = os.environ[var]
@@ -190,11 +198,15 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
             threads=int(data['threads']), context=int(data['context']),
             timeout_s=float(data['timeout_s']), seed=int(data['seed']),
             max_tokens=int(data['max_tokens']), prompt_version=str(data['prompt_version']),
-            cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'))
+            cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'),
+            output=str(data.get('output', 'mission_plan')),
+            stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v1')))
     except (KeyError, TypeError, ValueError) as err:
         raise ModelConfigError(f'{path}: {err!r}') from err
     if config.mode not in MODES:
         raise ModelConfigError(f'mode={config.mode!r} is not one of {MODES}')
+    if config.output not in OUTPUTS:
+        raise ModelConfigError(f'output={config.output!r} is not one of {OUTPUTS}')
     if config.model not in config.models:
         raise ModelConfigError(f'model={config.model!r} is not one of {sorted(config.models)}')
     if any(len(s.files) != len(s.sha256) for s in config.models.values()):
@@ -329,25 +341,16 @@ class ModelInterpreter:
         return InterpretationResult(ok=False, issues=issues,
                                     notes=result.notes + ['规则检查：否决'])
 
-    def _model(self, instruction: str, registry: Mapping[str, str],
-               policy: Policy) -> InterpretationResult:
-        cfg = self.config
-        self.trace.path = 'model'
-        notes = [f'路径：模型 {cfg.spec.name}（提示词 {cfg.prompt_version}，{cfg.backend()}）']
-        targets = offered_targets(instruction, registry)
-        payload = {
-            'messages': [
-                {'role': 'system', 'content': load_prompt(cfg.prompt_version, policy)},
-                {'role': 'user', 'content': json.dumps(
-                    {'targets': {t: registry.get(t, 'unknown') for t in targets},
-                     'instruction': instruction}, ensure_ascii=False)}],
-            'temperature': 0, 'seed': cfg.seed, 'max_tokens': cfg.max_tokens,
-            'cache_prompt': cfg.cache_prompt,
-            'response_format': {'type': 'json_schema', 'json_schema': {
-                'name': 'mission', 'strict': True, 'schema': output_schema(targets)}}}
+    def _ask(self, payload: dict, notes: list[str]) -> dict | InterpretationResult:
+        """
+        Send one request; return the accepted JSON object, or a failure for the caller.
+
+        The raw text, time and token count go into ``self.trace``. A declined answer
+        ({"ok": false, "code": 12 or 13}) is returned as a failure with that code.
+        """
         begin = time.perf_counter()
         try:
-            reply = self.transport(payload, cfg.timeout_s)
+            reply = self.transport(payload, self.config.timeout_s)
             choice = reply['choices'][0]
             self.trace.raw = choice['message']['content'] or ''
             self.trace.completion_tokens = int(reply.get('usage', {}).get('completion_tokens', 0))
@@ -372,6 +375,56 @@ class ModelInterpreter:
                 if code not in INTERMEDIATE_CODES or set(value) != {'ok', 'code'}:
                     raise ConversionError('a declined answer needs only ok and code 12 or 13')
                 return _fail(code, '模型判断这条指令解释不了', notes)
+        except (ValueError, ConversionError) as err:
+            return _fail(CODE_OUTPUT_UNSTRUCTURED, f'模型输出不成结构：{err}', notes)
+        return value
+
+    def interpret_update(self, instruction: str, context: stage3.Context) -> stage3.UpdateResult:
+        """
+        Stage 3: ask the model what the instruction changes in the running mission.
+
+        Every instruction goes to the model (prompt ``stage3_prompt_version``); the rule does
+        not answer or veto here, because it knows neither the Stage 3 target ids (S1, C1, V1)
+        nor robot names and coordinates. The result holds the model's reading
+        (``meaning``); ``stage3.build_update`` turns it into update_json and checks it.
+        """
+        cfg = self.config
+        self.trace = Trace(path='model')
+        notes = [f'路径：模型 {cfg.spec.name}（提示词 {cfg.stage3_prompt_version}，{cfg.backend()}）']
+        payload = {
+            'messages': [
+                {'role': 'system', 'content': _share_file(
+                    'prompts', f'{cfg.stage3_prompt_version}.txt').read_text(encoding='utf-8')},
+                {'role': 'user', 'content': context.message(instruction)}],
+            'temperature': 0, 'seed': cfg.seed, 'max_tokens': cfg.max_tokens,
+            'cache_prompt': cfg.cache_prompt,
+            'response_format': {'type': 'json_schema', 'json_schema': {
+                'name': 'rescue_update', 'strict': True, 'schema': stage3.output_schema()}}}
+        value = self._ask(payload, notes)
+        if isinstance(value, InterpretationResult):
+            return stage3.UpdateResult(ok=False, issues=value.issues, notes=value.notes)
+        return stage3.UpdateResult(ok=True, meaning=value, notes=notes)
+
+    def _model(self, instruction: str, registry: Mapping[str, str],
+               policy: Policy) -> InterpretationResult:
+        cfg = self.config
+        self.trace.path = 'model'
+        notes = [f'路径：模型 {cfg.spec.name}（提示词 {cfg.prompt_version}，{cfg.backend()}）']
+        targets = offered_targets(instruction, registry)
+        payload = {
+            'messages': [
+                {'role': 'system', 'content': load_prompt(cfg.prompt_version, policy)},
+                {'role': 'user', 'content': json.dumps(
+                    {'targets': {t: registry.get(t, 'unknown') for t in targets},
+                     'instruction': instruction}, ensure_ascii=False)}],
+            'temperature': 0, 'seed': cfg.seed, 'max_tokens': cfg.max_tokens,
+            'cache_prompt': cfg.cache_prompt,
+            'response_format': {'type': 'json_schema', 'json_schema': {
+                'name': 'mission', 'strict': True, 'schema': output_schema(targets)}}}
+        value = self._ask(payload, notes)
+        if isinstance(value, InterpretationResult):
+            return value
+        try:
             steps, policy_notes = convert(value, instruction, policy)
         except PolicyRefusal as err:
             return _fail(CODE_INSTRUCTION_AMBIGUOUS, str(err), notes)

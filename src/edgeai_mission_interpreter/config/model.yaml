@@ -62,3 +62,10 @@ prompt_version: en-v5
 
 # 让 llama-server 复用上一条的提示词前缀，省时间。关掉用于检查结果是否可复现。
 cache_prompt: true
+
+# 卡 10b：mission_plan 走 Task 2B 的老路（验证器节点、/edge/mission_plan）；rescue_update 走
+# Stage 3：提示词 stage3_prompt_version，检查通过的更新交 Ye 的 /edge/submit_rescue_update
+# （docs/stage3_rescue_integration.md）。默认仍是老路。环境变量 EDGEAI_OUTPUT、
+# EDGEAI_PROMPT_VERSION_S3 可覆盖。
+output: mission_plan
+stage3_prompt_version: en-s3-v1
