@@ -18,7 +18,7 @@ Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`Missi
 | `config/model.yaml` | 模型层配置：模式、模型、权重路径、GPU 层数、线程、超时 |
 | `prompts/en-v*.txt` | 英文提示词，带版本号；默认 `en-v5`（卡 05d），`en-v5b` 是它的上一稿，留给 7B 比较 |
 | `edgeai_mission_interpreter/stage3.py` | Stage 3（卡 10b）：给模型看的目标、步骤和机器人，输出约束，模型读出的意思 → Ye 的 update_json，调服务前的检查，计划的记忆 |
-| `prompts/en-s3-v*.txt` | Stage 3 英文提示词；默认 `en-s3-v4`（v2 加「暂缓」标记，v3、v4 是在开发集上改的两轮） |
+| `prompts/en-s3-v*.txt` | Stage 3 英文提示词；默认 `en-s3-v5`（v2 加「暂缓」，v3、v4 是在开发集上改的两轮，v5 加「加派几台」） |
 | `scripts/predict_stage3.py` | 用模型和调用前检查跑一份 Stage 3 用例文件（卡 08g 格式，开发评测用） |
 | `test/test_stage3.py` | 坐标换算、每条检查、车名别名、两个开关、暂缓、MODIFY 的完整定义、revision 和步骤的记忆；开关关着时每份 update_json 都过 Ye 的 `parse_update` |
 | `scripts/predict_frozen.sh` | 冻结入口：启动本机 CPU 服务，调用 `predict_cases.py` 和验证器，输出一份 JSONL |
@@ -224,11 +224,11 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 决赛规则书的 Stage 3 会追加指令：给已有目标加派或改派机器人，按坐标或相对已知目标新建目标，修改进行中的任务。更新交 Ye 的 `/edge/submit_rescue_update`（`SubmitRescueUpdate.srv`，说明见仓库 `docs/stage3_rescue_integration.md`）。`config/model.yaml` 的 `output` 选路：
 
 - `mission_plan`（默认）：Task 2B 的老路，计划交验证器节点，发 `/edge/mission_plan`。
-- `rescue_update`：每条指令交模型（提示词 `stage3_prompt_version`，默认 `en-s3-v4`），读出的意思由 `stage3.build_update` 转成 update_json version 1，检查通过后调 Ye 的服务；intake 照旧发。规则在这条路上不答也不否决：它不认识 S1、C1、V1 这类编号，还把坐标和机器人名当成禁止内容。
+- `rescue_update`：每条指令交模型（提示词 `stage3_prompt_version`，默认 `en-s3-v5`），读出的意思由 `stage3.build_update` 转成 update_json version 1，检查通过后调 Ye 的服务；intake 照旧发。规则在这条路上不答也不否决：它不认识 S1、C1、V1 这类编号，还把坐标和机器人名当成禁止内容。
 
 **分工**：模型只写意思（哪个目标或新目标的位置、几台、点名的车、排除的车、从哪个目标调走、先后、优先级）。代码分配 V1、V2…，把相对位置换成 map 坐标（接口规定由调用侧换算），没有未完成步骤的目标写 `ADD`，有的写 `MODIFY` 并带完整的新定义，再填 `release_step_ids` 和 `predecessor_step_ids`。
 
-**调用前的检查**（只用现有问题码）：目标不在冻结清单和本计划的虚拟目标里（102）；车不存在或名字有歧义（13）；坐标出地图（13）；车数不是 1 或 2（13，接口不收 3 台及以上；超过场上 4 台另报「人数超过场上的车」）；同一虚拟目标的各步骤车数不同（13）；同一台车既点名又排除（13）；暂缓或暂停（13，语义还没定义，不当成取消）。13 的 detail 以检查名开头。
+**调用前的检查**（只用现有问题码）：目标不在冻结清单和本计划的虚拟目标里（102）；车不存在或名字有歧义（13）；坐标出地图（13）；车数超过上限（13，「人数超过上限」，上限是配置 `stage3_max_robots`，默认 4；「加派一台」由代码按步骤现有人数或目标类型加 1）；同一虚拟目标的各步骤车数不同（13）；同一台车既点名又排除（13）；暂缓或暂停（13，语义还没定义，不当成取消）。13 的 detail 以检查名开头。
 
 **车名**：系统内部只用 `robot_1`…`robot_4`。别名（例：Grumpy → robot_1）读仓库配置目录下的 `real_robot/robot_aliases.yaml`（`EDGEAI_CONFIG_DIR`，或节点参数 `config_dir`），文件不存在就当没有别名。大小写不同只在指向唯一一台车时算同一个名字，否则报歧义。
 

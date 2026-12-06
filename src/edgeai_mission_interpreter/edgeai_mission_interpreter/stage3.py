@@ -72,10 +72,6 @@ PREDECESSORS, REQUIRED, RELEASE = 'predecessor_step_ids', 'required_robot_ids', 
 ADD, MODIFY = 'ADD', 'MODIFY'
 # Ye's 1bdad3e (switches in Options, on by default).
 EXCLUDED, CANCEL = 'excluded_robot_ids', 'CANCEL'
-# The coordinator takes one or two robots per step and refuses three or more.
-ROBOT_COUNTS = (1, 2)
-# Robots on the field (rulebook: four).
-MAX_ROBOTS = 4
 TYPE_COUNTS = {'normal': 1, 'cooperative': 2}
 STEP_PREFIX = 'rescue-'
 VIRTUAL_PREFIX = 'V'
@@ -101,8 +97,7 @@ CHECKS = {
     'nothing_to_cancel': (CODE_INSTRUCTION_AMBIGUOUS, '要取消的目标没有未完成的步骤'),
     'hold': (CODE_INSTRUCTION_AMBIGUOUS, '暂缓或暂停（语义还没定义）'),
     'out_of_map': (CODE_INSTRUCTION_AMBIGUOUS, '超出地图'),
-    'robot_count_unsupported': (CODE_INSTRUCTION_AMBIGUOUS, '人数不支持（接口只收 1 或 2 台）'),
-    'too_many_robots': (CODE_INSTRUCTION_AMBIGUOUS, '人数超过场上的车'),
+    'too_many_robots': (CODE_INSTRUCTION_AMBIGUOUS, '人数超过上限'),
     'robot_count_mismatch': (CODE_INSTRUCTION_AMBIGUOUS, '同一虚拟目标的步骤车数不同'),
     'unsupported': (CODE_INSTRUCTION_AMBIGUOUS, '接口不支持'),
 }
@@ -111,7 +106,7 @@ CHECKS = {
 ALIASES_FILE = Path('real_robot') / 'robot_aliases.yaml'
 # --------------------------------------------------------------------------------
 
-PROMPT_VERSION = 'en-s3-v4'
+PROMPT_VERSION = 'en-s3-v5'
 _ID = {'type': 'string', 'pattern': '^[A-Za-z][A-Za-z0-9_-]{0,23}$'}
 _V_NUMBER = re.compile(rf'^{VIRTUAL_PREFIX}(\d+)$')
 DONE = ('completed', 'failed', 'cancelled')
@@ -154,6 +149,8 @@ class Options:
 
     excluded_robots: bool = True
     cancel: bool = True
+    # Most robots one step may ask for (config stage3_max_robots; the field has four).
+    max_robots: int = 4
 
 
 @dataclass
@@ -253,6 +250,7 @@ def output_schema() -> dict:
         'cancel': {'type': 'boolean'},
         'hold': {'type': 'boolean'},
         'robots_required': {'type': 'integer', 'minimum': 0, 'maximum': 9},
+        'robots_added': {'type': 'integer', 'minimum': 0, 'maximum': 9},
         'robots': names, 'avoid_robots': names, 'take_from': names,
         'after': {'type': 'array', 'items': {'anyOf': [
             {'type': 'integer', 'minimum': 1}, _ID]}}}
@@ -261,7 +259,7 @@ def output_schema() -> dict:
         # Either an existing target and no location, or no target and a new target's location.
         return {'type': 'object', 'additionalProperties': False,
                 'required': ['target', 'location', 'cancel', 'hold', 'robots_required',
-                             'robots', 'avoid_robots', 'take_from', 'after'],
+                             'robots_added', 'robots', 'avoid_robots', 'take_from', 'after'],
                 'properties': dict(common, target=target, location=where)}
 
     tasks = {'anyOf': [task(_ID, {'type': 'null'}), task({'type': 'null'}, location)]}
@@ -431,15 +429,15 @@ def build_update(meaning: Mapping[str, Any], context: Context,
         sid = step_ids[tid]
         old = context.steps.get(sid)
         kind = context.targets.get(tid, {}).get('type')
-        count = task['robots_required'] or len(robots) or (
-            old[ROBOT_COUNT] if old else TYPE_COUNTS.get(kind, 1))
+        # "One more robot" adds to what the step has now, or to what the target type needs.
+        base = old[ROBOT_COUNT] if old else TYPE_COUNTS.get(kind, 1)
+        added = task.get('robots_added', 0)
+        count = task['robots_required'] or (base + added if added else len(robots) or base)
         if count < len(robots):
             b.notes.append(f'{tid}：人数 {count} 少于点名的 {len(robots)} 台，按点名的算')
             count = len(robots)
-        if count > MAX_ROBOTS:
-            b.fail('too_many_robots', f'{tid} 要 {count} 台，场上只有 {MAX_ROBOTS} 台', tid)
-        elif count not in ROBOT_COUNTS:
-            b.fail('robot_count_unsupported', f'{tid} 要 {count} 台', tid)
+        if count > options.max_robots:
+            b.fail('too_many_robots', f'{tid} 要 {count} 台，上限 {options.max_robots} 台', tid)
         after = []
         for a in task['after']:
             if isinstance(a, int):

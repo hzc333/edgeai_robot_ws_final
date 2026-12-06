@@ -68,9 +68,12 @@ cache_prompt: true
 # （docs/stage3_rescue_integration.md）。默认仍是老路。环境变量 EDGEAI_OUTPUT、
 # EDGEAI_PROMPT_VERSION_S3 可覆盖。
 output: mission_plan
-stage3_prompt_version: en-s3-v4
+stage3_prompt_version: en-s3-v5
 # 步骤里的 excluded_robot_ids（排除车）和 operation CANCEL（取消），Ye 在共享分支
 # feature/stage3-assignment-constraints（1bdad3e）已实现，默认开。关掉时这两类指令拒绝，原因写
 # 「接口不支持」。环境变量 EDGEAI_S3_EXCLUDED_ROBOTS、EDGEAI_S3_CANCEL 可覆盖。
 stage3_excluded_robots: true
 stage3_cancel: true
+# 一个步骤最多要几台车（场上 4 台）。Ye 同意放开 3 台及以上（12/06，他那边待推），超过上限拒绝，
+# 原因写「人数超过上限」。环境变量 EDGEAI_S3_MAX_ROBOTS 可覆盖。
+stage3_max_robots: 4

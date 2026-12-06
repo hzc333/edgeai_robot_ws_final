@@ -25,7 +25,7 @@ import jsonschema
 import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1]
-PROMPT = PACKAGE / 'prompts' / 'en-s3-v4.txt'
+PROMPT = PACKAGE / 'prompts' / 'en-s3-v5.txt'
 # Ye's parser (read only): what /edge/submit_rescue_update will accept as update_json.
 sys.path.insert(0, str(PACKAGE.parent / 'edgeai_task_coordinator'))
 from edgeai_task_coordinator.stage3 import parse_update  # noqa: E402, I100
@@ -57,9 +57,9 @@ def context(**extra_targets):
 
 
 def task(target=None, location=None, cancel=False, count=0, robots=(), avoid=(), take_from=(),
-         after=(), hold=False):
+         after=(), hold=False, added=0):
     return {'target': target, 'location': location, 'cancel': cancel, 'hold': hold,
-            'robots_required': count,
+            'robots_required': count, 'robots_added': added,
             'robots': list(robots), 'avoid_robots': list(avoid), 'take_from': list(take_from),
             'after': list(after)}
 
@@ -175,14 +175,13 @@ def test_virtual_ids_continue_and_a_later_target_may_refer_to_an_earlier_one():
     ([task('S2', take_from=['S9'])], 'unknown_target', 102),
     ([task('S2', robots=['Bashful'])], 'unknown_robot', 13),
     ([task(location={'ref': 'S1', 'direction': 'north', 'distance_m': 2.0})], 'out_of_map', 13),
-    ([task('C1', count=3)], 'robot_count_unsupported', 13),
     ([task('C1', count=5)], 'too_many_robots', 13),
-    ([task('S2', robots=['robot_1', 'robot_2', 'robot_4'])], 'robot_count_unsupported', 13),
+    ([task('C1', added=4)], 'too_many_robots', 13),
     ([task('C1', count=2, robots=['robot_4'], avoid=['robot_4'])], 'robot_conflict', 13),
     ([task('S3', cancel=True)], 'nothing_to_cancel', 13),
     ([task('C1', hold=True)], 'hold', 13),
 ], ids=['unknown target', 'unknown reference', 'unknown release source', 'unknown robot',
-        'outside the map', 'three robots', 'five robots', 'three named robots',
+        'outside the map', 'five robots', 'four more robots',
         'named and excluded', 'nothing to cancel', 'hold'])
 def test_each_check_refuses_with_its_code_and_names_the_check(tasks, category, code):
     built = build(*tasks)
@@ -263,6 +262,19 @@ def test_cancel_behind_its_switch():
     assert 'rescue-S2' not in plan.steps and plan.revision == 3
 
 
+def test_one_more_robot_adds_to_the_step_or_to_the_target_type():
+    assert steps(build(task('C1', added=1)))['C1']['robot_count'] == 2, 'C1 runs with one'
+    ctx = context()
+    del ctx.steps['rescue-C1']
+    assert steps(build(task('C1', added=1), ctx=ctx))['C1']['robot_count'] == 3, \
+        'a cooperative target needs two, one more is three'
+    assert steps(build(task('S1', added=1, robots=['robot_2'])))['S1']['robot_count'] == 2
+    three = build(task('S2', robots=['robot_1', 'robot_2', 'robot_4']))
+    assert three.ok and steps(three)['S2']['robot_count'] == 3
+    capped = build(task('S2', count=3), options=S.Options(max_robots=2))
+    assert capped.categories == ['too_many_robots'] and '上限 2' in capped.issues[0].detail
+
+
 def test_a_target_a_robot_is_taken_from_is_never_cancelled():
     built = build(task('S1', robots=['robot_2'], take_from=['S2']), task('S2', cancel=True))
     assert built.ok and [s['operation'] for s in built.update['steps']] == ['MODIFY']
@@ -330,8 +342,10 @@ def test_config_keeps_the_task2b_output_by_default(monkeypatch):
     for var in ('EDGEAI_OUTPUT', 'EDGEAI_PROMPT_VERSION_S3'):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
-    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v4')
-    assert config.stage3_options() == S.Options(excluded_robots=True, cancel=True)
+    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v5')
+    assert config.stage3_options() == S.Options(excluded_robots=True, cancel=True, max_robots=4)
+    monkeypatch.setenv('EDGEAI_S3_MAX_ROBOTS', '2')
+    assert M.load_config().stage3_options().max_robots == 2
     monkeypatch.setenv('EDGEAI_S3_CANCEL', 'false')
     assert not M.load_config().stage3_options().cancel
     monkeypatch.setenv('EDGEAI_OUTPUT', 'rescue_update')

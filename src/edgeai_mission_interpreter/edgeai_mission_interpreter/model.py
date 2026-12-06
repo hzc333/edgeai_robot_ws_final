@@ -136,14 +136,15 @@ class ModelConfig:
     # mission_plan: the Task 2B path (validator node, /edge/mission_plan). rescue_update:
     # Stage 3, prompt stage3_prompt_version, checked updates to /edge/submit_rescue_update.
     output: str = 'mission_plan'
-    stage3_prompt_version: str = 'en-s3-v4'
+    stage3_prompt_version: str = 'en-s3-v5'
     # Send excluded_robot_ids / CANCEL steps (Ye's 1bdad3e); off refuses such instructions.
     stage3_excluded_robots: bool = True
     stage3_cancel: bool = True
+    stage3_max_robots: int = 4
 
     def stage3_options(self) -> stage3.Options:
         return stage3.Options(excluded_robots=self.stage3_excluded_robots,
-                              cancel=self.stage3_cancel)
+                              cancel=self.stage3_cancel, max_robots=self.stage3_max_robots)
 
     @property
     def spec(self) -> ModelSpec:
@@ -183,7 +184,7 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
     ``EDGEAI_MODEL_DIR``, ``EDGEAI_LLAMA_SERVER``, ``EDGEAI_N_GPU_LAYERS``,
     ``EDGEAI_MODEL_THREADS``, ``EDGEAI_CACHE_PROMPT``, ``EDGEAI_PROMPT_VERSION``,
     ``EDGEAI_OUTPUT``, ``EDGEAI_PROMPT_VERSION_S3``, ``EDGEAI_S3_EXCLUDED_ROBOTS``,
-    ``EDGEAI_S3_CANCEL``.
+    ``EDGEAI_S3_CANCEL``, ``EDGEAI_S3_MAX_ROBOTS``.
     Keyword ``overrides`` win over both.
     """
     path = Path(path) if path is not None else default_config_path()
@@ -196,7 +197,7 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
            'prompt_version': 'EDGEAI_PROMPT_VERSION', 'output': 'EDGEAI_OUTPUT',
            'stage3_prompt_version': 'EDGEAI_PROMPT_VERSION_S3',
            'stage3_excluded_robots': 'EDGEAI_S3_EXCLUDED_ROBOTS',
-           'stage3_cancel': 'EDGEAI_S3_CANCEL'}
+           'stage3_cancel': 'EDGEAI_S3_CANCEL', 'stage3_max_robots': 'EDGEAI_S3_MAX_ROBOTS'}
     for key, var in env.items():
         if os.environ.get(var):
             data[key] = os.environ[var]
@@ -214,9 +215,10 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
             max_tokens=int(data['max_tokens']), prompt_version=str(data['prompt_version']),
             cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'),
             output=str(data.get('output', 'mission_plan')),
-            stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v4')),
+            stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v5')),
             stage3_excluded_robots=_flag(data.get('stage3_excluded_robots', True)),
-            stage3_cancel=_flag(data.get('stage3_cancel', True)))
+            stage3_cancel=_flag(data.get('stage3_cancel', True)),
+            stage3_max_robots=int(data.get('stage3_max_robots', 4)))
     except (KeyError, TypeError, ValueError) as err:
         raise ModelConfigError(f'{path}: {err!r}') from err
     if config.mode not in MODES:
