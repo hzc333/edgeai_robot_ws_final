@@ -28,7 +28,9 @@ ros2 launch edgeai_task_coordinator frozen_rescue.launch.py \
 - `ADD` 和 `MODIFY` 必填 `operation`、`step_id`、`target_id`、`robot_count`。可选 `priority`（默认 0）、`predecessor_step_ids`、`required_robot_ids`、`excluded_robot_ids` 和 `release_step_ids`（默认空数组）。`MODIFY` 提交该步骤的完整新定义，目前保持原目标 ID。已完成步骤保存原结果，附加要求使用新步骤。
 - `excluded_robot_ids` 使用配置中的系统 ID。必选与排除重叠、排除后配置的可用名额少于 `robot_count`、ID 未知或重复时拒绝。允许运行的车辆只是暂时忙时，步骤会等待。被排除的车辆也不会为该步骤执行让行。
 - `CANCEL` 只传 `operation` 和 `step_id`。待执行步骤直接取消；执行中步骤先停止动作，确认释放后标为 `CANCELLED`。等待期间可通过 `/edge/rescue/status` 的 `cancelling_steps` 查看进度。依赖步骤标为 `BLOCKED`，独立任务继续，已完成成绩保持原样。未知或已进入终态的步骤会被拒绝。
-- 单车或双车任务分别使用 0.5 m 和 0.7 m 目标中心半径及连续停留判定。3 台及以上的单目标任务会被明确拒绝，等待组织方公布计分规则。
+- `robot_count` 支持 1、2、3。单车和双车继续使用 0.5 m 和 0.7 m 目标中心半径及连续停留判定。三车暂按三台车同时在目标中心 0.7 m 内连续静止至少 10 秒记录结果。协作停留配置高于 10 秒时，采用配置时长。
+- 正在执行的合作目标可以用同一个 `step_id` 提交 `MODIFY`，把 `robot_count` 从 2 改成 3。原先两车均已停稳且与新指令的车辆约束相容时，规划优先保留原泊位，并在接受更新前检查第三个泊位和当前可用车辆的进场条件。没有可用增援车辆或安全布局时，更新返回原因，原任务继续，条件变化后可重新提交。已接受的更新会先回收旧动作再分配，三车共同重新计时。
+- 三车达到暂定条件后，步骤可以放行后续依赖，`rescue_results.csv` 标记为 `provisional`。原始事件 `PROVISIONAL_DWELL_MET` 记录车辆、位姿、半径和停留时长。正式完成事件留给已确认的计分条件。
 
 示例更新在原计划中新增虚拟目标，并将正在执行 `scan-assist` 的 `robot_2` 改派过去。若该车空闲或只需等它释放，省略 `release_step_ids`。
 
@@ -71,7 +73,18 @@ ros2 launch edgeai_task_coordinator frozen_rescue.launch.py \
 }
 ```
 
-每次接受更新后，协调器在 `/edge/virtual_targets`（`TargetArray`）发布当前计划使用的虚拟目标：单车步骤记为普通目标，双车步骤记为协同目标，事件日志据此记录虚拟目标的救援事件。同一虚拟目标的各步骤必须使用相同车辆数。
+例如，为正在执行的 `rescue-c1` 增派一台空闲车时，沿用当前 `mission_id` 和最新版 `base_revision`，使用新的 `update_id`。下面的请求体假设目标在系统里的 ID 为 `TC1`。若原步骤有优先级、依赖或车辆限制，应在完整新定义中一并传入。若该目标已完成救援，新要求通过 `ADD` 和新的 `step_id` 提交，原结果保留。
+
+```json
+{
+  "version": 1,
+  "steps": [
+    {"operation": "MODIFY", "step_id": "rescue-c1", "target_id": "TC1", "robot_count": 3}
+  ]
+}
+```
+
+每次接受更新后，协调器通过 `/edge/virtual_targets`（`TargetArray`）发布当前计划使用的虚拟目标。单车步骤归为普通目标，双车和三车步骤归为协同目标。同一虚拟目标的各步骤应使用一致的目标类型。
 
 协调器重启会中止旧计划并核对未释放的动作，完成记录继续保留。恢复后以新 `mission_id` 提交后续任务，旧计划的更新请求不会自动执行。
 

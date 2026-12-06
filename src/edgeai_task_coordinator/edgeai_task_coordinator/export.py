@@ -21,6 +21,8 @@ import math
 
 from edgeai_robot_interfaces.msg import RobotState
 
+from .stage3 import PROVISIONAL_DWELL_DETAIL
+
 MODES = {getattr(RobotState, name): name[len('MODE_'):].lower()
          for name in dir(RobotState) if name.startswith('MODE_')}
 
@@ -72,10 +74,11 @@ def export_stage(journal, stage, started, targets, robots, mission_state=None):
         if event == 'ASSIGNED':
             assignments.append((elapsed(r), r['mission_id'], r['step_id'], r['target_id'],
                                 r['task_id'], robot_ids))
-        if event in ('ASSIGNED', 'COMPLETED', 'FAILED', 'CANCELLED'):
-            status = 'ongoing' if event == 'ASSIGNED' else event.lower()
+        if event in ('ASSIGNED', 'COMPLETED', 'FAILED', 'CANCELLED', 'PROVISIONAL_DWELL_MET'):
+            status = {'ASSIGNED': 'ongoing', 'PROVISIONAL_DWELL_MET': 'provisional'}.get(
+                event, event.lower())
             results[key] = (status, r['task_id'], robot_ids,
-                            elapsed(r) if status == 'completed' else '')
+                            elapsed(r) if status in ('completed', 'provisional') else '')
     if stage == 2 and mission_state:
         missions[mission_state['mission_id']] = mission_state
     states = ('pending', 'pending', 'ongoing', 'completed', 'failed', 'blocked', 'cancelled')
@@ -85,6 +88,8 @@ def export_stage(journal, stage, started, targets, robots, mission_state=None):
             status = states[step['state']]
             completed = ''
             if status == 'completed':
+                if step['reason']['detail'] == PROVISIONAL_DWELL_DETAIL:
+                    status = 'provisional'
                 completion = step['completed_at']
                 stamp = completion['sec'] + completion['nanosec'] * 1e-9
                 completed = (elapsed({'sim_time': stamp}) if stamp else
