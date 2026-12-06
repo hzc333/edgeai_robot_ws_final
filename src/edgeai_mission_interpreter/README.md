@@ -17,6 +17,11 @@ Task 2B 任务解释器：把一条自然语言指令变成候选步骤（`Missi
 | `edgeai_mission_interpreter/model_server.py` | 启动本机 llama-server：校验权重 sha256，打印用的哪个后端 |
 | `config/model.yaml` | 模型层配置：模式、模型、权重路径、GPU 层数、线程、超时 |
 | `prompts/en-v*.txt` | 英文提示词，带版本号；默认 `en-v5`（卡 05d），`en-v5b` 是它的上一稿，留给 7B 比较 |
+| `edgeai_mission_interpreter/stage3.py` | Stage 3（卡 10b）：给模型看的目标、步骤和机器人，输出约束，模型读出的意思 → Ye 的 update_json，调服务前的检查，计划的记忆 |
+| `prompts/en-s3-v1.txt` | Stage 3 英文提示词 |
+| `config/robot_names.yaml` | 机器人名字到 id 的对照表（例：Grumpy: robot_1），默认空表 |
+| `scripts/predict_stage3.py` | 用模型和调用前检查跑一份 Stage 3 用例文件（卡 08g 格式，开发评测用） |
+| `test/test_stage3.py` | 坐标换算、每条检查、车名对照、MODIFY 的完整定义、revision 和步骤的记忆；每份 update_json 都过 Ye 的 `parse_update` |
 | `scripts/predict_frozen.sh` | 冻结入口：启动本机 CPU 服务，调用 `predict_cases.py` 和验证器，输出一份 JSONL |
 | `test/test_converter.py` | 顺序、并行、汇合、多重依赖、优先级的转换；格式错误一律拒绝；先后词、排除、按类别选目标；目标集合检查 |
 | `test/test_model_layer.py` | 用模型替身测四种接法、10/11/12/13、请求里限定目标编号、配置和权重校验 |
@@ -214,6 +219,23 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 8. **模型服务要单独起**：`tools/task2b/launch_mock.sh` 和正式启动都不会起 `model_server`。默认模式下每条指令都要模型，先起它，且和解释器节点在同一个网络命名空间（两边都只用 127.0.0.1）。没起时每条指令都得到问题码 10。`launch_mock.sh` 只测 ROS 链路，默认用 `rule` 模式，不需要模型；要连模型就先起服务，再设 `EDGEAI_MODEL_MODE=model_veto`。
 9. **预热**：服务刚起来时第一条模型调用要先处理整段提示词。L4 上第一条 1.27 s，先发一条预热请求后第一条 0.81 s（报告 06r）；笔记本 CPU 上第一条实测 56.6 s（报告 05c），离 60 s 超时只差 3 s 多。服务起来后先发一条与比赛无关的指令预热，再开始比赛。
 10. **超时 `timeout_s: 60`**：L4 上最慢一条 4.8 s，足够；笔记本 CPU 上 05b 评测里最慢一条 52.9 s（报告 05b；那次每轮新起服务，最慢的可能就是没预热的第一条，未核实）。换到 CPU 节点时按实测调大，并且一定先预热。
+
+## Stage 3 任务更新（卡 10b）
+
+决赛规则书的 Stage 3 会追加指令：给已有目标加派或改派机器人，按坐标或相对已知目标新建目标，修改进行中的任务。更新交 Ye 的 `/edge/submit_rescue_update`（`SubmitRescueUpdate.srv`，说明见仓库 `docs/stage3_rescue_integration.md`）。`config/model.yaml` 的 `output` 选路：
+
+- `mission_plan`（默认）：Task 2B 的老路，计划交验证器节点，发 `/edge/mission_plan`。
+- `rescue_update`：每条指令交模型（提示词 `stage3_prompt_version`，默认 `en-s3-v1`），读出的意思由 `stage3.build_update` 转成 update_json version 1，检查通过后调 Ye 的服务；intake 照旧发。规则在这条路上不答也不否决：它不认识 S1、C1、V1 这类编号，还把坐标和机器人名当成禁止内容。
+
+**分工**：模型只写意思（哪个目标或新目标的位置、几台、点名的车、排除的车、从哪个目标调走、先后、优先级）。代码分配 V1、V2…，把相对位置换成 map 坐标（接口规定由调用侧换算），没有未完成步骤的目标写 `ADD`，有的写 `MODIFY` 并带完整的新定义，再填 `release_step_ids` 和 `predecessor_step_ids`。
+
+**调用前的检查**（只用现有问题码）：目标不在冻结清单和本计划的虚拟目标里（102）；车不存在（13，名字按 `config/robot_names.yaml` 换成 id）；坐标出地图（13）；车数不是 1 或 2（13，接口不收 3 台及以上）；同一虚拟目标的各步骤车数不同（13）；「不要用某台车」和「取消任务」（13，接口暂不支持）。13 的 detail 以检查名开头。
+
+**计划的记忆**：节点记住 `mission_id`（第一条用新 ID，或沿用正在执行的计划）、上次服务返回的 `revision`（下次的 `base_revision`；被拒时取回复里的当前版本）和自己提交过的完整步骤定义（`MODIFY` 要用）。`update_id` 是这条指令的 ID。`run_id`、`map_id`、`map_revision`、`target_revision` 取 `/competition/state`。
+
+**导出**：`ros2 service call /edge/export_interpreter_records std_srvs/srv/Trigger '{}'` 把 `instructions.json` 和 `llm_outputs.json` 写到参数 `export_dir`（冻结清单在运行目录 `task1/` 下时默认 `<运行目录>/exports/interpreter`）。时间以 Stage 3（`PHASE_TASK2B`）开始为零点，用节点的 ROS 时钟，所以节点要和系统其他部分用同一个 `use_sim_time`。字段是联调格式（`interpreter-draft-1`），组织方公布细则后再对齐。
+
+**假设**：方向换算按 east = +x、north = +y（`stage3.DIRECTIONS`），等组织方确认坐标系。接口的字段名、操作和检查都集中在 `stage3.py` 开头一处。
 
 ## 局限
 
