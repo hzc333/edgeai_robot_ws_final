@@ -55,6 +55,7 @@ _BUSY = re.compile(r'busy with (\S+)', re.I)
 # Failed check -> refuse_reason of the score; the first in this order decides.
 REASONS = (('unknown_target', 'unknown_target'), ('unknown_robot', 'unknown_robot'),
            ('ambiguous_robot', 'unknown_robot'), ('out_of_map', 'out_of_map'),
+           ('too_many_robots', 'too_many_robots'),
            ('robot_count_unsupported', 'robot_count_unsupported'),
            ('robot_conflict', 'contradiction'), ('robot_count_mismatch', 'unsupported'),
            ('nothing_to_cancel', 'unsupported'), ('hold', 'unsupported'),

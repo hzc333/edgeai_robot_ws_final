@@ -74,6 +74,8 @@ ADD, MODIFY = 'ADD', 'MODIFY'
 EXCLUDED, CANCEL = 'excluded_robot_ids', 'CANCEL'
 # The coordinator takes one or two robots per step and refuses three or more.
 ROBOT_COUNTS = (1, 2)
+# Robots on the field (rulebook: four).
+MAX_ROBOTS = 4
 TYPE_COUNTS = {'normal': 1, 'cooperative': 2}
 STEP_PREFIX = 'rescue-'
 VIRTUAL_PREFIX = 'V'
@@ -100,6 +102,7 @@ CHECKS = {
     'hold': (CODE_INSTRUCTION_AMBIGUOUS, '暂缓或暂停（语义还没定义）'),
     'out_of_map': (CODE_INSTRUCTION_AMBIGUOUS, '超出地图'),
     'robot_count_unsupported': (CODE_INSTRUCTION_AMBIGUOUS, '人数不支持（接口只收 1 或 2 台）'),
+    'too_many_robots': (CODE_INSTRUCTION_AMBIGUOUS, '人数超过场上的车'),
     'robot_count_mismatch': (CODE_INSTRUCTION_AMBIGUOUS, '同一虚拟目标的步骤车数不同'),
     'unsupported': (CODE_INSTRUCTION_AMBIGUOUS, '接口不支持'),
 }
@@ -108,7 +111,7 @@ CHECKS = {
 ALIASES_FILE = Path('real_robot') / 'robot_aliases.yaml'
 # --------------------------------------------------------------------------------
 
-PROMPT_VERSION = 'en-s3-v2'
+PROMPT_VERSION = 'en-s3-v3'
 _ID = {'type': 'string', 'pattern': '^[A-Za-z][A-Za-z0-9_-]{0,23}$'}
 _V_NUMBER = re.compile(rf'^{VIRTUAL_PREFIX}(\d+)$')
 DONE = ('completed', 'failed', 'cancelled')
@@ -236,7 +239,6 @@ def output_schema() -> dict:
                                'code': {'enum': list(INTERMEDIATE_CODES)}}}
     number = {'type': 'number', 'minimum': -100, 'maximum': 100}
     location = {'anyOf': [
-        {'type': 'null'},
         {'type': 'object', 'additionalProperties': False, 'required': ['x', 'y'],
          'properties': {'x': number, 'y': number}},
         {'type': 'object', 'additionalProperties': False,
@@ -247,23 +249,27 @@ def output_schema() -> dict:
          'properties': {'between': {'type': 'array', 'minItems': 2, 'maxItems': 2,
                                     'items': _ID}}}]}
     names = {'type': 'array', 'items': _ID}
-    task = {'type': 'object', 'additionalProperties': False,
-            'required': ['target', 'location', 'cancel', 'hold', 'robots_required', 'robots',
-                         'avoid_robots', 'take_from', 'after'],
-            'properties': {
-                'target': {'anyOf': [{'type': 'null'}, _ID]},
-                'location': location,
-                'cancel': {'type': 'boolean'},
-                'hold': {'type': 'boolean'},
-                'robots_required': {'type': 'integer', 'minimum': 0, 'maximum': 9},
-                'robots': names, 'avoid_robots': names, 'take_from': names,
-                'after': {'type': 'array', 'items': {'anyOf': [
-                    {'type': 'integer', 'minimum': 1}, _ID]}}}}
+    common = {
+        'cancel': {'type': 'boolean'},
+        'hold': {'type': 'boolean'},
+        'robots_required': {'type': 'integer', 'minimum': 0, 'maximum': 9},
+        'robots': names, 'avoid_robots': names, 'take_from': names,
+        'after': {'type': 'array', 'items': {'anyOf': [
+            {'type': 'integer', 'minimum': 1}, _ID]}}}
+
+    def task(target, where):
+        # Either an existing target and no location, or no target and a new target's location.
+        return {'type': 'object', 'additionalProperties': False,
+                'required': ['target', 'location', 'cancel', 'hold', 'robots_required',
+                             'robots', 'avoid_robots', 'take_from', 'after'],
+                'properties': dict(common, target=target, location=where)}
+
+    tasks = {'anyOf': [task(_ID, {'type': 'null'}), task({'type': 'null'}, location)]}
     accepted = {'type': 'object', 'additionalProperties': False,
                 'required': ['ok', 'tasks', 'priority'],
                 'properties': {
                     'ok': {'const': True},
-                    'tasks': {'type': 'array', 'minItems': 1, 'items': task},
+                    'tasks': {'type': 'array', 'minItems': 1, 'items': tasks},
                     'priority': {'type': 'array',
                                  'items': {'type': 'array', 'minItems': 1, 'items': _ID}}}}
     return {'oneOf': [accepted, declined]}
@@ -423,7 +429,9 @@ def build_update(meaning: Mapping[str, Any], context: Context,
         if count < len(robots):
             b.notes.append(f'{tid}：人数 {count} 少于点名的 {len(robots)} 台，按点名的算')
             count = len(robots)
-        if count not in ROBOT_COUNTS:
+        if count > MAX_ROBOTS:
+            b.fail('too_many_robots', f'{tid} 要 {count} 台，场上只有 {MAX_ROBOTS} 台', tid)
+        elif count not in ROBOT_COUNTS:
             b.fail('robot_count_unsupported', f'{tid} 要 {count} 台', tid)
         after = []
         for a in task['after']:

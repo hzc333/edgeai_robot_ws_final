@@ -25,7 +25,7 @@ import jsonschema
 import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1]
-PROMPT = PACKAGE / 'prompts' / 'en-s3-v2.txt'
+PROMPT = PACKAGE / 'prompts' / 'en-s3-v3.txt'
 # Ye's parser (read only): what /edge/submit_rescue_update will accept as update_json.
 sys.path.insert(0, str(PACKAGE.parent / 'edgeai_task_coordinator'))
 from edgeai_task_coordinator.stage3 import parse_update  # noqa: E402, I100
@@ -173,11 +173,13 @@ def test_virtual_ids_continue_and_a_later_target_may_refer_to_an_earlier_one():
     ([task('S2', robots=['Bashful'])], 'unknown_robot', 13),
     ([task(location={'ref': 'S1', 'direction': 'north', 'distance_m': 2.0})], 'out_of_map', 13),
     ([task('C1', count=3)], 'robot_count_unsupported', 13),
+    ([task('C1', count=5)], 'too_many_robots', 13),
     ([task('S2', robots=['robot_1', 'robot_2', 'robot_4'])], 'robot_count_unsupported', 13),
     ([task('C1', count=2, avoid=['robot_4'])], 'unsupported', 13),
     ([task('S2', cancel=True)], 'unsupported', 13),
 ], ids=['unknown target', 'unknown reference', 'unknown release source', 'unknown robot',
-        'outside the map', 'three robots', 'three named robots', 'excluded robot', 'cancel'])
+        'outside the map', 'three robots', 'five robots', 'three named robots',
+        'excluded robot', 'cancel'])
 def test_each_check_refuses_with_its_code_and_names_the_check(tasks, category, code):
     built = build(*tasks)
     assert not built.ok and category in built.categories
@@ -318,7 +320,7 @@ def test_config_keeps_the_task2b_output_by_default(monkeypatch):
     for var in ('EDGEAI_OUTPUT', 'EDGEAI_PROMPT_VERSION_S3'):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
-    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v2')
+    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v3')
     assert config.stage3_options() == S.Options(excluded_robots=False, cancel=False)
     monkeypatch.setenv('EDGEAI_S3_CANCEL', 'true')
     assert M.load_config().stage3_options().cancel
