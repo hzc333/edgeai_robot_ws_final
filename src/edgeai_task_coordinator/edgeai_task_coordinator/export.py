@@ -62,6 +62,8 @@ def export_stage(journal, stage, started, targets, robots, mission_state=None):
         if event == 'MISSION_UPDATED':
             updates.append(dict(r, time_s=elapsed(r)))
             for step in r['steps']:
+                if step.get('operation') == 'CANCEL':
+                    continue
                 key = (r['mission_id'], step['step_id'], step['target_id'])
                 results[key] = ('pending', '', '', '')
             continue
