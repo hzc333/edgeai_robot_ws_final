@@ -247,7 +247,7 @@ class DependencyScheduler:
                       'cancel': StepState.CANCELLED}[kind]
             step.update(state=int(target), reason=deepcopy(reason))
             if kind == 'complete':
-                step.update(completed_at=deepcopy(stamp), reason=_reason())
+                step.update(completed_at=deepcopy(stamp), reason=_reason(detail=reason['detail']))
             elif reason['code'] == Reason.NONE:
                 step['reason'] = _reason(Reason.INTERNAL_ERROR if kind == 'fail'
                                          else Reason.USER_REQUEST)

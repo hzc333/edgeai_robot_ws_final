@@ -45,6 +45,7 @@ class Journal:
         self.previous = self.read_snapshot()
         self.sequence = 0
         self.completed = set()
+        self.provisional_completed = set()
         self.contacts = []
         self.monitor_started = None
         events_path = self.directory / 'events.jsonl'
@@ -66,6 +67,8 @@ class Journal:
                 self.sequence = max(self.sequence, event['seq'])
                 if event['type'] == 'COMPLETED':
                     self.completed.add(self.completion_key(event))
+                elif event['type'] == 'PROVISIONAL_DWELL_MET':
+                    self.provisional_completed.add(self.completion_key(event))
                 elif event['type'] == 'COLLISION':
                     self.contacts.append({k: event[k] for k in (
                         'sim_time', 'pair', 'sequence', 'physics_instance', 'physics_event_id')
@@ -113,6 +116,8 @@ class Journal:
         os.fsync(self.stream.fileno())
         if event['type'] == 'COMPLETED':
             self.completed.add(self.completion_key(event))
+        elif event['type'] == 'PROVISIONAL_DWELL_MET':
+            self.provisional_completed.add(self.completion_key(event))
         elif event['type'] == 'COLLISION':
             self.contacts.append({k: event[k] for k in (
                 'sim_time', 'pair', 'sequence', 'physics_instance', 'physics_event_id')

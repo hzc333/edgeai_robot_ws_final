@@ -23,9 +23,14 @@ from .model import Target
 from .scheduling import footprint, polygon_gap
 
 
+MAX_STAGE3_ROBOTS = 3
+PROVISIONAL_DWELL_S = 10.0
+PROVISIONAL_DWELL_DETAIL = 'Stage 3 provisional assistance dwell met'
+
+
 def scoring_radius(count):
-    """Draft Stage 2 distances, also used by Stage 3 for one or two robots."""
-    return {1: 0.5, 2: 0.7}[count]
+    """Draft distances and the provisional radius for extra assistance."""
+    return 0.5 if count == 1 else 0.7
 
 
 @dataclass(frozen=True)
@@ -93,7 +98,7 @@ def parse_update(payload):
     return steps, targets
 
 
-def plan_slots(target_id, center, count, rules, grid, settings):
+def plan_slots(target_id, center, count, rules, grid, settings, *, fixed=(), allow_slot=None):
     """Find a bounded, deterministic layout of map-safe stopping positions."""
     cell = grid.cell(center)
     if not (0 <= cell[0] < grid.width and 0 <= cell[1] < grid.height):
@@ -103,6 +108,11 @@ def plan_slots(target_id, center, count, rules, grid, settings):
     extent = radius - rules.tolerance
     if extent <= 0:
         raise ValueError(f'{target_id}: stopping tolerance leaves no room in the rescue region')
+    if fixed:
+        if any(math.dist(pose[:2], center) + rules.tolerance > radius for pose in fixed):
+            raise ValueError(f'{target_id}: existing parking lies outside the rescue region')
+        grid.validate_parking([Target(target_id, 0, center, radius, len(fixed), 0, fixed)],
+                              settings)
     poses = [(center[0], center[1], yaw) for yaw in (0.0, math.pi / 2)] if count == 1 else []
     for fraction in (0.65, 1.0):
         for i in range(8):
@@ -112,6 +122,8 @@ def plan_slots(target_id, center, count, rules, grid, settings):
                           (angle + math.pi) % (2 * math.pi)))
     safe = []
     for pose in poses:
+        if allow_slot and not allow_slot(pose):
+            continue
         if not grid.free(grid.cell(pose[:2])):
             continue
         try:
@@ -120,7 +132,9 @@ def plan_slots(target_id, center, count, rules, grid, settings):
             continue
         safe.append((pose, footprint(*pose, settings)))
     margin = settings.entry_clearance_m + 2 * rules.arrival
-    for layout in combinations(safe, count):
+    fixed_footprints = tuple((pose, footprint(*pose, settings)) for pose in fixed)
+    for extra in combinations(safe, count - len(fixed)):
+        layout = fixed_footprints + extra
         if all(polygon_gap(a[1], b[1]) > margin for a, b in combinations(layout, 2)):
             slots = tuple(pose for pose, _ in layout)
             zones = [{'pose': {
