@@ -20,9 +20,11 @@ execute_navigation_goal and execute_rescue_task (reach and hold)
 on top of Nav2's navigate_to_pose. The robot never times a dwell or decides
 that a rescue is complete: the edge rescue_verifier does, and the coordinator
 then cancels the action to release the robot. The edge never
-calls Nav2 directly. The agent never publishes velocities: it cancels Nav2
-and relies on safety_watchdog (ADR-0003) to output zero, then confirms the
-stop from odometry before returning a result.
+calls Nav2 directly. To end a goal the agent cancels Nav2 and relies on
+safety_watchdog (ADR-0003) to output zero, then confirms the stop from
+odometry before returning a result. It publishes velocities only for the
+short straight move out of a collision-monitor stop, on cmd_vel_nav ahead of
+the velocity smoother, collision monitor and watchdog.
 """
 
 from dataclasses import dataclass
@@ -45,7 +47,7 @@ from edgeai_robot_interfaces.msg import (
     SystemFault,
     TaskReason,
 )
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav2_msgs.action import (BackUp, ComputePathToPose, DriveOnHeading, FollowPath,
                               NavigateToPose, Spin)
 from nav2_msgs.msg import CollisionMonitorState
@@ -453,6 +455,9 @@ class RobotAgent(Node):
         self.spin_client = ActionClient(self, Spin, 'spin', callback_group=group)
         self.drive_client = ActionClient(self, DriveOnHeading, 'drive_on_heading',
                                          callback_group=group)
+        # The move out of a collision-monitor stop is driven here (_drive_out), into the
+        # velocity chain ahead of the smoother, collision monitor and watchdog (ADR-0003).
+        self.drive_out_pub = self.create_publisher(Twist, 'cmd_vel_nav', 10)
         self.nav_active_client = self.create_client(
             Trigger, 'lifecycle_manager_navigation/is_active', callback_group=group)
         self.clear_local_client = self.create_client(
@@ -704,33 +709,37 @@ class RobotAgent(Node):
     def _on_nav_feedback(self, feedback_msg):
         self.nav_distance_remaining = feedback_msg.feedback.distance_remaining
 
+    def _check_goal(self, goal_handle, start, timeout, cancel_reason):
+        """Raise _GoalEnd on cancel, interrupts, timeout or blocking; else return elapsed s."""
+        if goal_handle.is_cancel_requested:
+            raise _GoalEnd(NavResult.TERMINAL_CANCELLED, cancel_reason(), 'cancel requested')
+        with self.lock:
+            request = self.abort_request
+        if request is not None:
+            raise _GoalEnd(NavResult.TERMINAL_CANCELLED, request[0], request[1])
+        self._update_pose()
+        if not self._localized():
+            raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.LOCALIZATION_LOST,
+                           'localization lost during navigation')
+        elapsed = time.monotonic() - start
+        if self._spent(start, elapsed) > timeout:
+            raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.NAVIGATION_TIMEOUT,
+                           f'navigation timeout after {timeout:.0f} s')
+        # The collision monitor reports state changes only, so a stop that began
+        # before this goal is timed from the goal's start.
+        stop_since = self.collision_stop_since
+        if stop_since is not None and \
+                time.monotonic() - max(stop_since, start) > self.blocked_after_s:
+            raise _GoalEnd(NavResult.TERMINAL_BLOCKED, TaskReason.NAVIGATION_FAILED,
+                           'blocked: collision monitor stopped the robot')
+        return elapsed
+
     def _follow(self, goal_handle, nav_handle, start, timeout, cancel_reason, feedback):
         """Wait for Nav2 while handling cancel, interrupts, timeout and blocking."""
         result_future = nav_handle.get_result_async()
         last_feedback = 0.0
         while not result_future.done():
-            if goal_handle.is_cancel_requested:
-                raise _GoalEnd(NavResult.TERMINAL_CANCELLED, cancel_reason(),
-                               'cancel requested')
-            with self.lock:
-                request = self.abort_request
-            if request is not None:
-                raise _GoalEnd(NavResult.TERMINAL_CANCELLED, request[0], request[1])
-            self._update_pose()
-            if not self._localized():
-                raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.LOCALIZATION_LOST,
-                               'localization lost during navigation')
-            elapsed = time.monotonic() - start
-            if self._spent(start, elapsed) > timeout:
-                raise _GoalEnd(NavResult.TERMINAL_FAILED, TaskReason.NAVIGATION_TIMEOUT,
-                               f'navigation timeout after {timeout:.0f} s')
-            # The collision monitor reports state changes only, so a stop that began
-            # before this goal is timed from the goal's start.
-            stop_since = self.collision_stop_since
-            if stop_since is not None and \
-                    time.monotonic() - max(stop_since, start) > self.blocked_after_s:
-                raise _GoalEnd(NavResult.TERMINAL_BLOCKED, TaskReason.NAVIGATION_FAILED,
-                               'blocked: collision monitor stopped the robot')
+            elapsed = self._check_goal(goal_handle, start, timeout, cancel_reason)
             if elapsed - last_feedback >= 0.5:
                 last_feedback = elapsed
                 feedback(elapsed)
@@ -858,35 +867,51 @@ class RobotAgent(Node):
         """Drive straight away from the obstacle holding the robot; True if it moved."""
         points = self._obstacle_points()
         move_m = escape_move(points) if points is not None else 0.0
-        if move_m == 0.0:
-            return False
-        client, action = (self.drive_client, DriveOnHeading) if move_m > 0 else \
-            (self.backup_client, BackUp)
-        if not client.wait_for_server(timeout_sec=0.5):
+        if move_m == 0.0 or self.pose is None:
             return False
         self.get_logger().warning(
             f'held by the collision monitor; driving {abs(move_m):.2f} m '
             f'{"forward" if move_m > 0 else "back"} before replanning')
-        move = action.Goal()
-        move.target.x = abs(move_m)         # BackUp reverses on its own
-        move.speed = self.straight_speed
-        move.time_allowance.sec = int(abs(move_m) / self.straight_speed * 2.0) + 5
-        handle = self._send_goal(client, move)
-        if handle is None:
-            return False
-        try:
-            outcome = self._follow(goal_handle, handle, self._goal_start(), timeout,
-                                   cancel_reason,
-                                   lambda elapsed: feedback(time.monotonic() - start))
-        except _GoalEnd:
-            self._cancel_nav2(handle)
-            raise
-        if outcome.status != GoalStatus.STATUS_SUCCEEDED:
+        if not self._drive_out(goal_handle, move_m, timeout, cancel_reason,
+                               lambda elapsed: feedback(time.monotonic() - start)):
             return False
         # The stop the robot drove out of is over; the monitor reports state changes only,
         # and a remembered start would end the replanned goal as blocked at once.
         self.collision_stop_since = None
         return True
+
+    def _drive_out(self, goal_handle, distance, timeout, cancel_reason, feedback):
+        """
+        Drive `distance` m along the heading (negative: back) on cmd_vel_nav; True if done.
+
+        Not with DriveOnHeading or BackUp: they check the local costmap at the start pose
+        too, and an obstacle close enough to stop the robot can mark a cell under the
+        footprint's edge, so they refuse even a move away from it (a free-standing marker
+        just behind the robot, 2-robot Task 2B). escape_move chose a move the StopZone
+        allows; the collision monitor and the watchdog still check every command. False
+        when the time allowance runs out first.
+        """
+        origin = self.pose[:2]
+        sign = math.copysign(1.0, distance)
+        command = Twist()
+        command.linear.x = sign * self.straight_speed
+        allowance = abs(distance) / self.straight_speed * 2.0 + 5.0
+        start = self._goal_start()
+        last_feedback = 0.0
+        try:
+            while True:
+                elapsed = self._check_goal(goal_handle, start, timeout, cancel_reason)
+                if sign * travelled_along(origin, self.pose[:3]) >= abs(distance):
+                    return True
+                if elapsed > allowance:
+                    return False
+                self.drive_out_pub.publish(command)
+                if elapsed - last_feedback >= 0.5:
+                    last_feedback = elapsed
+                    feedback(elapsed)
+                time.sleep(0.05)
+        finally:
+            self.drive_out_pub.publish(Twist())
 
     def _navigation_feedback(self, goal_handle, elapsed):
         feedback = ExecuteNavigationGoal.Feedback()

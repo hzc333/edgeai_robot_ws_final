@@ -47,7 +47,7 @@ from edgeai_robot_interfaces.msg import (
     SystemFault,
     TaskReason,
 )
-from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped, Twist
 from nav2_msgs.action import BackUp, DriveOnHeading, NavigateToPose, Spin
 from nav2_msgs.msg import CollisionMonitorState
 from nav2_msgs.srv import ClearEntireCostmap
@@ -167,7 +167,7 @@ def _config_dir():
 
 
 class FakeRobot(Node):
-    """Nav2 navigate_to_pose, lifecycle is_active, TF, odometry, AMCL pose and scan."""
+    """Nav2 navigate_to_pose, lifecycle is_active, TF, odometry, AMCL pose, scan, cmd_vel_nav."""
 
     def __init__(self, use_sim_time=False):
         super().__init__('fake_robot', namespace='robot_1', parameter_overrides=[
@@ -191,8 +191,11 @@ class FakeRobot(Node):
         self.cancelled = 0
         self.collision_stop = False     # collision_monitor_state reports STOP
         self.peer_points = []           # peer_footprints points in base_footprint
-        self.straight_distances = []
+        self.straight_distances = []    # straight moves and drives on cmd_vel_nav
         self.on_straight = None         # called after each straight move
+        self.drive = None               # distance of the drive on cmd_vel_nav so far
+        self.drive_held = False         # cmd_vel_nav moves nothing (the monitor holds it)
+        self.last_command = None        # linear.x of the latest cmd_vel_nav
         self.straight_refusals = 0      # straight moves refused on the costmap until cleared
         self.costmap_clears = 0
         self.clear_costmap_keeps_refusing = False   # a real obstacle: marked again at once
@@ -207,6 +210,8 @@ class FakeRobot(Node):
         self.collision_pub = self.create_publisher(CollisionMonitorState,
                                                    'collision_monitor_state', 10)
         self.peers_pub = self.create_publisher(PointCloud2, 'peer_footprints', 10)
+        self.create_subscription(Twist, 'cmd_vel_nav', self._on_command, 10,
+                                 callback_group=group)
         self.create_service(Trigger, 'lifecycle_manager_navigation/is_active',
                             lambda _req, res: self._is_active(res), callback_group=group)
         self.create_service(ClearEntireCostmap, 'local_costmap/clear_entirely_local_costmap',
@@ -273,6 +278,25 @@ class FakeRobot(Node):
         goal_handle.succeed()
         return action.Result()
 
+    def _on_command(self, msg):
+        self.last_command = msg.linear.x
+        if msg.linear.x == 0.0:
+            if self.drive is not None:
+                self.moving = False
+                self.straight_distances.append(self.drive)
+                self.drive = None
+                if self.on_straight:
+                    self.on_straight()
+            return
+        if self.drive_held:
+            return
+        step = msg.linear.x * 0.05      # the agent commands at 20 Hz
+        x, y, yaw = self.pose
+        travel = yaw + self.straight_drift
+        self.pose = [x + step * math.cos(travel), y + step * math.sin(travel), yaw]
+        self.drive = (self.drive or 0.0) + step
+        self.moving = True
+
     def _spin(self, goal_handle):
         self.spin_goals += 1
         self.moving = True
@@ -303,8 +327,11 @@ class FakeRobot(Node):
         if self.scan_enabled:
             self.scan_pub.publish(LaserScan(
                 header=Header(stamp=now, frame_id='robot_1/base_footprint')))
+        # Driving straight out, the monitor checks the straight-motion zone, which the
+        # escape found clear: no stop until the robot stands (and turns) again.
+        stop = self.collision_stop and (self.drive is None or self.drive_held)
         self.collision_pub.publish(CollisionMonitorState(
-            action_type=CollisionMonitorState.STOP if self.collision_stop
+            action_type=CollisionMonitorState.STOP if stop
             else CollisionMonitorState.DO_NOTHING, polygon_name='StopZone'))
         self.peers_pub.publish(point_cloud2.create_cloud_xyz32(
             Header(stamp=now, frame_id='robot_1/base_footprint'),
@@ -865,10 +892,13 @@ def test_navigation_backs_out_when_nav2_cannot_turn(harness_factory):
 def test_rescue_drives_out_when_held_by_the_collision_monitor(harness_factory):
     # A partner's grown outline (peer_footprints, not the scan) at the rear left keeps
     # the collision monitor stopping Nav2; the robot backs away from it forward, by the
-    # step that empties the turning zone, then Nav2 reaches the rescue pose.
+    # step that empties the turning zone, then Nav2 reaches the rescue pose. It drives
+    # on cmd_vel_nav itself: DriveOnHeading would refuse on the costmap (the outline
+    # under the footprint's edge) however often the costmap is cleared.
     h = harness_factory(blocked_after_s=0.5)
     h.robot.peer_points = [(-0.30 + k * 0.05, 0.20) for k in range(4)]   # x -0.30..-0.15
     h.robot.behaviour, h.robot.collision_stop = 'hang', True
+    h.robot.straight_refusals, h.robot.clear_costmap_keeps_refusing = 1, True
 
     def released():
         h.robot.collision_stop, h.robot.peer_points = False, []
@@ -877,9 +907,22 @@ def test_rescue_drives_out_when_held_by_the_collision_monitor(harness_factory):
     h.robot.on_straight = released
     handle = h.send_rescue(1.0, 0.5)
     assert wait_for(lambda: holding(h), 15.0)
-    assert h.robot.straight_distances == [pytest.approx(0.25)]
+    assert h.robot.straight_distances == [pytest.approx(0.25, abs=0.02)]
+    assert h.robot.straight_goals == 0 and h.robot.last_command == 0.0
     handle.cancel_goal_async()
     assert h.result(handle).status == GoalStatus.STATUS_CANCELED
+
+
+def test_rescue_drive_out_held_by_the_collision_monitor_is_blocked(harness_factory):
+    # The monitor stops the move out as well (cmd_vel_nav moves nothing): the rescue
+    # ends blocked, and the drive out stops commanding.
+    h = harness_factory(blocked_after_s=0.5)
+    h.robot.peer_points = [(-0.30, 0.20), (-0.25, 0.20)]
+    h.robot.behaviour, h.robot.collision_stop = 'hang', True
+    h.robot.drive_held = True
+    outcome = h.result(h.send_rescue(1.0, 0.5))
+    assert outcome.result.terminal_state == RescueResult.TERMINAL_BLOCKED
+    assert h.robot.straight_distances == [] and h.robot.last_command == 0.0
 
 
 def test_rescue_blocked_twice_is_reported(harness_factory):
