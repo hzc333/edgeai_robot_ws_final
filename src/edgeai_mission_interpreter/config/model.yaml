@@ -74,6 +74,6 @@ stage3_prompt_version: en-s3-v5
 # 「接口不支持」。环境变量 EDGEAI_S3_EXCLUDED_ROBOTS、EDGEAI_S3_CANCEL 可覆盖。
 stage3_excluded_robots: true
 stage3_cancel: true
-# 一个步骤最多要几台车（场上 4 台）。Ye 同意放开 3 台及以上（12/06，他那边待推），超过上限拒绝，
-# 原因写「人数超过上限」。环境变量 EDGEAI_S3_MAX_ROBOTS 可覆盖。
-stage3_max_robots: 4
+# 一个步骤最多要几台车。Ye 的共享分支 a535e20 收 1、2、3 台（MAX_STAGE3_ROBOTS），这里和他一致；
+# 超过上限拒绝，原因写「人数超过上限」。环境变量 EDGEAI_S3_MAX_ROBOTS 可覆盖。
+stage3_max_robots: 3

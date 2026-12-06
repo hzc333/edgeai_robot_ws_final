@@ -175,13 +175,13 @@ def test_virtual_ids_continue_and_a_later_target_may_refer_to_an_earlier_one():
     ([task('S2', take_from=['S9'])], 'unknown_target', 102),
     ([task('S2', robots=['Bashful'])], 'unknown_robot', 13),
     ([task(location={'ref': 'S1', 'direction': 'north', 'distance_m': 2.0})], 'out_of_map', 13),
-    ([task('C1', count=5)], 'too_many_robots', 13),
+    ([task('C1', count=4)], 'too_many_robots', 13),
     ([task('C1', added=4)], 'too_many_robots', 13),
     ([task('C1', count=2, robots=['robot_4'], avoid=['robot_4'])], 'robot_conflict', 13),
     ([task('S3', cancel=True)], 'nothing_to_cancel', 13),
     ([task('C1', hold=True)], 'hold', 13),
 ], ids=['unknown target', 'unknown reference', 'unknown release source', 'unknown robot',
-        'outside the map', 'five robots', 'four more robots',
+        'outside the map', 'four robots', 'four more robots',
         'named and excluded', 'nothing to cancel', 'hold'])
 def test_each_check_refuses_with_its_code_and_names_the_check(tasks, category, code):
     built = build(*tasks)
@@ -204,6 +204,9 @@ def test_virtual_target_steps_must_agree_on_the_robot_count():
     ctx.steps['rescue-V1']['status'] = 'completed'
     ctx.steps['rescue-V1-b'] = {'target_id': 'V1', 'robot_count': 1, 'status': 'ongoing'}
     assert 'robot_count_mismatch' in build(task('V1', count=2), ctx=ctx).categories
+    ctx.steps['rescue-V1']['robot_count'] = 2
+    ctx.steps['rescue-V1-b']['robot_count'] = 2
+    assert build(task('V1', count=3), ctx=ctx).ok, 'two and three robots are both cooperative'
 
 
 def test_robot_aliases_map_to_system_ids():
@@ -343,7 +346,7 @@ def test_config_keeps_the_task2b_output_by_default(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
     assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v5')
-    assert config.stage3_options() == S.Options(excluded_robots=True, cancel=True, max_robots=4)
+    assert config.stage3_options() == S.Options(excluded_robots=True, cancel=True, max_robots=3)
     monkeypatch.setenv('EDGEAI_S3_MAX_ROBOTS', '2')
     assert M.load_config().stage3_options().max_robots == 2
     monkeypatch.setenv('EDGEAI_S3_CANCEL', 'false')

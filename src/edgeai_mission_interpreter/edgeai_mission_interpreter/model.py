@@ -140,7 +140,7 @@ class ModelConfig:
     # Send excluded_robot_ids / CANCEL steps (Ye's 1bdad3e); off refuses such instructions.
     stage3_excluded_robots: bool = True
     stage3_cancel: bool = True
-    stage3_max_robots: int = 4
+    stage3_max_robots: int = 3
 
     def stage3_options(self) -> stage3.Options:
         return stage3.Options(excluded_robots=self.stage3_excluded_robots,
@@ -218,7 +218,7 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
             stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v5')),
             stage3_excluded_robots=_flag(data.get('stage3_excluded_robots', True)),
             stage3_cancel=_flag(data.get('stage3_cancel', True)),
-            stage3_max_robots=int(data.get('stage3_max_robots', 4)))
+            stage3_max_robots=int(data.get('stage3_max_robots', 3)))
     except (KeyError, TypeError, ValueError) as err:
         raise ModelConfigError(f'{path}: {err!r}') from err
     if config.mode not in MODES:

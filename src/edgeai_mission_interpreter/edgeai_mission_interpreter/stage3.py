@@ -98,7 +98,7 @@ CHECKS = {
     'hold': (CODE_INSTRUCTION_AMBIGUOUS, '暂缓或暂停（语义还没定义）'),
     'out_of_map': (CODE_INSTRUCTION_AMBIGUOUS, '超出地图'),
     'too_many_robots': (CODE_INSTRUCTION_AMBIGUOUS, '人数超过上限'),
-    'robot_count_mismatch': (CODE_INSTRUCTION_AMBIGUOUS, '同一虚拟目标的步骤车数不同'),
+    'robot_count_mismatch': (CODE_INSTRUCTION_AMBIGUOUS, '同一虚拟目标的步骤有单车也有多车'),
     'unsupported': (CODE_INSTRUCTION_AMBIGUOUS, '接口不支持'),
 }
 # Robot aliases (Grumpy -> robot_1), shared with the real robot setup; the interpreter only
@@ -149,8 +149,8 @@ class Options:
 
     excluded_robots: bool = True
     cancel: bool = True
-    # Most robots one step may ask for (config stage3_max_robots; the field has four).
-    max_robots: int = 4
+    # Most robots one step may ask for (config stage3_max_robots; Ye's a535e20 takes 1-3).
+    max_robots: int = 3
 
 
 @dataclass
@@ -479,15 +479,17 @@ def build_update(meaning: Mapping[str, Any], context: Context,
     for sid, s in context.steps.items():
         tid = s[TARGET_ID]
         if sid not in submitted and context.targets.get(tid, {}).get('type') == 'virtual':
-            counts.setdefault(tid, set()).add(s[ROBOT_COUNT])
+            counts.setdefault(tid, set()).add(s[ROBOT_COUNT] == 1)
     for s in steps:
         if s[OPERATION] == CANCEL:
             continue
         if s[TARGET_ID] in new or context.targets.get(s[TARGET_ID], {}).get('type') == 'virtual':
-            counts.setdefault(s[TARGET_ID], set()).add(s[ROBOT_COUNT])
-    for tid, n in counts.items():
-        if len(n) > 1:
-            b.fail('robot_count_mismatch', f'{tid}：{sorted(n)}', tid)
+            counts.setdefault(s[TARGET_ID], set()).add(s[ROBOT_COUNT] == 1)
+    # As the coordinator (a535e20): a virtual target stays normal (one robot) or cooperative
+    # (two or three) across all its steps.
+    for tid, single in counts.items():
+        if len(single) > 1:
+            b.fail('robot_count_mismatch', tid, tid)
 
     update = {VERSION: UPDATE_VERSION, VIRTUAL_TARGETS: virtual, STEPS: steps}
     return Built(ok=not b.issues, update=update, issues=b.issues, categories=b.categories,
