@@ -13,17 +13,24 @@
 # limitations under the License.
 
 """
-Local model layer: rule first, model for what the rule rejects.
+Local model layer: every instruction goes to the model; the rule only checks afterwards.
 
 The model runs in a local llama.cpp server (see ``model_server.py``); this
 module only talks to it over HTTP on 127.0.0.1 and never calls a cloud API.
 Settings live in ``config/model.yaml``.
 
-Modes (``mode`` in the config):
+Modes (``mode`` in the config). The final rulebook (Stage 3, 4.1 and 5.3) wants every
+instruction understood by the LLM, so only ``model`` and ``model_veto`` are for the final;
+``rule`` and ``stacked`` are kept for comparison (card 10a).
 
+- ``model``: the model answers every instruction; only the converter's checks below can
+  stop its plan.
+- ``model_veto``: the model answers every instruction first. When it gives a plan, the rule
+  reads the instruction too, and a problem the rule recognised (the refusals ``stacked``
+  returns as is, see below) vetoes that plan. The rule never gives a plan and never refuses
+  before the model; a rule that did not understand the instruction vetoes nothing.
 - ``rule``: the rule baseline only, exactly as before.
-- ``model``: the model only (used to measure the model on its own).
-- ``stacked`` (default): the rule answers first. The rule has answered when
+- ``stacked``: the rule answers first. The rule has answered when
   it returns a plan, whatever the validator later says about that plan (a
   cycle or an unknown target is a problem the rule found, not one it missed).
   A rule failure goes to the model only when the rule did not understand the
@@ -58,6 +65,7 @@ import urllib.request
 
 import yaml
 
+from . import stage3
 from .converter import ConversionError, convert, INTERMEDIATE_CODES, PolicyRefusal
 from .converter import offered_targets, semantic_problem
 from .interpreter import (CODE_INSTRUCTION_AMBIGUOUS, CODE_OUTPUT_UNSTRUCTURED, interpret,
@@ -69,12 +77,17 @@ from .policy import load_policy, PACKAGE_NAME, Policy
 CODE_MODEL_UNAVAILABLE = 10
 CODE_MODEL_TIMEOUT = 11
 
-MODES = ('rule', 'model', 'stacked')
+MODES = ('rule', 'model', 'stacked', 'model_veto')
+OUTPUTS = ('mission_plan', 'rescue_update')
+# Modes where every instruction goes to the model first (card 10a).
+MODEL_FIRST = ('model', 'model_veto')
 ALLOWED_HOSTS = ('127.0.0.1', 'localhost')
 
 # End of the rule's detail when a constraint word was left unused (interpreter.interpret);
 # test_model_layer.py checks that the rule still words it this way.
 RULE_NOT_UNDERSTOOD = '没有被任何规则用上，不猜'
+# Start of the detail when the rule vetoes the model's plan (mode model_veto).
+RULE_VETO = '规则检查否决了模型的计划：'
 # Code 13 details (interpreter._Parser) where the rule could not tell which targets a
 # reference such as "the first two" or "the others" means; the model reads those (card 05d).
 RULE_UNRESOLVED_REFERENCES = ('前置条件没有指明是哪些目标', '先后关系没有指明目标')
@@ -120,6 +133,18 @@ class ModelConfig:
     max_tokens: int
     prompt_version: str
     cache_prompt: bool = True
+    # mission_plan: the Task 2B path (validator node, /edge/mission_plan). rescue_update:
+    # Stage 3, prompt stage3_prompt_version, checked updates to /edge/submit_rescue_update.
+    output: str = 'mission_plan'
+    stage3_prompt_version: str = 'en-s3-v5'
+    # Send excluded_robot_ids / CANCEL steps (Ye's 1bdad3e); off refuses such instructions.
+    stage3_excluded_robots: bool = True
+    stage3_cancel: bool = True
+    stage3_max_robots: int = 3
+
+    def stage3_options(self) -> stage3.Options:
+        return stage3.Options(excluded_robots=self.stage3_excluded_robots,
+                              cancel=self.stage3_cancel, max_robots=self.stage3_max_robots)
 
     @property
     def spec(self) -> ModelSpec:
@@ -146,6 +171,10 @@ def default_config_path() -> Path:
     return _share_file('config', 'model.yaml')
 
 
+def _flag(value: Any) -> bool:
+    return str(value).lower() in ('true', '1', 'yes')
+
+
 def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig:
     """
     Read config/model.yaml.
@@ -153,7 +182,9 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
     Environment variables override the file so the same code runs on a laptop
     CPU and on a GPU node: ``EDGEAI_MODEL_MODE``, ``EDGEAI_MODEL``,
     ``EDGEAI_MODEL_DIR``, ``EDGEAI_LLAMA_SERVER``, ``EDGEAI_N_GPU_LAYERS``,
-    ``EDGEAI_MODEL_THREADS``, ``EDGEAI_CACHE_PROMPT``, ``EDGEAI_PROMPT_VERSION``.
+    ``EDGEAI_MODEL_THREADS``, ``EDGEAI_CACHE_PROMPT``, ``EDGEAI_PROMPT_VERSION``,
+    ``EDGEAI_OUTPUT``, ``EDGEAI_PROMPT_VERSION_S3``, ``EDGEAI_S3_EXCLUDED_ROBOTS``,
+    ``EDGEAI_S3_CANCEL``, ``EDGEAI_S3_MAX_ROBOTS``.
     Keyword ``overrides`` win over both.
     """
     path = Path(path) if path is not None else default_config_path()
@@ -163,7 +194,10 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
     env = {'mode': 'EDGEAI_MODEL_MODE', 'model': 'EDGEAI_MODEL', 'model_dir': 'EDGEAI_MODEL_DIR',
            'llama_server': 'EDGEAI_LLAMA_SERVER', 'n_gpu_layers': 'EDGEAI_N_GPU_LAYERS',
            'threads': 'EDGEAI_MODEL_THREADS', 'cache_prompt': 'EDGEAI_CACHE_PROMPT',
-           'prompt_version': 'EDGEAI_PROMPT_VERSION'}
+           'prompt_version': 'EDGEAI_PROMPT_VERSION', 'output': 'EDGEAI_OUTPUT',
+           'stage3_prompt_version': 'EDGEAI_PROMPT_VERSION_S3',
+           'stage3_excluded_robots': 'EDGEAI_S3_EXCLUDED_ROBOTS',
+           'stage3_cancel': 'EDGEAI_S3_CANCEL', 'stage3_max_robots': 'EDGEAI_S3_MAX_ROBOTS'}
     for key, var in env.items():
         if os.environ.get(var):
             data[key] = os.environ[var]
@@ -179,11 +213,18 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
             threads=int(data['threads']), context=int(data['context']),
             timeout_s=float(data['timeout_s']), seed=int(data['seed']),
             max_tokens=int(data['max_tokens']), prompt_version=str(data['prompt_version']),
-            cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'))
+            cache_prompt=str(data.get('cache_prompt', True)).lower() in ('true', '1', 'yes'),
+            output=str(data.get('output', 'mission_plan')),
+            stage3_prompt_version=str(data.get('stage3_prompt_version', 'en-s3-v5')),
+            stage3_excluded_robots=_flag(data.get('stage3_excluded_robots', True)),
+            stage3_cancel=_flag(data.get('stage3_cancel', True)),
+            stage3_max_robots=int(data.get('stage3_max_robots', 3)))
     except (KeyError, TypeError, ValueError) as err:
         raise ModelConfigError(f'{path}: {err!r}') from err
     if config.mode not in MODES:
         raise ModelConfigError(f'mode={config.mode!r} is not one of {MODES}')
+    if config.output not in OUTPUTS:
+        raise ModelConfigError(f'output={config.output!r} is not one of {OUTPUTS}')
     if config.model not in config.models:
         raise ModelConfigError(f'model={config.model!r} is not one of {sorted(config.models)}')
     if any(len(s.files) != len(s.sha256) for s in config.models.values()):
@@ -289,38 +330,45 @@ class ModelInterpreter:
         policy = policy or load_policy()
         self.trace = Trace()
         mode = self.config.mode
-        if mode != 'model':
-            ruled = interpret(instruction, registry, policy)
-            self.trace.rule = ruled.to_dict()
-            if mode == 'rule' or ruled.ok:
-                self.trace.path = 'rule'
-                ruled.notes.append('路径：规则')
-                return ruled
-            if not rule_did_not_understand(ruled):
-                self.trace.path = 'rule'
-                ruled.notes.append('路径：规则（规则认出了问题，不交模型）')
-                return ruled
+        if mode in MODEL_FIRST:
+            result = self._model(instruction, registry or {}, policy)
+            if mode == 'model_veto' and result.ok:
+                return self._veto(result, instruction, registry, policy)
+            return result
+        ruled = interpret(instruction, registry, policy)
+        self.trace.rule = ruled.to_dict()
+        if mode == 'rule' or ruled.ok:
+            self.trace.path = 'rule'
+            ruled.notes.append('路径：规则')
+            return ruled
+        if not rule_did_not_understand(ruled):
+            self.trace.path = 'rule'
+            ruled.notes.append('路径：规则（规则认出了问题，不交模型）')
+            return ruled
         return self._model(instruction, registry or {}, policy)
 
-    def _model(self, instruction: str, registry: Mapping[str, str],
-               policy: Policy) -> InterpretationResult:
-        cfg = self.config
-        self.trace.path = 'model'
-        notes = [f'路径：模型 {cfg.spec.name}（提示词 {cfg.prompt_version}，{cfg.backend()}）']
-        targets = offered_targets(instruction, registry)
-        payload = {
-            'messages': [
-                {'role': 'system', 'content': load_prompt(cfg.prompt_version, policy)},
-                {'role': 'user', 'content': json.dumps(
-                    {'targets': {t: registry.get(t, 'unknown') for t in targets},
-                     'instruction': instruction}, ensure_ascii=False)}],
-            'temperature': 0, 'seed': cfg.seed, 'max_tokens': cfg.max_tokens,
-            'cache_prompt': cfg.cache_prompt,
-            'response_format': {'type': 'json_schema', 'json_schema': {
-                'name': 'mission', 'strict': True, 'schema': output_schema(targets)}}}
+    def _veto(self, result: InterpretationResult, instruction: str,
+              registry: Mapping[str, str] | None, policy: Policy) -> InterpretationResult:
+        """Keep the model's plan unless the rule recognised a problem in the instruction."""
+        ruled = interpret(instruction, registry, policy)
+        self.trace.rule = ruled.to_dict()
+        if ruled.ok or rule_did_not_understand(ruled):
+            result.notes.append('规则检查：没有否决')
+            return result
+        issues = [Issue(code=i.code, detail=RULE_VETO + i.detail) for i in ruled.issues]
+        return InterpretationResult(ok=False, issues=issues,
+                                    notes=result.notes + ['规则检查：否决'])
+
+    def _ask(self, payload: dict, notes: list[str]) -> dict | InterpretationResult:
+        """
+        Send one request; return the accepted JSON object, or a failure for the caller.
+
+        The raw text, time and token count go into ``self.trace``. A declined answer
+        ({"ok": false, "code": 12 or 13}) is returned as a failure with that code.
+        """
         begin = time.perf_counter()
         try:
-            reply = self.transport(payload, cfg.timeout_s)
+            reply = self.transport(payload, self.config.timeout_s)
             choice = reply['choices'][0]
             self.trace.raw = choice['message']['content'] or ''
             self.trace.completion_tokens = int(reply.get('usage', {}).get('completion_tokens', 0))
@@ -345,6 +393,56 @@ class ModelInterpreter:
                 if code not in INTERMEDIATE_CODES or set(value) != {'ok', 'code'}:
                     raise ConversionError('a declined answer needs only ok and code 12 or 13')
                 return _fail(code, '模型判断这条指令解释不了', notes)
+        except (ValueError, ConversionError) as err:
+            return _fail(CODE_OUTPUT_UNSTRUCTURED, f'模型输出不成结构：{err}', notes)
+        return value
+
+    def interpret_update(self, instruction: str, context: stage3.Context) -> stage3.UpdateResult:
+        """
+        Stage 3: ask the model what the instruction changes in the running mission.
+
+        Every instruction goes to the model (prompt ``stage3_prompt_version``); the rule does
+        not answer or veto here, because it knows neither the Stage 3 target ids (S1, C1, V1)
+        nor robot names and coordinates. The result holds the model's reading
+        (``meaning``); ``stage3.build_update`` turns it into update_json and checks it.
+        """
+        cfg = self.config
+        self.trace = Trace(path='model')
+        notes = [f'路径：模型 {cfg.spec.name}（提示词 {cfg.stage3_prompt_version}，{cfg.backend()}）']
+        payload = {
+            'messages': [
+                {'role': 'system', 'content': _share_file(
+                    'prompts', f'{cfg.stage3_prompt_version}.txt').read_text(encoding='utf-8')},
+                {'role': 'user', 'content': context.message(instruction)}],
+            'temperature': 0, 'seed': cfg.seed, 'max_tokens': cfg.max_tokens,
+            'cache_prompt': cfg.cache_prompt,
+            'response_format': {'type': 'json_schema', 'json_schema': {
+                'name': 'rescue_update', 'strict': True, 'schema': stage3.output_schema()}}}
+        value = self._ask(payload, notes)
+        if isinstance(value, InterpretationResult):
+            return stage3.UpdateResult(ok=False, issues=value.issues, notes=value.notes)
+        return stage3.UpdateResult(ok=True, meaning=value, notes=notes)
+
+    def _model(self, instruction: str, registry: Mapping[str, str],
+               policy: Policy) -> InterpretationResult:
+        cfg = self.config
+        self.trace.path = 'model'
+        notes = [f'路径：模型 {cfg.spec.name}（提示词 {cfg.prompt_version}，{cfg.backend()}）']
+        targets = offered_targets(instruction, registry)
+        payload = {
+            'messages': [
+                {'role': 'system', 'content': load_prompt(cfg.prompt_version, policy)},
+                {'role': 'user', 'content': json.dumps(
+                    {'targets': {t: registry.get(t, 'unknown') for t in targets},
+                     'instruction': instruction}, ensure_ascii=False)}],
+            'temperature': 0, 'seed': cfg.seed, 'max_tokens': cfg.max_tokens,
+            'cache_prompt': cfg.cache_prompt,
+            'response_format': {'type': 'json_schema', 'json_schema': {
+                'name': 'mission', 'strict': True, 'schema': output_schema(targets)}}}
+        value = self._ask(payload, notes)
+        if isinstance(value, InterpretationResult):
+            return value
+        try:
             steps, policy_notes = convert(value, instruction, policy)
         except PolicyRefusal as err:
             return _fail(CODE_INSTRUCTION_AMBIGUOUS, str(err), notes)

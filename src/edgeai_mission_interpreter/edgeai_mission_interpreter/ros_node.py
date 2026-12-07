@@ -13,7 +13,14 @@
 # limitations under the License.
 
 """
-Asynchronous submit -> interpreter (rule first, then model) -> validator -> terminal intake.
+Asynchronous submit -> interpreter (model first) -> validator -> terminal intake.
+
+With ``output: rescue_update`` (Stage 3, card 10b) every instruction goes to the model with
+the current targets, steps and robots; the reading becomes Ye's update_json (stage3.py), is
+checked, and is submitted to /edge/submit_rescue_update; the intake is published as before.
+The node keeps the plan it updates (mission_id, last revision, steps it submitted) and the
+records for instructions.json and llm_outputs.json (/edge/export_interpreter_records).
+``output: mission_plan`` keeps the Task 2B path.
 
 Interpretation runs on one worker thread so a model call of a few seconds
 never blocks the timer, the submit service or pending validations. Requests
@@ -23,17 +30,45 @@ are interpreted one at a time, in arrival order.
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
 import time
 from uuid import uuid4
 
+from edgeai_common.config import find_config_dir
 from edgeai_rescue_coordinator.ros_support import ContextNode
+from edgeai_robot_interfaces.msg import CompetitionState, MissionExecutionState
 from edgeai_robot_interfaces.msg import MissionIntakeResult, MissionPlan, MissionStep
-from edgeai_robot_interfaces.msg import MissionValidationIssue
-from edgeai_robot_interfaces.srv import SubmitMission, ValidateMission
+from edgeai_robot_interfaces.msg import MissionStepState, MissionValidationIssue, RobotState
+from edgeai_robot_interfaces.msg import RobotStateArray
+from edgeai_robot_interfaces.srv import SubmitMission, SubmitRescueUpdate, ValidateMission
 import rclpy
+from std_srvs.srv import Trigger
 
+from . import stage3
 from .interpreter import registry_from_target_list
 from .model import load_config, ModelInterpreter
+
+EXPORT_SERVICE = '/edge/export_interpreter_records'
+# MissionStepState -> the status words of the Stage 3 prompt.
+STEP_STATUS = {MissionStepState.STATE_WAITING_FOR_PREDECESSORS: 'pending',
+               MissionStepState.STATE_READY: 'pending',
+               MissionStepState.STATE_IN_PROGRESS: 'ongoing',
+               MissionStepState.STATE_COMPLETED: 'completed',
+               MissionStepState.STATE_FAILED: 'failed',
+               MissionStepState.STATE_BLOCKED: 'pending',
+               MissionStepState.STATE_CANCELLED: 'cancelled'}
+ROBOT_STATUS = {RobotState.MODE_STANDBY: 'idle', RobotState.MODE_NAVIGATING: 'busy',
+                RobotState.MODE_HOLDING: 'busy', RobotState.MODE_EXPLORING: 'exploring',
+                RobotState.MODE_OFFLINE: 'offline', RobotState.MODE_SAFE: 'safe',
+                RobotState.MODE_ESTOP: 'estop', RobotState.MODE_ERROR: 'error'}
+
+
+def map_bounds(targets: dict) -> tuple[float, float, float, float]:
+    """Return (x_min, x_max, y_min, y_max) of the frozen target list's map in metres."""
+    m = targets['map']
+    x0, y0 = m['origin']['x'], m['origin']['y']
+    return (x0, x0 + m['width_cells'] * m['resolution_m'],
+            y0, y0 + m['height_cells'] * m['resolution_m'])
 
 
 class MissionInterpreter(ContextNode):
@@ -53,8 +88,190 @@ class MissionInterpreter(ContextNode):
         self.intake_pub = self.create_publisher(
             MissionIntakeResult, self.topic('mission_intake'), self.qos('event_stream'))
         self.validator = self.create_client(ValidateMission, self.service('validate_mission'))
+        self.stage3 = config.output == 'rescue_update'
+        if self.stage3:
+            config_dir = find_config_dir(self.get_parameter('config_dir').value or None)
+            self.robot_names = stage3.load_robot_aliases(config_dir)
+            self.plan = stage3.Plan()
+            self.competition = None
+            self.stage_started = None
+            self.robot_states = {}
+            self.mission_state = None
+            self.updating = {}
+            self.records = {'instructions': [], 'llm_outputs': []}
+            self.export_dir = self.declare_parameter('export_dir', '').value
+            self.update_client = self.create_client(SubmitRescueUpdate, stage3.SERVICE)
+            self.create_subscription(CompetitionState, self.topic('competition_state'),
+                                     self.on_competition, self.qos('control_state'))
+            self.create_subscription(RobotStateArray, self.topic('robot_states'),
+                                     self.on_robots, self.qos('robot_state'))
+            self.create_subscription(MissionExecutionState, self.topic('mission_state'),
+                                     self.on_mission_state, self.qos('snapshot'))
+            self.create_service(Trigger, EXPORT_SERVICE, self.export)
+            self.get_logger().info(
+                f'Stage 3: prompt {config.stage3_prompt_version}, updates to {stage3.SERVICE}, '
+                f'{len(self.robot_names)} robot aliases from {config_dir / stage3.ALIASES_FILE}')
         self.create_service(SubmitMission, self.service('submit_mission'), self.submit)
         self.create_timer(0.05, self.tick)
+
+    def on_competition(self, msg):
+        self.competition = msg
+        if msg.phase == CompetitionState.PHASE_TASK2B and self.stage_started is None:
+            # Stage 3 runs in the Task 2B phase; its start is time zero of the export. When the
+            # state leaves the start empty, the first time the phase is seen stands in for it.
+            started = msg.phase_started_at.sec + msg.phase_started_at.nanosec * 1e-9
+            self.stage_started = started or self.now_s()
+
+    def now_s(self) -> float:
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def on_robots(self, msg):
+        self.robot_states = {r.robot_id: r for r in msg.robots}
+
+    def on_mission_state(self, msg):
+        self.mission_state = msg
+
+    def stage3_context(self) -> stage3.Context:
+        """Targets (frozen list plus virtual ones), steps of the plan and robots as they stand."""
+        plan, state = self.plan, self.mission_state
+        if (not plan.mission_id and state is not None
+                and state.state == MissionExecutionState.STATE_EXECUTING):
+            # A plan started by a MissionPlan is updated from revision 0 (Ye's interface).
+            plan.mission_id = state.mission_id
+        steps = {}
+        if state is not None and state.mission_id == plan.mission_id:
+            for s in state.steps:
+                known = plan.steps.get(s.step_id, {
+                    'step_id': s.step_id, 'target_id': s.target_id,
+                    'robot_count': max(1, len(s.robot_ids)), 'required_robot_ids': [],
+                    'predecessor_step_ids': [], 'priority': 0})
+                steps[s.step_id] = dict(known, status=STEP_STATUS.get(s.state, 'pending'),
+                                        robots=list(s.robot_ids))
+        for sid, s in plan.steps.items():
+            steps.setdefault(sid, dict(s, status='pending', robots=[]))
+        targets = {t['target_id']: {'type': t['target_type'], 'status': 'not in mission',
+                                    'position': [t['marker_pose']['position']['x'],
+                                                 t['marker_pose']['position']['y']],
+                                    'robots': []}
+                   for t in self.targets['targets']}
+        for tid, position in plan.virtual.items():
+            targets[tid] = {'type': 'virtual', 'status': 'pending', 'position': position,
+                            'robots': []}
+        # An open step decides the target's status; a completed one only if nothing else does.
+        for s in steps.values():
+            target = targets.get(s['target_id'])
+            if target is not None and (s['status'] != 'completed'
+                                       or target['status'] == 'not in mission'):
+                target.update(status=s['status'], robots=s['robots'])
+        robots = {}
+        for rid, r in self.robot_states.items():
+            p = r.pose.pose.position
+            robots[rid] = {'status': ROBOT_STATUS.get(r.mode, 'unknown'),
+                           'position': [round(p.x, 3), round(p.y, 3)] if r.localized else None}
+        return stage3.Context(targets=targets, robots=robots, steps={
+            sid: {k: v for k, v in s.items() if k != 'robots'} for sid, s in steps.items()})
+
+    def updated(self, intake, result, ctx):
+        """Check the reading and submit it to Ye's update service, or finish the intake."""
+        record = {'instruction_id': intake.mission_id, 'model_name': intake.model_name,
+                  'model_version': intake.model_version, 'prompt_version': intake.prompt_version,
+                  'raw_model_output': intake.raw_model_output, 'reading': result.meaning,
+                  'replied_at': self.now_s()}
+        self.records['llm_outputs'].append(record)
+        if not result.ok:
+            record['issues'] = [vars(i).copy() for i in result.issues]
+            self.finish(intake, 1, [MissionValidationIssue(code=i.code, detail=i.detail)
+                                    for i in result.issues])
+            return
+        built = stage3.build_update(result.meaning, ctx, self.robot_names,
+                                    map_bounds(self.targets),
+                                    self.interpreter.config.stage3_options())
+        record.update(update_json=built.update, checks=built.categories, notes=built.notes)
+        if not built.ok:
+            record['issues'] = [vars(i).copy() for i in built.issues]
+            self.finish(intake, 2, [MissionValidationIssue(code=i.code, target_id=i.target_id,
+                                                           detail=i.detail)
+                                    for i in built.issues])
+            return
+        c = self.competition
+        mission_id = self.plan.mission_id or intake.mission_id
+        request = SubmitRescueUpdate.Request(
+            run_id=c.run_id, map_id=c.map_id, map_revision=c.map_revision,
+            target_revision=c.target_revision, mission_id=mission_id,
+            update_id=intake.mission_id, base_revision=self.plan.revision,
+            update_json=json.dumps(built.update))
+        record.update(mission_id=mission_id, update_id=intake.mission_id,
+                      base_revision=self.plan.revision)
+        self.updating[intake.mission_id] = [
+            intake, None, time.monotonic(), request, built, record]
+
+    def tick_updates(self):
+        """Call the update service for checked updates and finish their intakes."""
+        for mid, (intake, future, started, request, built, record) in list(
+                self.updating.items()):
+            if future is not None and future.done():
+                del self.updating[mid]
+                try:
+                    reply = future.result()
+                except Exception as exc:
+                    self.finish(intake, 2, [MissionValidationIssue(code=0, detail=str(exc))])
+                    continue
+                record.update(accepted=reply.accepted, revision=reply.revision,
+                              message=reply.message)
+                if reply.accepted:
+                    self.plan.accept(built.update, request.mission_id, reply.revision)
+                    self.finish(intake, 3, [])
+                else:
+                    # A refusal carries the current revision; the next update starts from it.
+                    self.plan.revision = reply.revision
+                    self.finish(intake, 2, [MissionValidationIssue(
+                        code=0, detail=f'协调器拒绝：{reply.message}')])
+            elif time.monotonic() - started > self.contract['timeouts_s']['validate_mission']:
+                del self.updating[mid]
+                if future is not None:
+                    future.cancel()
+                record['message'] = 'update service timeout'
+                self.finish(intake, 2, [MissionValidationIssue(
+                    code=0, detail='更新服务超时；协调器那边结果未知')])
+            elif future is None and self.update_client.service_is_ready():
+                self.updating[mid][1] = self.update_client.call_async(request)
+
+    def export(self, _request, response):
+        """Write instructions.json and llm_outputs.json; times count from the Stage 3 start."""
+        if self.stage_started is None:
+            response.message = 'Stage 3 has not started; nothing to export'
+            return response
+        frozen = self.targets_path.resolve()
+        if self.export_dir:
+            directory = Path(self.export_dir)
+        elif frozen.parent.name == 'task1':
+            # Run directory layout: <run>/task1/targets.json -> <run>/exports/interpreter.
+            directory = frozen.parents[1] / 'exports' / 'interpreter'
+        else:
+            response.message = 'set the export_dir parameter (no run directory found)'
+            return response
+        zero = self.stage_started
+
+        def since(stamp):
+            return None if stamp is None else round(stamp - zero, 3)
+
+        instructions = [dict(r, received_at_s=since(r.pop('received_at', None)))
+                        for r in (dict(r) for r in self.records['instructions'])]
+        outputs = [dict(r, replied_at_s=since(r.pop('replied_at', None)))
+                   for r in (dict(r) for r in self.records['llm_outputs'])]
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            for name, rows in (('instructions.json', instructions),
+                               ('llm_outputs.json', outputs)):
+                (directory / name).write_text(json.dumps(
+                    {'format': 'interpreter-draft-1', 'stage_started_at': zero, name[:-5]: rows},
+                    ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+        except OSError as error:
+            response.message = str(error)
+            return response
+        response.success = True
+        response.message = str(directory)
+        return response
 
     def destroy_node(self):
         self.worker.shutdown(wait=False, cancel_futures=True)
@@ -64,6 +281,10 @@ class MissionInterpreter(ContextNode):
         response.accepted = True
         response.mission_id = 'mission-' + uuid4().hex
         response.message = 'received; interpretation and validation are asynchronous'
+        if self.stage3:
+            self.records['instructions'].append({
+                'instruction_id': response.mission_id, 'run_id': request.run_id,
+                'text': request.original_instruction, 'received_at': self.now_s()})
         intake = MissionIntakeResult(run_id=request.run_id, mission_id=response.mission_id,
                                      original_instruction=request.original_instruction,
                                      received_at=self.get_clock().now().to_msg(),
@@ -85,7 +306,8 @@ class MissionInterpreter(ContextNode):
             # The model text is recorded verbatim; steps are derived from it by code.
             intake.model_name = config.spec.name
             intake.model_version = 'llama.cpp-a7a98e0'
-            intake.prompt_version = config.prompt_version
+            intake.prompt_version = (config.stage3_prompt_version if self.stage3
+                                     else config.prompt_version)
             intake.raw_model_output = trace.raw
             self.get_logger().info(
                 f'{intake.mission_id}: model path, {trace.elapsed_s:.2f}s, '
@@ -101,6 +323,11 @@ class MissionInterpreter(ContextNode):
     def interpreted(self, intake, future):
         """Publish a failed intake, or queue the candidate plan for validation."""
         try:
+            if self.stage3:
+                result, ctx = future.result()
+                self.record(intake, result)
+                self.updated(intake, result, ctx)
+                return
             result = future.result()
             self.record(intake, result)
             if not result.ok:
@@ -125,7 +352,23 @@ class MissionInterpreter(ContextNode):
         except Exception as exc:
             self.finish(intake, 1, [MissionValidationIssue(code=12, detail=str(exc))])
 
+    def start(self, intake, registry):
+        """Hand one instruction to the worker thread."""
+        if not self.stage3:
+            self.working = (intake, self.worker.submit(
+                self.interpreter.interpret, intake.original_instruction, registry))
+        elif self.competition is None:
+            self.finish(intake, 1, [MissionValidationIssue(
+                code=110, detail='no /competition/state yet')])
+        else:
+            ctx = self.stage3_context()
+            self.working = (intake, self.worker.submit(
+                lambda text: (self.interpreter.interpret_update(text, ctx), ctx),
+                intake.original_instruction))
+
     def tick(self):
+        if self.stage3:
+            self.tick_updates()
         if self.working is not None and self.working[1].done():
             self.interpreted(*self.working)
             self.working = None
@@ -140,9 +383,7 @@ class MissionInterpreter(ContextNode):
                 except Exception as exc:
                     self.finish(intake, 1, [MissionValidationIssue(code=12, detail=str(exc))])
                 else:
-                    future = self.worker.submit(self.interpreter.interpret,
-                                                intake.original_instruction, registry)
-                    self.working = (intake, future)
+                    self.start(intake, registry)
         for mid, (intake, future, started) in list(self.pending.items()):
             if future is not None and future.done():
                 del self.pending[mid]

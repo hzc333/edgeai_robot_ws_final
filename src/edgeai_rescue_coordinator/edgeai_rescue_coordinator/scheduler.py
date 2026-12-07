@@ -247,7 +247,7 @@ class DependencyScheduler:
                       'cancel': StepState.CANCELLED}[kind]
             step.update(state=int(target), reason=deepcopy(reason))
             if kind == 'complete':
-                step.update(completed_at=deepcopy(stamp), reason=_reason())
+                step.update(completed_at=deepcopy(stamp), reason=_reason(detail=reason['detail']))
             elif reason['code'] == Reason.NONE:
                 step['reason'] = _reason(Reason.INTERNAL_ERROR if kind == 'fail'
                                          else Reason.USER_REQUEST)
@@ -265,7 +265,7 @@ class DependencyScheduler:
                          'mission_id': self._plan['mission_id'], 'state': int(self._state),
                          'steps': list(self._steps.values()), 'reason': self._reason})
 
-    def revised(self, additions, replacements, stamp, *, requeue=()):
+    def revised(self, additions, replacements, stamp, *, requeue=(), cancel_pending=()):
         """Validate a revision without changing this scheduler or its completed steps."""
         if self._state == MissionState.ABORTED or _time(stamp) < _time(self._header['stamp']):
             raise ValueError('mission cannot accept an update in its current state')
@@ -275,10 +275,16 @@ class DependencyScheduler:
                     or replacement['target_id'] != self._steps[sid]['target_id']):
                 raise ValueError(f'{sid}: expected a pending or active step with the same target')
         requeue = set(requeue)
+        cancel_pending = set(cancel_pending)
         if requeue.intersection(replacements) or any(
                 sid not in self._steps or self._steps[sid]['state'] != StepState.IN_PROGRESS
                 for sid in requeue):
             raise ValueError('only unchanged active steps can be requeued')
+        if cancel_pending.intersection(replacements.keys() | requeue) or any(
+                sid not in self._steps or self._steps[sid]['state'] not in (
+                    StepState.WAITING_FOR_PREDECESSORS, StepState.READY)
+                for sid in cancel_pending):
+            raise ValueError('only unchanged pending steps can be cancelled immediately')
         plan = dict(self._plan, header=dict(self._header, stamp=stamp), steps=[
             *(replacements.get(sid, step) for sid, step in self._definitions.items()), *additions,
         ])
@@ -286,6 +292,9 @@ class DependencyScheduler:
         for sid in self._steps.keys() - replacements.keys() - requeue:
             revised._steps[sid] = deepcopy(self._steps[sid])
             revised._last[sid] = self._last[sid]
+        for sid in cancel_pending:
+            revised._steps[sid].update(state=int(StepState.CANCELLED),
+                                       reason=_reason(Reason.USER_REQUEST))
         revised._state = MissionState.EXECUTING if any(
             step['state'] == StepState.IN_PROGRESS for step in revised._steps.values()
         ) else MissionState.IDLE

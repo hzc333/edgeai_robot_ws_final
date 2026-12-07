@@ -23,9 +23,14 @@ from .model import Target
 from .scheduling import footprint, polygon_gap
 
 
+MAX_STAGE3_ROBOTS = 3
+PROVISIONAL_DWELL_S = 10.0
+PROVISIONAL_DWELL_DETAIL = 'Stage 3 provisional assistance dwell met'
+
+
 def scoring_radius(count):
-    """Draft Stage 2 distances, also used by Stage 3 for one or two robots."""
-    return {1: 0.5, 2: 0.7}[count]
+    """Draft distances and the provisional radius for extra assistance."""
+    return 0.5 if count == 1 else 0.7
 
 
 @dataclass(frozen=True)
@@ -38,16 +43,17 @@ class VirtualTarget:
 
 @dataclass(frozen=True)
 class StepUpdate:
-    """Full replacement or addition of a local Stage 3 step definition."""
+    """Addition, replacement or cancellation of a Stage 3 step."""
 
     operation: str
     step_id: str
-    target_id: str
-    robot_count: int
+    target_id: str = ''
+    robot_count: int = 0
     required_robot_ids: tuple = ()
     predecessor_step_ids: tuple = ()
     priority: int = 0
     release_step_ids: tuple = ()
+    excluded_robot_ids: tuple = ()
 
 
 def parse_update(payload):
@@ -63,18 +69,26 @@ def parse_update(payload):
         if not isinstance(row, dict):
             raise ValueError('each step must be an object')
         row = dict(row)
-        for key in ('required_robot_ids', 'predecessor_step_ids', 'release_step_ids'):
+        operation = row.get('operation')
+        if (not isinstance(row.get('step_id'), str) or not row['step_id']
+                or operation not in ('ADD', 'MODIFY', 'CANCEL')):
+            raise ValueError('expected ADD, MODIFY or CANCEL with a nonempty step_id')
+        if operation == 'CANCEL':
+            if row.keys() != {'operation', 'step_id'}:
+                raise ValueError('CANCEL only accepts operation and step_id')
+            steps.append(StepUpdate(**row))
+            continue
+        if not isinstance(row.get('target_id'), str) or not row['target_id']:
+            raise ValueError('ADD and MODIFY require a nonempty target_id')
+        for key in ('required_robot_ids', 'excluded_robot_ids', 'predecessor_step_ids',
+                    'release_step_ids'):
             if key in row:
                 values = row[key]
                 if (not isinstance(values, list) or not all(
                         isinstance(value, str) and value for value in values)):
                     raise ValueError(f'{key} must be an array of nonempty IDs')
                 row[key] = tuple(values)
-        step = StepUpdate(**row)
-        if not all(isinstance(s, str) and s for s in (
-                step.step_id, step.target_id, step.operation)):
-            raise ValueError('step_id, target_id and operation must be nonempty strings')
-        steps.append(step)
+        steps.append(StepUpdate(**row))
     targets = []
     for row in data.get('virtual_targets', []):
         if (not isinstance(row, dict) or row.keys() != {'target_id', 'position'}
@@ -84,7 +98,7 @@ def parse_update(payload):
     return steps, targets
 
 
-def plan_slots(target_id, center, count, rules, grid, settings):
+def plan_slots(target_id, center, count, rules, grid, settings, *, fixed=(), allow_slot=None):
     """Find a bounded, deterministic layout of map-safe stopping positions."""
     cell = grid.cell(center)
     if not (0 <= cell[0] < grid.width and 0 <= cell[1] < grid.height):
@@ -94,6 +108,11 @@ def plan_slots(target_id, center, count, rules, grid, settings):
     extent = radius - rules.tolerance
     if extent <= 0:
         raise ValueError(f'{target_id}: stopping tolerance leaves no room in the rescue region')
+    if fixed:
+        if any(math.dist(pose[:2], center) + rules.tolerance > radius for pose in fixed):
+            raise ValueError(f'{target_id}: existing parking lies outside the rescue region')
+        grid.validate_parking([Target(target_id, 0, center, radius, len(fixed), 0, fixed)],
+                              settings)
     poses = [(center[0], center[1], yaw) for yaw in (0.0, math.pi / 2)] if count == 1 else []
     for fraction in (0.65, 1.0):
         for i in range(8):
@@ -103,6 +122,8 @@ def plan_slots(target_id, center, count, rules, grid, settings):
                           (angle + math.pi) % (2 * math.pi)))
     safe = []
     for pose in poses:
+        if allow_slot and not allow_slot(pose):
+            continue
         if not grid.free(grid.cell(pose[:2])):
             continue
         try:
@@ -111,7 +132,9 @@ def plan_slots(target_id, center, count, rules, grid, settings):
             continue
         safe.append((pose, footprint(*pose, settings)))
     margin = settings.entry_clearance_m + 2 * rules.arrival
-    for layout in combinations(safe, count):
+    fixed_footprints = tuple((pose, footprint(*pose, settings)) for pose in fixed)
+    for extra in combinations(safe, count - len(fixed)):
+        layout = fixed_footprints + extra
         if all(polygon_gap(a[1], b[1]) > margin for a, b in combinations(layout, 2)):
             slots = tuple(pose for pose, _ in layout)
             zones = [{'pose': {

@@ -14,6 +14,7 @@
 
 """The intermediate format is turned into steps by code, never by the model."""
 
+import dataclasses
 import json
 
 from conftest import relations
@@ -141,6 +142,22 @@ def test_malformed_intermediate_is_rejected(value):
         to_steps(value)
 
 
+def test_a_repeated_target_is_merged_into_its_first_place(policy, step_validator):
+    # Card 10a: "Rescue T4, then T5, and finally T4 again" failed with "appears in more than
+    # one place" although the policy merges duplicates.
+    value = {'ok': True, 'priority': [], 'time_limits': [], 'named_robots': [],
+             'groups': [g(['T4']), g(['T5'], [1]), g(['T4'], [2]), g(['T6'], [3])]}
+    with pytest.raises(ConversionError, match='more than one place'):
+        to_steps(value)
+    steps, notes = convert(value, 'Rescue T4, then T5, then T4 again, then T6.', policy)
+    step_validator(steps)
+    assert relations(steps) == {'T4': [], 'T5': ['T4'], 'T6': ['T4']}
+    assert notes == ['T4 出现两次，已合并成一步（策略 duplicate_target=merge）']
+    keep_both = dataclasses.replace(policy, duplicate_target='keep_both')
+    with pytest.raises(ConversionError, match='more than one place'):
+        convert(value, 'Rescue T4, then T5, then T4 again, then T6.', keep_both)
+
+
 def test_targets_in_text_are_canonical_and_ordered():
     assert targets_in_text('Rescue t3, then ＴＣ1 and T3 again; robot_2 waits.') == ['T3', 'TC1']
 
@@ -164,8 +181,11 @@ def test_semantic_check(planned, problem):
     ('Address all targets except TC2; treat T2 as critical', {'TC2'}),
     ('skip T3 if you have to, main goal is T1 and TC2', set()),
     ('if time runs short skip T5 and T2 and make sure T1 gets done', set()),
+    ('Do not save T3. Rescue T5 and T1.', {'T3'}),
+    ("Don't rescue T2 before T1 is done.", set()),
     ('Rescue T1 and T2.', set()),
-], ids=['skip', 'scratch', "don't touch", 'except', 'conditional skip', 'if ... skip', 'none'])
+], ids=['skip', 'scratch', "don't touch", 'except', 'conditional skip', 'if ... skip',
+        'do not save', "don't rescue before", 'none'])
 def test_excluded_targets(instruction, excluded):
     assert excluded_in_text(instruction) == excluded
 
