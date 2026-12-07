@@ -48,14 +48,16 @@ ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1 hardware
 python tools/robot_preflight.py --robot robot_1      # 另开终端；检查 RealSense 的话题和帧名
 ```
 
-`real_robot.launch.py` 启动 `robot_state_publisher` 和 `base_driver`，自动读取 `config/real_robot/robot_1_base_driver.yaml`（有的话）。相机安装位置用 `camera_x`、`camera_y`、`camera_z`、`camera_pitch` 给（从 `base_footprint` 量，默认是组织方的安装值，见清单第 2 节）；探索用的机器人加 `detector:=true` 启动目标检测。之后软件栈用下面的命令启动（`nav_profile:=real` 加上实机导航参数 `nav2_real.yaml`）。第一次运动前按清单第 6 节把限速调低。
+`real_robot.launch.py` 启动 `robot_state_publisher` 和 `base_driver`，自动读取 `config/real_robot/robot_1_base_driver.yaml`（有的话）。相机安装位置（从 `base_footprint` 量，见清单第 2 节）取该车的相机文件（见本节末尾），没有时取组织方的安装值，也可以用 `camera_x`、`camera_y`、`camera_z`、`camera_pitch` 临时给；探索用的机器人加 `detector:=true` 启动目标检测。之后软件栈用下面的命令启动（`nav_profile:=real` 加上实机导航参数 `nav2_real.yaml`）。第一次运动前按清单第 6 节把限速调低。
 
 ```bash
 ros2 launch edgeai_robot_bringup robot_stack.launch.py robot_id:=robot_1 use_sim_time:=false \
   nav_mode:=amcl nav_profile:=real
 ```
 
-比赛用的整套启动 `task1.launch.py` 目前只支持仿真（机器人一侧在 Gazebo 里启动、`use_sim_time` 固定为 true），实机的整套启动还没做；单台机器人的建图、定位和导航测试按上面分开启动。
+单台机器人的建图、定位和导航测试按上面分开启动；比赛用的整套启动见第 6 节。
+
+相机安装位置量好后写进 `config/real_robot/<robot_id>_camera.yaml`（键 `camera_x`、`camera_y`、`camera_z`、`camera_pitch`，可以只写量过的几项），和底盘标定文件一样提交进仓库；`real_robot.launch.py` 和第 6 节的整套启动都会读它，启动参数给了的项优先。
 
 ## 5. 底盘标定（tools/base_calibration.py）
 
@@ -73,7 +75,54 @@ ros2 launch edgeai_robot_bringup robot_stack.launch.py robot_id:=robot_1 use_sim
 - 标完后启动 `real_robot.launch.py` 和看门狗，低速落地开一段，看 `/robot_1/odom` 的速度是否跟随 `cmd_vel`，振荡就减小 `kp`、`ki`（写进同一文件）。
 - 标定文件提交进仓库（一台机器人一个文件）。
 
-## 6. 不接机器人的演练
+## 6. 整套比赛启动（边缘节点 + 每台机器人）
+
+`task1.launch.py simulation:=false` 把整套系统分到各台机器上：边缘节点一个 `side:=edge`，每台机器人一个 `side:=robots robot:=robot_N`。所有机器用同一个 `run_id`、同样的 `scenario:=midterm rescue:=frozen`，中间件按第 3 节设好，时钟用 chrony 同步（`real_robot_checklist.md` 第 5 节）。
+
+机器人一侧启动的内容：
+
+- 硬件：`real_robot.launch.py`（`robot_state_publisher`、`base_driver`，读该车的标定文件和相机文件）。`hardware:=none`（默认）表示组织方的驱动已经按第 4 节在终端 1 里运行；驱动装在本仓库的环境里时用 `hardware:=robp`。
+- 软件栈：看门狗、`robot_agent`、Nav2（`use_sim_time:=false`、`nav_profile:=real`），等地图和 TF 就绪后才启动（门控最多等 600 s，所以机器人可以比边缘节点先启动）。
+- robot_1：SLAM（`slam_runner`，由边缘节点的 `map_manager` 启停）、地图坐标系 `robot_1/arena_odom`。
+- 探索的两台（robot_1、robot_2）：目标检测（RealSense 话题）和检测记录，记录写在机器人本机的 `runs/<run_id>/detections`。
+- `parked_robots:=robot_3,robot_4` 时，这两台在起点停着等 Task 2A。
+
+先生成一个 `run_id`，在每台机器上都用它：
+
+```bash
+run_id=run-$(date -u +%Y%m%dT%H%M%SZ)-$(openssl rand -hex 4)
+```
+
+边缘节点（`pixi shell` 后 `source install/setup.bash`）：
+
+```bash
+ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=edge \
+  scenario:=midterm rescue:=frozen parked_robots:=robot_3,robot_4 run_id:=$run_id \
+  run_mode:=development
+```
+
+每台机器人（先按第 4 节在终端 1 启动组织方的驱动，`robot_N` 换成该车）：
+
+```bash
+ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots robot:=robot_N \
+  scenario:=midterm rescue:=frozen parked_robots:=robot_3,robot_4 run_id:=$run_id \
+  run_mode:=development
+```
+
+只上两台时去掉 `parked_robots`。起点：地图坐标系是场地坐标系，原点在场地左下角，机器人按 `config/competition_parameters.yaml` 的 `start_poses` 摆放（`midterm_robot_1` (0.5, 0.5)、`midterm_robot_2` (1.2, 0.5)、`start_robot_3` (1.9, 0.5)、`start_robot_4` (2.6, 0.5)，都朝 +y），3 m × 3 m 的测试场地放得下；位置不同时改场景文件里的值。
+
+各阶段由操作员命令推进（`src/edgeai_system_manager/README.md`），在边缘节点上：
+
+```bash
+python tools/competition_operator.py status --run-id $run_id
+python tools/competition_operator.py start --run-id $run_id     # 之后 handover、task2a、freeze、task2b、finish
+```
+
+Task 2B 的解释器默认每条指令先交本地模型（`model_veto`），边缘节点上要先运行 llama-server（`src/edgeai_mission_interpreter/README.md`）；只测链路时在启动边缘节点前设 `EDGEAI_MODEL_MODE=stacked`。
+
+一次启动失败退出后，先 `ps` 看有没有它留下的节点（例如 `slam_runner` 和它启动的 `slam_toolbox`），停掉再重启：同名的旧节点会让新的 SLAM 配置失败。
+
+## 7. 不接机器人的演练
 
 笔记本上用假电机板走一遍第 4、5 节（`fake_motor_board` 与 `robp_phidgets` 话题、消息相同）：
 
@@ -83,7 +132,9 @@ ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1 hardware
 ros2 run edgeai_robot_bringup fake_motor_board --ros-args -r __ns:=/robot_1
 ```
 
-## 7. 还没定的
+第 6 节的整套启动也可以在一台笔记本上用假电机板空跑，检查各节点能否启动（没有 LiDAR，所以地图出不来，机器人的软件栈停在地图门控前）：边缘节点那条命令照用，机器人那条加 `hardware:=fake`，每台机器人开一个终端。
+
+## 8. 还没定的
 
 - 组织方的驱动装在系统 ROS 还是他们自己的 Pixi 环境里（决定终端 1 怎么准备），以及 Wi-Fi 下用哪种中间件：建议直接问组织方。
 - 相机：还没在实机上验证过。第一次上机时确认 RealSense 驱动装在组织方的环境里、图像 15 Hz、`robot_preflight.py` 通过，并按清单第 2 节量安装位置和彩色光心偏移。

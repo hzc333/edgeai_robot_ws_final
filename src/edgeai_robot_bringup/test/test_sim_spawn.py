@@ -75,6 +75,24 @@ def camera_joint(mappings):
     return [float(v) for v in match.group(2).split()], [float(v) for v in match.group(1).split()]
 
 
+def test_real_camera_mount_falls_back_to_the_robot_file_then_the_organizers(tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        'real_robot_launch', ROOT / 'src/edgeai_robot_bringup/launch/real_robot.launch.py')
+    real_robot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real_robot)
+    empty = dict.fromkeys(real_robot.CAMERA_MOUNT, '')
+    assert real_robot.camera_mount(tmp_path, 'robot_1', empty) == real_robot.ORGANIZER_MOUNT
+    (tmp_path / 'real_robot').mkdir()
+    (tmp_path / 'real_robot' / 'robot_1_camera.yaml').write_text(
+        'camera_z: 0.12\ncamera_pitch: -0.05\n')
+    mount = real_robot.camera_mount(tmp_path, 'robot_1', {**empty, 'camera_pitch': '0.1'})
+    assert mount == {'camera_x': '0.090', 'camera_y': '0.0175', 'camera_z': '0.12',
+                     'camera_pitch': '0.1'}
+    (tmp_path / 'real_robot' / 'robot_1_camera.yaml').write_text('camera_roll: 0.1\n')
+    with pytest.raises(RuntimeError):
+        real_robot.camera_mount(tmp_path, 'robot_1', empty)
+
+
 def test_camera_mount_is_given_from_base_footprint():
     # base_link lies wheel_x (0.0875 m) behind and wheel_radius (0.049 m) above
     # base_footprint; the camera joint hangs off base_link.

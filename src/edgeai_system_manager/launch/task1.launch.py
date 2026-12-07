@@ -12,7 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Task 1 entry point with stable run identity and optional simulation."""
+"""
+Task 1 entry point with stable run identity and optional simulation.
+
+With simulation:=false the system runs on real machines: side:=edge on the edge node and
+side:=robots robot:=robot_N on each robot, all with the same run_id. A robot's side is
+its hardware (real_robot.launch.py), its stack with the real-robot Nav2 profile and, for
+the Task 1 robots, target detection; robot_1 also runs SLAM (slam_runner).
+"""
 
 import json
 from pathlib import Path
@@ -29,6 +36,10 @@ from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+# Camera mount arguments passed on to real_robot.launch.py when given.
+CAMERA_MOUNT = ('camera_x', 'camera_y', 'camera_z', 'camera_pitch')
+REAL_GATE_TIMEOUT_S = 600.0
 
 
 def setup(context):
@@ -52,6 +63,14 @@ def setup(context):
         raise ValueError("side must be 'all', 'edge' or 'robots'")
     if side != 'all' and not value('run_id').startswith('run-'):
         raise ValueError('side:=edge|robots needs an explicit run_id:=run-...')
+    sim = value('simulation').lower() == 'true'
+    # Real robots each run their own side: robot:= names the robot of this machine.
+    robot = value('robot')
+    if not sim and side == 'all':
+        raise ValueError('simulation:=false runs side:=edge on the edge node and '
+                         'side:=robots robot:=robot_N on each robot')
+    if bool(robot) != (not sim and side == 'robots'):
+        raise ValueError('robot:= is for side:=robots with simulation:=false, and needed there')
     # scenario:=midterm (midterm check arena): robot_2 parked in the start area, the SLAM
     # map in the arena frame, target detection and fusion and the rescue coordinator;
     # with rescue:=midterm robot_1 drives back to its start pose once exploration ends.
@@ -77,6 +96,10 @@ def setup(context):
             raise ValueError('scenario:=midterm uses target fusion, not mock_targets')
     if not robots or robots[0] != 'robot_1' or len(set(robots)) != len(robots):
         raise ValueError('robots must start with robot_1 and contain no duplicates')
+    if robot and robot not in robots:
+        raise ValueError(f'robot:={robot} is not one of the robots {robots}')
+    # The robots this launch starts the robot side of.
+    local = [robot] if robot else robots
     if side == 'robots':
         # The run store belongs to the edge node; a robot only reads whether a map exists.
         snapshot = runs / run_id / 'system/map_snapshot.json'
@@ -89,7 +112,6 @@ def setup(context):
             atomic_bytes(active, (run_id + '\n').encode())
         finally:
             store.close()
-    sim = value('simulation').lower() == 'true'
     shared = {'use_sim_time': sim, 'config_dir': str(config), 'run_mode': mode}
     exploration = Path(get_package_share_directory('edgeai_exploration'))
     manager = {'run_id': run_id, 'runs_root': str(runs), 'robot_ids': robots,
@@ -128,25 +150,35 @@ def setup(context):
         Node(package='edgeai_exploration', executable='exploration_coordinator', output='screen',
              parameters=[shared, explorer]),
     ]
-    if side != 'all':
+    if side != 'all' and 'robot_1' in local:
         robot_side.append(Node(
             package='edgeai_exploration', executable='slam_runner', name='slam_runner',
             namespace='robot_1', output='screen',
             parameters=[{'use_sim_time': sim, 'slam_params': mapping['slam_params'],
                          'odom_frame': mapping.get('odom_frame', 'robot_1/odom')}]))
+    detecting = [r for r in task1_robots if r in local] if midterm else []
     if midterm:
         perception = {'use_sim_time': sim, 'run_mode': mode, 'config_dir': str(config)}
-        robot_side += [Node(package='edgeai_target_perception', executable='target_detector',
-                            name='target_detector', namespace=robot, output='screen',
-                            parameters=[perception, {'robot_id': robot, 'use_depth': False}])
-                       for robot in task1_robots]
+        # A real robot's detector starts with its hardware, on the RealSense topics.
+        if sim:
+            robot_side += [Node(package='edgeai_target_perception',
+                                executable='target_detector', name='target_detector',
+                                namespace=r, output='screen',
+                                parameters=[perception, {'robot_id': r, 'use_depth': False}])
+                           for r in detecting]
         # The recorder draws on the raw camera images, so it runs with the robots: on the
         # edge node it would pull every image across the network.
-        robot_side.append(
-            Node(package='edgeai_target_perception', executable='detection_recorder',
-                 name='detection_recorder', output='screen',
-                 parameters=[{'use_sim_time': sim, 'robot_ids': ','.join(task1_robots),
-                              'output_dir': str(runs / run_id / 'detections')}]))
+        if detecting:
+            robot_side.append(
+                Node(package='edgeai_target_perception', executable='detection_recorder',
+                     name=f'detection_recorder_{robot}' if robot else 'detection_recorder',
+                     output='screen',
+                     parameters=[{'use_sim_time': sim, 'robot_ids': ','.join(detecting),
+                                  'output_dir': str(runs / run_id / 'detections')}],
+                     remappings=[] if sim else [
+                         (f'/{r}/camera/{topic}', f'/{r}/camera/color/{real}')
+                         for r in detecting for topic, real in (
+                             ('image', 'image_raw'), ('camera_info', 'camera_info'))]))
         edge.append(
             Node(package='edgeai_target_perception', executable='target_fusion',
                  name='target_fusion', output='screen',
@@ -167,10 +199,11 @@ def setup(context):
                      name='coordinator', output='screen',
                      parameters=[{'use_sim_time': sim, 'config_dir': str(config),
                                   'robot_ids': ','.join(robots), 'frozen_targets': targets,
+                                  'platform': 'gazebo' if sim else 'real',
                                   'parameters_file': str(runs / run_id /
                                                          'system/parameters.yaml'),
                                   'output_dir': str(runs / run_id / 'rescue/frozen')}],
-                     additional_env={'GZ_PARTITION': 'edgeai-' + run_id}),
+                     additional_env={'GZ_PARTITION': 'edgeai-' + run_id} if sim else {}),
                 *(Node(package=package, executable=executable, output='screen',
                        parameters=[{'use_sim_time': sim, 'config_dir': str(config),
                                     'frozen_targets': targets}])
@@ -182,9 +215,9 @@ def setup(context):
             raise ValueError('mock_targets requires development mode')
         edge.append(Node(package='edgeai_system_manager', executable='mock_empty_targets',
                          output='screen', parameters=[shared]))
+    bringup = Path(get_package_share_directory('edgeai_robot_bringup'))
     if sim:
         robot_side.insert(0, SetEnvironmentVariable('GZ_PARTITION', 'edgeai-' + run_id))
-        bringup = Path(get_package_share_directory('edgeai_robot_bringup'))
         # world:= replaces the midterm arena with another one in the same frame and start
         # area, e.g. a practice arena from tools/generate_practice_arena.py.
         # Only the Task 1 robots run a target detector; the others get no camera sensor.
@@ -199,6 +232,18 @@ def setup(context):
             launch_arguments={**world[1], 'stack': 'false',
                               'headless': value('headless'), 'rviz': value('rviz'),
                               'config_dir': str(config)}.items()))
+    elif side == 'robots':
+        # The robot's hardware: robot_state_publisher, base_driver, and the organizers'
+        # drivers with hardware:=robp (hardware:=none: already running in their own
+        # environment, docs/real_robot_deploy.md).
+        mount = {name: value(name) for name in CAMERA_MOUNT if value(name)}
+        robot_side.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
+            str(bringup / 'launch/real_robot.launch.py')),
+            launch_arguments={'robot_id': robot, 'hardware': value('hardware'),
+                              'detector': str(robot in detecting).lower(),
+                              'run_mode': mode, 'config_dir': str(config),
+                              **mount}.items()))
+    if side != 'edge':
         # midterm: map is the arena frame (robot_1/arena_odom); robot_2 and the parked
         # robots stay visible at their start poses until relocalized for TASK2A.
         # Every key for every robot: launch arguments of an include are global, so an
@@ -211,28 +256,33 @@ def setup(context):
                       **{r: {'odom_origin_pose_id': '', 'parked_start_pose_id': f'start_{r}'}
                          for r in parked}}
                      if midterm else {})
-        if midterm:
+        if midterm and 'robot_1' in local:
             # SLAM needs robot_1/arena_odom before the stacks (and their identical copy of
             # this static transform) start after the map/TF gate below.
             start = resolve_parameters(mode, config).require(
                 'localization.start_poses')['midterm_robot_1']
             robot_side.append(Node(
                 package='tf2_ros', executable='static_transform_publisher',
-                name='robot_1_arena_odom', output='screen', parameters=[{'use_sim_time': True}],
+                name='robot_1_arena_odom', output='screen', parameters=[{'use_sim_time': sim}],
                 arguments=['--x', str(start['x']), '--y', str(start['y']),
                            '--yaw', str(start['yaw']), '--frame-id', 'robot_1/arena_odom',
                            '--child-frame-id', 'robot_1/odom']))
         # Start only after observed map and TF readiness, independent of machine speed.
         stacks = [IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(bringup / 'launch/robot_stack.launch.py')),
-            launch_arguments={'robot_id': robot, 'run_mode': mode, 'use_sim_time': 'true',
+            launch_arguments={'robot_id': r, 'run_mode': mode,
+                              'use_sim_time': str(sim).lower(),
+                              'nav_profile': 'sim' if sim else 'real',
                               'config_dir': str(config), 'require_competition_state': 'true',
-                              'nav_mode': ('slam' if robot == 'robot_1' and not frozen_map
+                              'nav_mode': ('slam' if r == 'robot_1' and not frozen_map
                                            else 'amcl'),
-                              **placement.get(robot, {})}.items())
-                  for robot in robots]
+                              **placement.get(r, {})}.items())
+                  for r in local]
+        # A real robot may start before the edge node and robot_1's SLAM: it waits longer.
         gate = Node(package='edgeai_exploration', executable='wait_mapping', output='screen',
-                    parameters=[{'use_sim_time': True, 'require_tf': not frozen_map}])
+                    name=f'wait_mapping_{robot}' if robot else 'wait_mapping',
+                    parameters=[{'use_sim_time': sim, 'require_tf': not frozen_map,
+                                 'timeout_s': 90.0 if sim else REAL_GATE_TIMEOUT_S}])
 
         def mapping_ready(event, context):
             del context
@@ -274,7 +324,19 @@ def generate_launch_description():
                                           'relocalize where Task 2A left them'),
         DeclareLaunchArgument('side', default_value='all',
                               description='all | edge | robots: everything, only the edge-node '
-                                          'processes, or only the robots with the simulation'),
+                                          'processes, or only the robots (with the '
+                                          'simulation, or robot:= on a real robot)'),
+        DeclareLaunchArgument('robot', default_value='',
+                              description='simulation:=false, side:=robots: the robot this '
+                                          'machine runs (robot_1 ... robot_4)'),
+        DeclareLaunchArgument('hardware', default_value='none',
+                              description='robot:= only, passed to real_robot.launch.py: '
+                                          "none (the organizers' drivers already run), robp "
+                                          '(start them here) or fake (no robot)'),
+        *(DeclareLaunchArgument(name, default_value='',
+                                description='robot:= only: camera mount for '
+                                            'real_robot.launch.py (default: its value)')
+          for name in CAMERA_MOUNT),
         DeclareLaunchArgument('world', default_value='',
                               description='scenario:=midterm: SDF world in the midterm arena '
                                           'frame (default: the midterm arena)'),

@@ -292,7 +292,7 @@ ros2 launch edgeai_robot_bringup real_robot.launch.py hardware:=fake
 | `hardware` | `robp` | `robp`：包含`robot_drivers.launch.py`；`none`：驱动已在别处运行；`fake`：`fake_motor_board` |
 | `lidar`、`lidar_port` | `true`、`/dev/rplidar` | 只用于`hardware:=robp` |
 | `camera`、`camera_depth` | `true`、`false` | RealSense和对齐到彩色的深度图（`hardware:=robp`时传给`robot_drivers.launch.py`）；`camera_depth`也决定检测用不用深度 |
-| `camera_x`、`camera_y`、`camera_z`、`camera_pitch` | 0.090、0.0175、0.105、0.0 | URDF中`camera_link`相对`base_footprint`的位置（m）和上仰角（rad），默认是组织方的安装值，要实测 |
+| `camera_x`、`camera_y`、`camera_z`、`camera_pitch` | 空 | URDF中`camera_link`相对`base_footprint`的位置（m）和上仰角（rad）；空的项取`config/real_robot/<robot_id>_camera.yaml`里实测的值，没有时取组织方的安装值（0.090、0.0175、0.105、0.0） |
 | `detector`、`run_mode` | `false`、`development` | 启动`target_detector`，订阅`camera/color/image_raw`、`camera/color/camera_info`（`image_frame_id:=camera_color_optical_frame`） |
 | `config_dir` | 搜索 | 仓库根目录`config/` |
 | `base_driver_params` | 空 | 标定参数文件；为空时用`config/real_robot/<robot_id>_base_driver.yaml`（存在的话） |

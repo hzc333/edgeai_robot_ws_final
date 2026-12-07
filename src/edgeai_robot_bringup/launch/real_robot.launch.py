@@ -31,9 +31,11 @@ base_driver reads its calibrated wheel constants and gains from
 (tools/base_calibration.py writes it); base_driver_params:=<yaml> names another file.
 
 The camera: robot_drivers.launch.py starts the RealSense (camera:=true). The URDF
-places camera_link where camera_x/y/z (from base_footprint) and camera_pitch say;
-the defaults are the organizers' mount (robp_launch frames_launch.xml: level,
-0.090 m ahead, 0.0175 m left, 0.105 m up), to be measured on each robot.
+places camera_link where camera_x/y/z (from base_footprint) and camera_pitch say.
+An argument left empty comes from <config_dir>/real_robot/<robot_id>_camera.yaml
+(the robot's measured mount, same keys) when that file has it, else from the
+organizers' mount (robp_launch frames_launch.xml: level, 0.090 m ahead, 0.0175 m
+left, 0.105 m up).
 detector:=true starts target_detector on the RealSense topics (only the exploring
 robots need it).
 """
@@ -51,6 +53,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, PushRosNamespace
 import xacro
+import yaml
 
 # What robot_drivers.launch.py's RealSense publishes, relative to the robot namespace.
 REALSENSE = {
@@ -59,7 +62,10 @@ REALSENSE = {
     'camera_depth_topic': 'camera/aligned_depth_to_color/image_raw',
     'image_frame_id': 'camera_color_optical_frame',
 }
-CAMERA_MOUNT = ('camera_x', 'camera_y', 'camera_z', 'camera_pitch')
+# The organizers' mount, used where neither an argument nor the robot's file gives one.
+ORGANIZER_MOUNT = {'camera_x': '0.090', 'camera_y': '0.0175', 'camera_z': '0.105',
+                   'camera_pitch': '0.0'}
+CAMERA_MOUNT = tuple(ORGANIZER_MOUNT)
 
 
 def base_driver_params(config_dir, robot_id, explicit=''):
@@ -68,6 +74,17 @@ def base_driver_params(config_dir, robot_id, explicit=''):
         return explicit
     path = Path(config_dir) / 'real_robot' / f'{robot_id}_base_driver.yaml'
     return str(path) if path.is_file() else ''
+
+
+def camera_mount(config_dir, robot_id, given):
+    """Camera mount: the non-empty arguments, else the robot's file, else the organizers'."""
+    path = Path(config_dir) / 'real_robot' / f'{robot_id}_camera.yaml'
+    measured = (yaml.safe_load(path.read_text()) or {}) if path.is_file() else {}
+    unknown = set(measured) - set(CAMERA_MOUNT)
+    if unknown:
+        raise RuntimeError(f'{path}: unknown keys {sorted(unknown)}')
+    return {name: str(given.get(name) or measured.get(name, ORGANIZER_MOUNT[name]))
+            for name in CAMERA_MOUNT}
 
 
 def _launch_setup(context, *args, **kwargs):
@@ -84,8 +101,9 @@ def _launch_setup(context, *args, **kwargs):
         os.path.join(get_package_share_directory('edgeai_robot_description'), 'urdf',
                      'edgeai_robot_real.urdf.xacro'),
         mappings={'robot_id': robot_id,
-                  **{name: LaunchConfiguration(name).perform(context)
-                     for name in CAMERA_MOUNT}}).toxml()
+                  **camera_mount(config_dir, robot_id,
+                                 {name: LaunchConfiguration(name).perform(context)
+                                  for name in CAMERA_MOUNT})}).toxml()
     nodes = [
         Node(package='robot_state_publisher', executable='robot_state_publisher',
              name='robot_state_publisher', output='screen',
@@ -137,14 +155,13 @@ def generate_launch_description():
         DeclareLaunchArgument('camera_depth', default_value='false',
                               description='RealSense depth aligned to colour, used by the '
                                           'detector'),
-        DeclareLaunchArgument('camera_x', default_value='0.090',
-                              description='camera_link ahead of base_footprint [m]'),
-        DeclareLaunchArgument('camera_y', default_value='0.0175',
-                              description='camera_link left of base_footprint [m]'),
-        DeclareLaunchArgument('camera_z', default_value='0.105',
-                              description='camera_link above the floor [m]'),
-        DeclareLaunchArgument('camera_pitch', default_value='0.0',
-                              description='camera pitched up [rad]'),
+        *(DeclareLaunchArgument(name, default_value='',
+                                description=f'{what}; empty: from <robot_id>_camera.yaml, '
+                                            "else the organizers' mount")
+          for name, what in (('camera_x', 'camera_link ahead of base_footprint [m]'),
+                             ('camera_y', 'camera_link left of base_footprint [m]'),
+                             ('camera_z', 'camera_link above the floor [m]'),
+                             ('camera_pitch', 'camera pitched up [rad]'))),
         DeclareLaunchArgument('detector', default_value='false',
                               description='start target_detector on the RealSense images'),
         DeclareLaunchArgument('run_mode', default_value='development'),

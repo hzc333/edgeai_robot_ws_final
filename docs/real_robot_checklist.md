@@ -31,7 +31,7 @@
 | 速度环 | `base_driver` 的 `feedforward_duty_per_radps` 0.048、`static_duty` 0.04、`kp` 0.02、`ki` 0.15 | 架空车轮跑 `tools/base_calibration.py duty`（占空比扫描，拟合 `static_duty` 和前馈）；再落地看 `odom` 速度跟随 `cmd_vel` 的误差和振荡调 `kp`、`ki` |
 | 车体轮廓 | 轴前 0.115 m、轴后 0.315 m、半宽 0.175 m | 实测外形（含线缆、凸出件）。轮廓在多个文件里各有一份，要一起改，见下表 |
 | LiDAR 安装 | `lidar_link` (0.0125, 0.080, 0.155)，朝前 | 量位置；放在长直墙前看扫描是否和墙平行，校正朝向。检查车体是否挡住部分扫描角度（需要时设角度范围或用激光滤波） |
-| 相机安装 | 仿真 `camera_link` (0.0875, 0, 0.100)，上仰 15°；实机默认取组织方 `frames_launch.xml` 的 (0.090, 0.0175, 0.105)，水平（`real_robot.launch.py` 的 `camera_x/y/z/pitch`，从 `base_footprint` 量） | 量位置和俯仰角，和默认值不同时在启动参数里改。组织方的 `base_link` 按它驱动的转动中心理解为轴中点，需确认。D435i 的彩色光心在 `camera_link` 侧面约 1.5 cm：在一台车上用 `camera_tf:=true` 启动，`ros2 run tf2_ros tf2_echo camera_link camera_color_optical_frame` 读出偏移，加到 `camera_y`。水平安装、离地 0.10 m 时，0.75 m 以内看不全中心高 0.35 m 的标记；最终比赛的标记高度公布后复核俯仰角（`edgeai_robot_description/README.md`） |
+| 相机安装 | 仿真 `camera_link` (0.0875, 0, 0.100)，上仰 15°；实机默认取组织方 `frames_launch.xml` 的 (0.090, 0.0175, 0.105)，水平（`real_robot.launch.py` 的 `camera_x/y/z/pitch`，从 `base_footprint` 量） | 量位置和俯仰角，写进 `config/real_robot/<robot_id>_camera.yaml`（`real_robot_deploy.md` 第 4 节）。组织方的 `base_link` 按它驱动的转动中心理解为轴中点，需确认。D435i 的彩色光心在 `camera_link` 侧面约 1.5 cm：在一台车上用 `camera_tf:=true` 启动，`ros2 run tf2_ros tf2_echo camera_link camera_color_optical_frame` 读出偏移，加到 `camera_y`。水平安装、离地 0.10 m 时，0.75 m 以内看不全中心高 0.35 m 的标记；最终比赛的标记高度公布后复核俯仰角（`edgeai_robot_description/README.md`） |
 | 相机内参 | 仿真的理想针孔 | 用 RealSense 出厂内参（`camera_info`，848×480）；`tools/robot_preflight.py` 检查分辨率和 `camera_info` 一致；必要时自己标定 |
 | 电机极限 | 0.30 m/s、1.00 rad/s，加速度 0.5、1.5（DiffDrive 插件，开发值） | 测实际最大速度和加速度；比赛限速由看门狗按 `motion.*` 执行 |
 | 质量、惯量、IMU 位置 | 占位值 | 称重、实测（只影响仿真，软件栈不用） |
@@ -81,7 +81,7 @@
 - 跨机器用 Zenoh：每台机器运行 `rmw_zenohd`，机器人上的路由器连接边缘节点的路由器（TCP 7447）；所有机器设 `RMW_IMPLEMENTATION=rmw_zenoh_cpp`。不要用 CycloneDDS 的默认配置跨机器运行。
 - 每台机器人和边缘节点用 chrony 同步到同一个时间源（偏差几毫秒以内）；`tools/robot_preflight.py` 在边缘节点上运行时会检查消息时间戳和本机时钟的差。
 - 实机上 `use_sim_time:=false`（各启动文件和节点参数）。
-- 启动分两侧：边缘节点 `task1.launch.py side:=edge`，机器人 `side:=robots`，两边用同一个 `run_id`。Task 1 的 SLAM 在 robot_1 上运行（`slam_runner`）。
+- 启动分两侧：边缘节点 `task1.launch.py simulation:=false side:=edge`，每台机器人 `side:=robots robot:=robot_N`，都用同一个 `run_id`（`real_robot_deploy.md` 第 6 节）。Task 1 的 SLAM 在 robot_1 上运行（`slam_runner`）。
 - 通信中断时，看门狗 1 s 收不到边缘心跳就停车（ADR-0003）；实机上要试一次拔网线。
 
 ## 6. 安全
