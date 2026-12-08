@@ -248,9 +248,9 @@ def setup(context):
                               'headless': value('headless'), 'rviz': value('rviz'),
                               'config_dir': str(config)}.items()))
     elif side == 'robots':
-        # The robot's hardware: robot_state_publisher, base_driver, and the organizers'
-        # drivers with hardware:=robp (hardware:=none: already running in their own
-        # environment, docs/real_robot_deploy.md).
+        # The robot's hardware: robot_state_publisher and, with hardware:=organizer, the
+        # bridge to the shared robot's own stack in its ROS domain (docs/real_robot_deploy.md;
+        # robp, none and fake run base_driver instead).
         mount = {name: value(name) for name in CAMERA_MOUNT if value(name)}
         robot_side.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
             str(bringup / 'launch/real_robot.launch.py')),
@@ -345,10 +345,10 @@ def generate_launch_description():
         DeclareLaunchArgument('robot', default_value='',
                               description='simulation:=false, side:=robots: the robot this '
                                           'machine runs (robot_1 ... robot_4)'),
-        DeclareLaunchArgument('hardware', default_value='none',
+        DeclareLaunchArgument('hardware', default_value='organizer',
                               description='robot:= only, passed to real_robot.launch.py: '
-                                          "none (the organizers' drivers already run), robp "
-                                          '(start them here) or fake (no robot)'),
+                                          "organizer (the shared robot's own stack, bridged "
+                                          'from its ROS domain), robp, none or fake'),
         *(DeclareLaunchArgument(name, default_value='',
                                 description='robot:= only: camera mount for '
                                             'real_robot.launch.py (default: its value)')

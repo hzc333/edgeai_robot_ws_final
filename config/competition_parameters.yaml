@@ -142,14 +142,23 @@ development:
     task2b_s: 480.0
 
   aruco:
-    # Midterm check (2026-11-12, task description section 3): DICT_4X4_50,
-    # marker side 0.16 m without the white margin; ID 1 = S1 (single rescue),
-    # ID 2 = C1 (cooperative rescue). Other IDs are unknown and never become targets.
+    # Organizers' ArUco Marker Reference Guide for the real-robot tests (December 2026):
+    # DICT_4X4_50, black square 0.16 m including the black border (white margin outside),
+    # IDs 1-10 as below, marker centre about 0.35 m above the floor. IDs 1 and 2 are the
+    # midterm S1 and C1. Other IDs never become targets.
     dictionary: "DICT_4X4_50"
     marker_size_m: 0.16
     id_mapping:
       1: {target_id: "S1", type: "normal"}
       2: {target_id: "C1", type: "cooperative"}
+      3: {target_id: "S2", type: "normal"}
+      4: {target_id: "S3", type: "normal"}
+      5: {target_id: "S4", type: "normal"}
+      6: {target_id: "C2", type: "cooperative"}
+      7: {target_id: "C3", type: "cooperative"}
+      8: {target_id: "S5", type: "normal"}
+      9: {target_id: "S6", type: "normal"}
+      10: {target_id: "C4", type: "cooperative"}
 
   localization:
     start_poses:

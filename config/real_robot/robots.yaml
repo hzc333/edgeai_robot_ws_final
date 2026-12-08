@@ -1,0 +1,10 @@
+# The shared real robots (organizers' Robot Deployment Guide, December 2026): which physical
+# robot is robot_N in this system, and the ROS domain its organizer stack (robot_start.sh)
+# runs in. The domains are the organizers' configuration and must not be changed; the
+# robot_N assignment may be (keep robot_aliases.yaml and the calibration files in step).
+# real_robot.launch.py hardware:=organizer reads ros_domain to reach the robot's topics.
+robots:
+  robot_1: {name: Grumpy, ros_domain: 5}
+  robot_2: {name: Bashful, ros_domain: 0}
+  robot_3: {name: Dopey, ros_domain: 3}
+  robot_4: {name: Happy, ros_domain: 2}

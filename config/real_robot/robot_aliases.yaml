@@ -1,0 +1,6 @@
+# Robot names an instruction may use (Stage 3 interpreter), as in robots.yaml.
+aliases:
+  Grumpy: robot_1
+  Bashful: robot_2
+  Dopey: robot_3
+  Happy: robot_4

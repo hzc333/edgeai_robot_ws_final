@@ -98,7 +98,7 @@ def test_real_robot_1_runs_hardware_slam_detection_and_its_stack(tmp_path):
     context, actions = _actions(tmp_path, simulation='false', side='robots',
                                 robot='robot_1', camera_z='0.12', max_linear_cap_mps='0.1')
     real = _includes(context, actions)['real_robot.launch.py']
-    assert real['robot_id'] == 'robot_1' and real['hardware'] == 'none'
+    assert real['robot_id'] == 'robot_1' and real['hardware'] == 'organizer'
     assert real['detector'] == 'true' and real['camera_z'] == '0.12'
     assert 'camera_x' not in real                # unset: real_robot.launch.py's default
     executables = _executables(actions)

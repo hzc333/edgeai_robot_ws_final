@@ -13,13 +13,22 @@ arena:
   height_m: 3.0
 
 aruco:
-  # Midterm values until the test arena's markers are known.
+  # The organizers' ArUco Marker Reference Guide (real-robot testing, December 2026): the
+  # same as the development values; keep only what the arena's markers change.
   dictionary: "DICT_4X4_50"
-  # Black square side without the white margin [m].
+  # Black square side including its black border, without the white margin [m].
   marker_size_m: 0.16
   id_mapping:
     1: {target_id: "S1", type: "normal"}
     2: {target_id: "C1", type: "cooperative"}
+    3: {target_id: "S2", type: "normal"}
+    4: {target_id: "S3", type: "normal"}
+    5: {target_id: "S4", type: "normal"}
+    6: {target_id: "C2", type: "cooperative"}
+    7: {target_id: "C3", type: "cooperative"}
+    8: {target_id: "S5", type: "normal"}
+    9: {target_id: "S6", type: "normal"}
+    10: {target_id: "C4", type: "cooperative"}
 
 # localization:
 #   start_poses:            # arena frame, origin at the lower-left corner; the whole table
