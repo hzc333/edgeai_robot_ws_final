@@ -84,7 +84,8 @@ class ScriptedRobot(MockRobotAgent):
 
 class MissionHarness(Harness):
     def __init__(self, tmp_path, targets_path, timeout, *, robot_count=2, inject=True,
-                 accept_freeze=False, backoff=None, initial_phase=CompetitionState.PHASE_TASK2B):
+                 accept_freeze=False, backoff=None, step_retries=None,
+                 initial_phase=CompetitionState.PHASE_TASK2B):
         targets = json.loads(targets_path.read_text())
         context = {'run_id': targets['run_id'], 'map_id': targets['map']['map_id'],
                    'map_revision': targets['map']['revision'],
@@ -100,6 +101,8 @@ class MissionHarness(Harness):
                                  f'robot_{i + 1}' for i in range(robot_count))),
                              *([] if backoff is None else [
                                  Parameter('rescue_retry_backoff_s', value=float(backoff))]),
+                             *([] if step_retries is None else [
+                                 Parameter('rescue_step_retries', value=step_retries)]),
                          ])
         contract = load_runtime_contract()
         snapshot = qos_from_contract(contract, 'snapshot')
@@ -678,6 +681,8 @@ def test_stage3_cancel_releases_before_reuse_and_blocks_dependants(mission_harne
                     'independent': 'completed', 'reuse': 'completed'}
 
 
+@pytest.mark.parametrize('mission_harness', [{'timeout': 12, 'step_retries': 0}],
+                         indirect=True)
 def test_stage3_export_retains_earlier_missions_blocked_steps(mission_harness):
     h = mission_harness
     h.submit([('T1', []), ('TC1', ['T1'])], mission_id='first')
@@ -787,7 +792,8 @@ def test_mission_nodes_started_before_finalize_wait_for_the_frozen_targets(missi
     assert wait_for(lambda: h.holding('T1'), timeout=8)
 
 
-@pytest.mark.parametrize('mission_harness', [2.5], indirect=True)
+@pytest.mark.parametrize('mission_harness', [{'timeout': 2.5, 'step_retries': 0}],
+                         indirect=True)
 def test_timeout_fails_step_and_blocks_its_dependency(mission_harness):
     h = mission_harness
     h.submit([('T2', []), ('T1', ['T2'])])
@@ -945,7 +951,8 @@ def test_blocked_cooperative_robot_lets_its_waiting_partner_leave_first(mission_
     h.wait_released()
 
 
-@pytest.mark.parametrize('mission_harness', [{'robot_count': 1}], indirect=True)
+@pytest.mark.parametrize('mission_harness', [{'robot_count': 1, 'step_retries': 0}],
+                         indirect=True)
 @pytest.mark.parametrize(('detail', 'terminal_state'), [
     ('Nav2 status 6 error 208', ExecuteRescueTask.Result.TERMINAL_FAILED),
     ('blocked: collision monitor stopped the robot', ExecuteRescueTask.Result.TERMINAL_BLOCKED),
@@ -961,6 +968,40 @@ def test_navigation_failure_without_peer_is_terminal(mission_harness, detail, te
         (MissionStepState.STATE_BLOCKED, TaskReason.DEPENDENCY_FAILED),
     ]
     assert not any(e.event_type == RescueEvent.EVENT_BLOCKED for e in h.verifier_events)
+    h.wait_released()
+
+
+@pytest.mark.parametrize('mission_harness', [{'robot_count': 1, 'backoff': 0.2}],
+                         indirect=True)
+def test_failed_task2b_step_is_retried_and_the_mission_completes(mission_harness):
+    # robot_1 fails T2 once (stuck, no peer to wait for): the step goes back to READY and
+    # is dispatched again instead of failing the mission and blocking T1.
+    h = mission_harness
+    h.mocks[0].rescue_failures['T2'] = ['Nav2 status 6 error 208']
+    h.submit([('T2', []), ('T1', ['T2'])])
+    assert wait_for(lambda: len(h.mocks[0].rescue_goals) == 2 and h.holding('T2'), timeout=8)
+    assert any(s.state == MissionStepState.STATE_IN_PROGRESS for s in h.states[-1].steps)
+    assert any(e.event_type == RescueEvent.EVENT_FAILED for e in h.verifier_events)
+    h.outcome('T2')
+    assert wait_for(lambda: h.holding('T1'), timeout=8)
+    h.outcome('T1')
+    steps = h.wait_state(MissionExecutionState.STATE_COMPLETED).steps
+    assert all(s.state == MissionStepState.STATE_COMPLETED for s in steps)
+    h.wait_released()
+
+
+@pytest.mark.parametrize('mission_harness', [
+    {'robot_count': 1, 'backoff': 0.2, 'step_retries': 1}], indirect=True)
+def test_task2b_step_fails_once_its_retries_are_used(mission_harness):
+    h = mission_harness
+    h.mocks[0].rescue_failures['T2'] = ['Nav2 status 6 error 208'] * 2
+    h.submit([('T2', []), ('T1', ['T2'])])
+    steps = h.wait_state(MissionExecutionState.STATE_FAILED).steps
+    assert [(s.state, s.reason.code) for s in steps] == [
+        (MissionStepState.STATE_FAILED, TaskReason.NAVIGATION_FAILED),
+        (MissionStepState.STATE_BLOCKED, TaskReason.DEPENDENCY_FAILED),
+    ]
+    assert [g.target_id for g in h.mocks[0].rescue_goals] == ['T2', 'T2']
     h.wait_released()
 
 
@@ -1194,6 +1235,8 @@ def test_restart_cancels_exact_goal_and_aborts_cached_plan(mission_harness):
     assert [task.task_id for task in h.assignments] == [original_task]
 
 
+@pytest.mark.parametrize('mission_harness', [{'timeout': 12, 'step_retries': 0}],
+                         indirect=True)
 def test_verifier_failure_keeps_independent_branch_active(mission_harness):
     h = mission_harness
     h.submit([('T2', []), ('T1', []), ('T3', ['T2'])])
