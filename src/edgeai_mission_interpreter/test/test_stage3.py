@@ -67,10 +67,11 @@ def task(target=None, location=None, cancel=False, count=0, robots=(), avoid=(),
 OFF = S.Options(excluded_robots=False, cancel=False)
 
 
-def build(*tasks, priority=(), ctx=None, names=None, options=S.Options()):
+def build(*tasks, priority=(), ctx=None, names=None, options=S.Options(), instruction=None):
     meaning = {'ok': True, 'tasks': list(tasks), 'priority': list(priority)}
     jsonschema.validate(meaning, S.output_schema())
-    built = S.build_update(meaning, ctx or context(), names, BOUNDS, options)
+    built = S.build_update(meaning, ctx or context(), names, BOUNDS, options,
+                           instruction=instruction)
     if built.ok:
         parse_update(json.dumps(built.update))
     return built
@@ -322,6 +323,54 @@ def test_releasing_and_changing_the_same_step_is_sent_as_two_batches():
         parse_update(json.dumps(part))
     single = build(task('S2', robots=['robot_2'], take_from=['C1']))
     assert S.split_update(single.update) == [single.update], 'nothing else is split'
+
+
+def test_a_robot_the_instruction_does_not_name_is_not_pinned():
+    # Card 10d: the model added robots of its own choosing to required_robot_ids.
+    built = build(task('S2', robots=['robot_2', 'robot_4']), instruction='Send robot_2 to S2.')
+    assert built.ok and steps(built)['S2']['required_robot_ids'] == ['robot_2']
+    assert steps(built)['S2']['robot_count'] == 1
+    assert any('robot_4' in n for n in built.notes)
+    picked = build(task('S2', robots=['robot_4']), instruction='Send an available robot to S2.')
+    assert picked.ok and steps(picked)['S2']['required_robot_ids'] == []
+    assert steps(build(task('S2', robots=['robot_4'])))['S2']['required_robot_ids'] == [
+        'robot_4'], 'without the text (older callers) nothing is dropped'
+
+
+@pytest.mark.parametrize('instruction, robots, names', [
+    ('GRUMPY goes to S2 now', ['robot_1'], {'Grumpy': 'robot_1'}),
+    ('grumpy goes to S2 now', ['Grumpy'], {'Grumpy': 'robot_1'}),
+    ('robot 1 goes to S2 now', ['robot_1'], None),
+    ('Robot_1 goes to S2 now', ['robot_1'], None),
+], ids=['alias in capitals', 'alias in lower case', 'id with a space', 'id in another case'])
+def test_a_named_robot_is_kept_whatever_way_the_text_writes_it(instruction, robots, names):
+    built = build(task('S2', robots=robots), names=names, instruction=instruction)
+    assert built.ok and steps(built)['S2']['required_robot_ids'] == ['robot_1']
+
+
+def test_a_robot_named_only_as_the_one_to_join_is_kept():
+    built = build(task('C1', robots=['robot_1', 'robot_3']),
+                  instruction='Send robot_1 to C1 to join robot_3.')
+    assert built.ok and steps(built)['C1']['required_robot_ids'] == ['robot_1', 'robot_3']
+    prefix = build(task('S2', robots=['robot_1']), instruction='Send robot_12 to S2.')
+    assert steps(prefix)['S2']['required_robot_ids'] == [], 'robot_12 does not name robot_1'
+
+
+def test_release_only_from_a_running_step_that_holds_the_named_robot():
+    # Card 10d: release_step_ids the coordinator would refuse are dropped, not the update.
+    moved = build(task('S2', robots=['robot_3'], take_from=['C1']),
+                  instruction='Pull robot_3 off C1 and send it to S2.')
+    assert steps(moved)['S2']['release_step_ids'] == ['rescue-C1']
+    wrong = build(task('S2', robots=['robot_1'], take_from=['C1']),
+                  instruction='Move robot_1 from C1 to S2.')
+    assert wrong.ok and steps(wrong)['S2']['release_step_ids'] == []
+    assert any('不在 C1 上' in n for n in wrong.notes)
+    pending = build(task('S1', take_from=['S2']), instruction='Take a robot from S2 to S1.')
+    assert pending.ok and steps(pending)['S1']['release_step_ids'] == []
+    assert any('没有在执行' in n for n in pending.notes)
+    unnamed = build(task('S2', take_from=['C1']), instruction='Move a robot from C1 to S2.')
+    assert steps(unnamed)['S2']['release_step_ids'] == ['rescue-C1'], \
+        'no robot named: the running source is released and the coordinator picks'
 
 
 def test_a_task_does_not_release_its_own_step():

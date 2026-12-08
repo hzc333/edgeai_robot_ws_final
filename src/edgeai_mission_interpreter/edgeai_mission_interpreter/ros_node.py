@@ -60,6 +60,8 @@ STEP_STATUS = {MissionStepState.STATE_WAITING_FOR_PREDECESSORS: 'pending',
                MissionStepState.STATE_FAILED: 'failed',
                MissionStepState.STATE_BLOCKED: 'pending',
                MissionStepState.STATE_CANCELLED: 'cancelled'}
+# Mission states in which the coordinator still takes updates to that mission.
+ACTIVE = (MissionExecutionState.STATE_IDLE, MissionExecutionState.STATE_EXECUTING)
 ROBOT_STATUS = {RobotState.MODE_STANDBY: 'idle', RobotState.MODE_NAVIGATING: 'busy',
                 RobotState.MODE_HOLDING: 'busy', RobotState.MODE_EXPLORING: 'exploring',
                 RobotState.MODE_OFFLINE: 'offline', RobotState.MODE_SAFE: 'safe',
@@ -134,12 +136,24 @@ class MissionInterpreter(ContextNode):
 
     def on_mission_state(self, msg):
         self.mission_state = msg
+        plan = self.plan
+        # After an e-stop or abort the coordinator takes no more updates to that mission, and a
+        # new MissionPlan starts another one at revision 0: forget the remembered plan so the
+        # next instruction starts afresh (or adopts the running mission).
+        aborted = (msg.state == MissionExecutionState.STATE_ABORTED
+                   and msg.mission_id == plan.mission_id)
+        replaced = (msg.mission_id != plan.mission_id and msg.state in ACTIVE)
+        if plan.mission_id and (aborted or replaced):
+            what = 'aborted' if aborted else f'replaced by {msg.mission_id}'
+            self.get_logger().info(f'mission {plan.mission_id} {what}; '
+                                   'the next update starts from the coordinator state')
+            self.plan = stage3.Plan()
+            self.plan_stale = False
 
     def stage3_context(self) -> stage3.Context:
         """Targets (frozen list plus virtual ones), steps of the plan and robots as they stand."""
         plan, state = self.plan, self.mission_state
-        if (not plan.mission_id and state is not None
-                and state.state == MissionExecutionState.STATE_EXECUTING):
+        if not plan.mission_id and state is not None and state.state in ACTIVE:
             # A plan started by a MissionPlan is updated from revision 0 (Ye's interface).
             plan.mission_id = state.mission_id
         steps = {}
@@ -189,7 +203,8 @@ class MissionInterpreter(ContextNode):
             return
         built = stage3.build_update(result.meaning, ctx, self.robot_names,
                                     map_bounds(self.targets),
-                                    self.interpreter.config.stage3_options())
+                                    self.interpreter.config.stage3_options(),
+                                    instruction=intake.original_instruction)
         record.update(update_json=built.update, checks=built.categories, notes=built.notes)
         if not built.ok:
             record['issues'] = [vars(i).copy() for i in built.issues]

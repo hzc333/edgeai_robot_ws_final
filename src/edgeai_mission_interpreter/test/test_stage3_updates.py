@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 from edgeai_mission_interpreter import ros_node as R
 from edgeai_mission_interpreter import stage3 as S
-from edgeai_robot_interfaces.msg import MissionIntakeResult
+from edgeai_robot_interfaces.msg import MissionExecutionState, MissionIntakeResult
 
 
 class Reply:
@@ -79,7 +79,9 @@ def node():
         (intake.mission_id, outcome, [i.detail for i in issues]))
     n.start = lambda intake, registry: n.started.append(intake.mission_id)
     n.context_ready = lambda: True
-    n.targets = {}
+    n.targets = {'targets': []}
+    n.robot_states, n.mission_state = {}, None
+    n.get_logger = lambda: SimpleNamespace(info=lambda *args: None)
     return n
 
 
@@ -169,3 +171,38 @@ def test_stale_refusal_is_not_resent_without_a_timeout():
     n.tick_updates()
     n.tick_updates()
     assert len(n.update_client.calls) == 1 and n.finished[0][1] == 2 and n.plan.revision == 3
+
+
+def state(mission_id, value):
+    return MissionExecutionState(mission_id=mission_id, state=value)
+
+
+def test_plan_is_forgotten_after_an_abort_or_another_plan():
+    # Card 10d: after an e-stop every update to the old mission was refused as stale.
+    n = node()
+    n.plan = S.Plan(mission_id='m1', revision=3, steps={'rescue-S1': {}})
+    n.on_mission_state(state('m1', MissionExecutionState.STATE_EXECUTING))
+    assert n.plan.revision == 3
+    n.on_mission_state(state('m1', MissionExecutionState.STATE_ABORTED))
+    assert (n.plan.mission_id, n.plan.revision, n.plan.steps) == ('', 0, {})
+    n.plan = S.Plan(mission_id='m1', revision=3)
+    n.on_mission_state(state('plan-2', MissionExecutionState.STATE_EXECUTING))
+    assert n.plan.mission_id == '' and n.plan.revision == 0
+    assert n.stage3_context().steps == {} and n.plan.mission_id == 'plan-2', \
+        'the new running mission is adopted from revision 0'
+
+
+def test_old_or_finished_missions_leave_the_plan_alone():
+    n = node()
+    n.plan = S.Plan(mission_id='m2', revision=2)
+    n.on_mission_state(state('m1', MissionExecutionState.STATE_ABORTED))
+    n.on_mission_state(state('m1', MissionExecutionState.STATE_COMPLETED))
+    n.on_mission_state(state('m2', MissionExecutionState.STATE_COMPLETED))
+    assert (n.plan.mission_id, n.plan.revision) == ('m2', 2)
+
+
+def test_an_idle_mission_is_adopted():
+    n = node()
+    n.mission_state = state('plan-1', MissionExecutionState.STATE_IDLE)
+    n.stage3_context()
+    assert n.plan.mission_id == 'plan-1' and n.plan.revision == 0
