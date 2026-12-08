@@ -1,0 +1,130 @@
+# Copyright 2026 EdgeAI Robotics Challenge Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+Organizer-approved target recovery after the Task 1 freeze (final rulebook section 9).
+
+The organizers may supply missing targets or corrected target positions before Stage 2.
+Their table replaces or adds rows of the frozen target list in a new revision under
+recovery/; task1/targets.json, which Stage 1 is scored on, never changes. The table is a
+CSV with a header row: target_id, marker_id, type (normal | cooperative), x_m, y_m and,
+optionally, z_m and yaw_rad (the direction the marker faces, which places its rescue
+zones). A new target needs yaw_rad; a corrected one keeps its yaw when none is given.
+"""
+
+import copy
+import csv
+import io
+import math
+
+REQUIRED = ('target_id', 'marker_id', 'type', 'x_m', 'y_m')
+OPTIONAL = ('z_m', 'yaw_rad')
+# Marker centre height of a supplied target without z_m (the midterm and practice markers).
+DEFAULT_MARKER_Z_M = 0.35
+# A supplied target has no observation behind it; its covariance marks it as given.
+SUPPLIED_COVARIANCE = [0.0] * 36
+
+
+def read_organizer_targets(text):
+    """Parse the organizers' table; return one row dict per target, or raise ValueError."""
+    reader = csv.DictReader(io.StringIO(text))
+    fields = [name.strip() for name in reader.fieldnames or ()]
+    missing = [name for name in REQUIRED if name not in fields]
+    unknown = [name for name in fields if name not in REQUIRED + OPTIONAL]
+    if missing or unknown:
+        raise ValueError(f'recovery table columns: missing {missing}, unknown {unknown}')
+    rows, seen = [], set()
+    for number, raw in enumerate(reader, start=2):
+        row = {key.strip(): (value or '').strip() for key, value in raw.items()}
+        try:
+            target = {'target_id': row['target_id'], 'marker_id': int(row['marker_id']),
+                      'type': row['type'], 'x': float(row['x_m']), 'y': float(row['y_m']),
+                      'z': float(row['z_m']) if row.get('z_m') else None,
+                      'yaw': float(row['yaw_rad']) if row.get('yaw_rad') else None}
+        except ValueError as error:
+            raise ValueError(f'recovery table line {number}: {error}')
+        if (not target['target_id'] or target['marker_id'] < 0
+                or target['type'] not in ('normal', 'cooperative')
+                or not all(math.isfinite(v) for v in (target['x'], target['y'])
+                           if v is not None)
+                or any(v is not None and not math.isfinite(v)
+                       for v in (target['z'], target['yaw']))):
+            raise ValueError(f'recovery table line {number}: invalid value')
+        if target['target_id'] in seen:
+            raise ValueError(f'recovery table line {number}: duplicate {target["target_id"]}')
+        seen.add(target['target_id'])
+        rows.append(target)
+    if not rows:
+        raise ValueError('recovery table has no targets')
+    return rows
+
+
+def _pose(x, y, z, yaw):
+    return {'position': {'x': x, 'y': y, 'z': z},
+            'orientation': {'x': 0.0, 'y': 0.0, 'z': math.sin(yaw / 2), 'w': math.cos(yaw / 2)}}
+
+
+def rescue_zones(x, y, yaw, target_type, geometry):
+    """Rescue zones of a marker facing `yaw`, as the target fusion places them."""
+    rule = geometry[target_type]
+    forward = float(rule['forward_offset_m'])
+    lateral = [0.0] if target_type == 'normal' else [float(v) for v in rule['lateral_offsets_m']]
+    zone_yaw = (yaw + math.pi + math.pi) % (2 * math.pi) - math.pi     # yaw + pi: facing it
+    return [{'index': index,
+             'pose': _pose(x + forward * math.cos(yaw) - offset * math.sin(yaw),
+                           y + forward * math.sin(yaw) + offset * math.cos(yaw), 0.0, zone_yaw)}
+            for index, offset in enumerate(lateral)]
+
+
+def recovered_targets(document, rows, geometry, frozen_at):
+    """
+    Return (new target list, added IDs, corrected IDs) with the supplied rows applied.
+
+    `document` is the target list in force; `geometry` the development rescue geometry
+    (development_scenarios.yaml rescue_geometry) of its rescue_geometry version.
+    """
+    result = copy.deepcopy(document)
+    result['revision'] = document['revision'] + 1
+    result['frozen_at'] = frozen_at
+    targets = {target['target_id']: target for target in result['targets']}
+    markers = {target['marker_id']: target['target_id'] for target in result['targets']}
+    added, corrected = [], []
+    for row in rows:
+        previous = targets.get(row['target_id'])
+        owner = markers.get(row['marker_id'])
+        if owner is not None and owner != row['target_id']:
+            raise ValueError(f'marker {row["marker_id"]} already belongs to {owner}')
+        yaw = row['yaw'] if row['yaw'] is not None else (
+            previous['marker_yaw_rad'] if previous else None)
+        if yaw is None:
+            raise ValueError(f'{row["target_id"]}: a new target needs yaw_rad')
+        yaw = (yaw + math.pi) % (2 * math.pi) - math.pi
+        z = row['z'] if row['z'] is not None else (
+            previous['marker_pose']['position']['z'] if previous else DEFAULT_MARKER_Z_M)
+        target = {
+            'target_id': row['target_id'], 'marker_id': row['marker_id'],
+            'target_type': row['type'], 'marker_pose': _pose(row['x'], row['y'], z, yaw),
+            'marker_yaw_rad': yaw, 'covariance': list(SUPPLIED_COVARIANCE),
+            'rescue_zones': rescue_zones(row['x'], row['y'], yaw, row['type'], geometry),
+            'observation_count': 1, 'confidence': 1.0, 'observed_by': ['organizer'],
+            'eligible_for_basic_rescue': True}
+        if previous is not None:
+            markers.pop(previous['marker_id'], None)
+            corrected.append(row['target_id'])
+        else:
+            added.append(row['target_id'])
+        targets[row['target_id']] = target
+        markers[row['marker_id']] = row['target_id']
+    result['targets'] = sorted(targets.values(), key=lambda t: t['target_id'])
+    return result, added, corrected

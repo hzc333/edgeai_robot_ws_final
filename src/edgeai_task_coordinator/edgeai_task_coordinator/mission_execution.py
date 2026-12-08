@@ -26,6 +26,7 @@ import uuid
 
 from action_msgs.msg import GoalStatus
 from action_msgs.srv import CancelGoal
+from edgeai_common.config import current_target_list
 from edgeai_common.qos import qos_from_contract
 from edgeai_rescue_coordinator.ros_support import message, to_dict
 from edgeai_rescue_coordinator.scheduler import DependencyScheduler
@@ -213,8 +214,9 @@ class MissionExecution:
         path = self.parameters_path
         config = node.get_parameter('config_dir').value or None
         self.rules = Rules.load(path, phase, config, test_mode=self.test_mode)
+        # The organizers' target recovery, if applied after the freeze, is the list in force.
         self.targets, digest = load_targets(
-            self.target_path, self.context, self.rules.geometry_version,
+            current_target_list(self.target_path), self.context, self.rules.geometry_version,
             official=phase.run_mode == phase.RUN_MODE_COMPETITION)
         self.journal = Journal(node.get_parameter('output_dir').value, {
             'run_id': phase.run_id, 'map_id': phase.map_id, 'map_revision': phase.map_revision,

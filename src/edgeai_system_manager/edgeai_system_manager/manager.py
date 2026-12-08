@@ -21,7 +21,8 @@ import time
 import uuid
 
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from edgeai_common.config import find_config_dir, load_runtime_contract, relocalization_poses
+from edgeai_common.config import (current_target_list, find_config_dir, load_runtime_contract,
+                                  load_yaml, relocalization_poses)
 from edgeai_common.qos import qos_from_contract
 from edgeai_exploration.frontier import Grid
 from edgeai_exploration.ros_grid import from_message
@@ -39,9 +40,10 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from .bootstrap import initialize_artifacts, targets_to_document
-from .freeze import Task1Transaction
+from .freeze import Task1Transaction, validate_targets
 from .phases import all_safe, MOTION_PHASES, PhasePolicy, PHASES, PhaseState
-from .storage import RunStore, sha256, utc_now
+from .recovery import read_organizer_targets, recovered_targets
+from .storage import atomic_bytes, atomic_json, RunStore, sha256, utc_now
 
 
 def pose_ids(text):
@@ -91,6 +93,10 @@ class SystemManager(Node):
         self.reset_id = saved.get('reset_id', '') if saved else ''
         self.transaction = Task1Transaction(self.store, self.schemas)
         self.transaction.recover()
+        # Organizer-approved target recovery (apply_recovery_targets) replaces the Task 1
+        # target revision for Stage 2 and later.
+        recovered = self.store.read('recovery/targets.json')
+        self.recovered_revision = recovered['revision'] if recovered else None
         self.operation = threading.Lock()
         self.acks, self.robot_states = {}, {}
         # Each robot's last localized state: at the Task 1 freeze robot_1's SLAM has stopped
@@ -131,7 +137,8 @@ class SystemManager(Node):
         for srv, name, callback in [
                 (SetCompetitionPhase, '/competition/set_phase', self.set_phase),
                 (FinalizeTask1, '/edge/finalize_task1', self.finalize),
-                (RequestReset, '/competition/request_reset', self.reset)]:
+                (RequestReset, '/competition/request_reset', self.reset),
+                (Trigger, '/edge/apply_recovery_targets', self.apply_recovery_targets)]:
             self.create_service(srv, name, callback, callback_group=self.group)
         if saved and self.policy.state.phase in MOTION_PHASES | {2}:
             self.policy.transition(7, 'system')
@@ -250,7 +257,9 @@ class SystemManager(Node):
         message.reason = self.reason
         if meta:
             message.map_id, message.map_revision = meta['map_id'], meta['revision']
-        if self.targets:
+        if self.recovered_revision is not None:
+            message.target_revision = self.recovered_revision
+        elif self.targets:
             message.target_revision = self.targets.revision
         self.state_pub.publish(message)
         stop = EmergencyStop()
@@ -529,6 +538,64 @@ class SystemManager(Node):
             response.target_list_uri = self.store.path('task1/targets.json').as_uri()
             response.message = 'Task 1 snapshot committed and verified'
         except (ValueError, ValidationError, OSError) as error:
+            response.message = str(error)
+        finally:
+            self.operation.release()
+        return response
+
+    def apply_recovery_targets(self, _request, response):
+        """
+        Apply the organizers' target table (recovery/incoming.csv) as a new target revision.
+
+        Only in the frozen HANDOVER after finalize_task1, before Stage 2 starts. The operator
+        tool copies the table there unchanged, with recovery/incoming.json naming who
+        approved it. task1/ is not touched; the new list is recovery/targets.json, which the
+        Stage 2 and 3 nodes read (edgeai_common.config.current_target_list).
+        """
+        if not self.operation.acquire(blocking=False):
+            response.message = 'another control operation is active'
+            return response
+        try:
+            manifest = self.store.read('manifest.json')
+            if self.policy.state.phase != 2 or not manifest or manifest['task1'] is None:
+                raise ValueError('target recovery needs the frozen HANDOVER after finalize_task1')
+            table = self.store.path('recovery/incoming.csv')
+            note = self.store.read('recovery/incoming.json')
+            if not table.is_file() or not note or not note.get('approved_by'):
+                raise ValueError('no approved recovery table in recovery/incoming.csv')
+            current = json.loads(current_target_list(
+                self.store.path('task1/targets.json')).read_text())
+            version = current['rescue_geometry']['version']
+            if current['rescue_geometry']['source'] != 'development':
+                raise ValueError('rescue zones for official geometry are not defined yet')
+            geometry = load_yaml(self.config / 'development_scenarios.yaml').get(
+                'rescue_geometry') or {}
+            if geometry.get('version') != version:
+                raise ValueError(f'rescue geometry {version!r} is not configured')
+            text = table.read_text()
+            document, added, corrected = recovered_targets(
+                current, read_organizer_targets(text), geometry, utc_now())
+            self.schemas.check('target_list', document)
+            validate_targets(document)
+            revision = document['revision']
+            atomic_bytes(self.store.path(f'recovery/input-r{revision}.csv'), text.encode())
+            atomic_json(self.store.path(f'recovery/input-r{revision}.json'), note)
+            atomic_json(self.store.path(f'recovery/targets-r{revision}.json'), document)
+            # Written last: from here on the Stage 2 and 3 nodes use the new revision.
+            atomic_json(self.store.path('recovery/targets.json'), document)
+            table.unlink()
+            self.store.path('recovery/incoming.json').unlink()
+            self.recovered_revision = revision
+            self.control_event('target', 'recovery_import', {
+                'target_revision': revision, 'added': added, 'corrected': corrected,
+                'approved_by': note['approved_by'], 'reason': note.get('reason', ''),
+                'table_sha256': sha256(self.store.path(f'recovery/input-r{revision}.csv')),
+                'targets_sha256': sha256(self.store.path('recovery/targets.json'))})
+            self.save()
+            response.success = True
+            response.message = (f'target revision {revision}: added {added or "none"}, '
+                                f'corrected {corrected or "none"}')
+        except (ValueError, KeyError, ValidationError, OSError) as error:
             response.message = str(error)
         finally:
             self.operation.release()

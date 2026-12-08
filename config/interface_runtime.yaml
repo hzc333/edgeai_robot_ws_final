@@ -103,6 +103,7 @@ services:
   submit_mission: "/edge/submit_mission"
   validate_mission: "/edge/validate_mission"
   finalize_task1: "/edge/finalize_task1"
+  apply_recovery_targets: "/edge/apply_recovery_targets"
   # 机器人本地端点，相对机器人命名空间解析。
   relocalize: "relocalize"
 

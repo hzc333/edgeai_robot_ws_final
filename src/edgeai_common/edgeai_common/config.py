@@ -131,6 +131,19 @@ def speed_limits(resolved: ResolvedParameters, linear_cap: str = '',
     return limits[0], limits[1]
 
 
+def current_target_list(task1_targets: str | os.PathLike) -> Path:
+    """
+    Return the run's target list in force.
+
+    That is recovery/targets.json once the organizers' target recovery was imported after
+    the Task 1 freeze (``system_manager``), else the frozen ``task1/targets.json`` given.
+    The Task 1 file itself never changes.
+    """
+    task1 = Path(task1_targets)
+    recovered = task1.parent.parent / 'recovery' / 'targets.json'
+    return recovered if recovered.is_file() else task1
+
+
 def find_config_dir(explicit: str | os.PathLike | None = None) -> Path:
     """
     Locate the repository ``config`` directory.

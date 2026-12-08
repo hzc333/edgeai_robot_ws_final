@@ -34,6 +34,7 @@ from edgeai_system_manager.audit import audit
 from edgeai_system_manager.storage import atomic_json, new_run_id
 import rclpy
 from std_msgs.msg import String
+from std_srvs.srv import Trigger
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -89,6 +90,7 @@ class Rehearsal:
             lambda msg: self.intakes.update({msg.mission_id: msg}), stream)
         self.phase_client = self.node.create_client(SetCompetitionPhase, '/competition/set_phase')
         self.finalize = self.node.create_client(FinalizeTask1, '/edge/finalize_task1')
+        self.recover = self.node.create_client(Trigger, '/edge/apply_recovery_targets')
         self.submit = self.node.create_client(SubmitMission, '/edge/submit_mission')
 
     def say(self, activity, **fields):
@@ -173,10 +175,32 @@ class Rehearsal:
         self.missing_targets = sorted(expected - target_ids)
         if not target_ids or target_ids - expected:
             raise RuntimeError(f'no valid frozen targets or unexpected IDs: {sorted(target_ids)}')
-        if self.missing_targets:
+        if self.options.recover_from_truth:
+            target_ids = self.recover_from_truth(truth)
+        elif self.missing_targets:
             self.say('Task 1 missed targets; continuing with the frozen list',
                      missing=self.missing_targets)
         return target_ids
+
+    def recover_from_truth(self, truth):
+        """Stand in for the organizers: supply every target at its true pose (rulebook 9)."""
+        recovery = self.directory / 'recovery'
+        recovery.mkdir(exist_ok=True)
+        rows = [f'{m["target_id"]},{m["marker_id"]},{m["type"]},{m["x"]},{m["y"]},{m["z"]},'
+                f'{m["yaw"]}' for m in truth['markers'] if m['target_id']]
+        (recovery / 'incoming.csv').write_text(
+            'target_id,marker_id,type,x_m,y_m,z_m,yaw_rad\n' + '\n'.join(rows) + '\n')
+        (recovery / 'incoming.json').write_text(json.dumps(
+            {'approved_by': 'rehearsal (ground truth)', 'reason': 'recovery rehearsal'}))
+        response = self.call(self.recover, Trigger.Request())
+        if not response.success:
+            raise RuntimeError(f'apply_recovery_targets: {response.message}')
+        recovered = json.loads((recovery / 'targets.json').read_text())
+        self.wait(lambda: self.samples['phase'].target_revision == recovered['revision'],
+                  10, 'competition state did not take the recovered target revision')
+        self.say('targets recovered', message=response.message,
+                 target_revision=recovered['revision'])
+        return {t['target_id'] for t in recovered['targets'] if t['eligible_for_basic_rescue']}
 
     def run(self):
         # The allocator, mission interpreter and validator run in the system launch
@@ -303,6 +327,9 @@ def main():
     parser.add_argument('--rescue-timeout', type=float, default=600)
     parser.add_argument('--instruction', default='Rescue all targets.',
                         help='Task 2B instruction, submitted unchanged to /edge/submit_mission')
+    parser.add_argument('--recover-from-truth', action='store_true',
+                        help='after the Task 1 freeze, apply the arena ground truth as an '
+                             'organizer target recovery (tests the recovery path)')
     parser.add_argument('--intake-timeout', type=float, default=90,
                         help='seconds to wait for the intake result (a model call on a CPU '
                              'takes up to the interpreter timeout of 60 s)')

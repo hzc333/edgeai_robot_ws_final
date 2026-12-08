@@ -17,6 +17,7 @@ from pathlib import Path
 
 from edgeai_common.config import (
     ConfigurationError,
+    current_target_list,
     DEVELOPMENT_ARENA_ENV,
     MissingOfficialParameters,
     relocalization_poses,
@@ -162,3 +163,12 @@ def test_relocalization_poses_join_start_and_task2b_poses(tmp_path):
     resolved = resolve_parameters('development', _write(tmp_path, document))
     with pytest.raises(ConfigurationError, match='both'):
         relocalization_poses(resolved)
+
+
+def test_current_target_list_prefers_the_recovery(tmp_path):
+    task1 = tmp_path / 'task1' / 'targets.json'
+    assert current_target_list(task1) == task1
+    recovered = tmp_path / 'recovery' / 'targets.json'
+    recovered.parent.mkdir()
+    recovered.write_text('{}')
+    assert current_target_list(task1) == recovered

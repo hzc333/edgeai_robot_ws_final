@@ -138,6 +138,7 @@ Marker、目标和救援区的几何约定见[Marker坐标约定与救援区几�
 | `/competition/set_phase` | `SetCompetitionPhase`服务 | 操作员或自主模块按跳转表受控切换比赛阶段 |
 | `/competition/request_reset` | `RequestReset`服务 | 裁判批准的两步式重置 |
 | `/edge/finalize_task1` | `FinalizeTask1`服务 | 冻结并原子化导出Task 1结果 |
+| `/edge/apply_recovery_targets` | `std_srvs/Trigger`服务 | Task 1冻结后、Stage 2开始前，把组织方批准的目标表应用为新的目标版本（`recovery/`） |
 | `/edge/submit_mission` | `SubmitMission`服务 | 提交组织方提供的Task 2B自然语言指令，异步返回结果 |
 | `/edge/validate_mission` | `ValidateMission`服务 | 解释器把候选计划交给验证器，验证器接受后发布计划 |
 
@@ -158,6 +159,8 @@ runs/<run_id>/
   task1/targets.json                 # schemas/target_list.schema.json
   task1/targets.csv                  # Stage 1提交：target_id、marker_id、类型、位置、朝向、置信度
   task1/robots.csv                   # Stage 1提交：每台机器人冻结时的位置、朝向和状态
+  recovery/targets.json              # 组织方目标恢复后的目标列表（新版本），Stage 2、3使用
+  recovery/input-r<版本>.csv          # 组织方的原表，原样保存
   task2b/original_instruction.txt
   task2b/mission_intake.json         # schemas/mission_intake.schema.json，含模型原始输出与拒绝原因
   task2b/mission_plan.json           # schemas/mission_plan.schema.json，仅验证通过时存在

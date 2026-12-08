@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -38,19 +39,33 @@ def main():
     """Read or control one explicitly identified contest run."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('status', 'start', 'handover', 'finalize',
-                                            'task2a', 'freeze', 'task2b', 'finish', 'estop'))
+                                            'task2a', 'freeze', 'task2b', 'finish', 'estop',
+                                            'reset-begin', 'reset-complete', 'reset-abort',
+                                            'recover-targets'))
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--runs-root', type=Path, default=Path('runs'))
     parser.add_argument('--reason', default='operator command')
+    parser.add_argument('--approved-by',
+                        help='reset-* and recover-targets: the organizer who approved it')
+    parser.add_argument('--robots', default='',
+                        help='reset-*: robot_1,robot_2 (default: every robot of the run)')
+    parser.add_argument('--table', type=Path,
+                        help="recover-targets: the organizers' target table (CSV), unchanged")
     options = parser.parse_args()
+    if options.command.startswith('reset-') or options.command == 'recover-targets':
+        if not options.approved_by:
+            parser.error(f'{options.command} needs --approved-by')
+    if options.command == 'recover-targets' and not (options.table and options.table.is_file()):
+        parser.error('recover-targets needs --table <csv file>')
 
     from edgeai_common.config import load_runtime_contract
     from edgeai_common.qos import qos_from_contract
     from edgeai_robot_interfaces.msg import CompetitionState, TargetArray
-    from edgeai_robot_interfaces.srv import FinalizeTask1, SetCompetitionPhase
+    from edgeai_robot_interfaces.srv import FinalizeTask1, RequestReset, SetCompetitionPhase
     from edgeai_system_manager.audit import audit
     import rclpy
     from std_msgs.msg import String
+    from std_srvs.srv import Trigger
 
     if not re.fullmatch(r'run-\d{8}T\d{6}Z-[a-f0-9]{8}', options.run_id):
         parser.error('invalid --run-id')
@@ -123,6 +138,34 @@ def main():
                 raise RuntimeError(response.message)
             result = {'manifest': response.manifest_uri, 'map': response.map_yaml_uri,
                       'targets': response.target_list_uri}
+        elif options.command.startswith('reset-'):
+            # Stop the robots (ESTOP), let the organizers put them back, then relocalize
+            # them (known start pose or pose hint) and continue from FROZEN.
+            action = {'reset-begin': RequestReset.Request.ACTION_BEGIN,
+                      'reset-complete': RequestReset.Request.ACTION_COMPLETE,
+                      'reset-abort': RequestReset.Request.ACTION_ABORT}[options.command]
+            request = RequestReset.Request(
+                run_id=options.run_id, action=action,
+                robot_ids=[r for r in options.robots.split(',') if r],
+                approved_by=options.approved_by, reason=options.reason)
+            response = call(RequestReset, '/competition/request_reset', request)
+            if not response.accepted:
+                raise RuntimeError(response.message)
+            result = {'reset_id': response.reset_id, 'reset_count': response.reset_count,
+                      'message': response.message}
+        elif options.command == 'recover-targets':
+            # The table goes in unchanged; system_manager applies it as a new revision.
+            recovery = options.runs_root / options.run_id / 'recovery'
+            recovery.mkdir(exist_ok=True)
+            shutil.copyfile(options.table, recovery / 'incoming.csv')
+            (recovery / 'incoming.json').write_text(json.dumps({
+                'approved_by': options.approved_by, 'reason': options.reason,
+                'source': options.table.name}))
+            response = call(Trigger, '/edge/apply_recovery_targets', Trigger.Request())
+            if not response.success:
+                raise RuntimeError(response.message)
+            result = {'message': response.message,
+                      'targets': str(recovery / 'targets.json')}
         else:
             request = SetCompetitionPhase.Request(
                 run_id=options.run_id, requested_phase=phases[options.command],

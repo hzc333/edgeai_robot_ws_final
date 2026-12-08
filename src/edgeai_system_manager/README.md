@@ -82,9 +82,21 @@ python tools/competition_operator.py status --run-id "$run_id"
 | `task2a`、`freeze`、`task2b` | 进入对应阶段 |
 | `finish` | 进入 FINISHED，并核对封存的证据（启动时用了别的 `runs_root` 就传同样的 `--runs-root`） |
 | `estop` | 急停（锁存） |
+| `reset-begin`、`reset-complete`、`reset-abort` | 组织方批准的机器人重置（`/competition/request_reset`）：先急停，放回机器人后重定位，从 FROZEN 继续；要带 `--approved-by`，`--robots robot_1,robot_2` 限定机器人 |
+| `recover-targets` | 组织方批准的目标恢复（决赛规则书第 9 节）：`--table <csv> --approved-by <名字>`，只在 `finalize` 之后、`task2a` 之前 |
 
 常规顺序是 `start`、等系统进入 HANDOVER、`finalize`、`task2a`、`freeze`、`task2b`、
-`finish`。中期场地的救援协调会自己请求 FROZEN，此时从 `task2b` 继续。权限和阶段检查
+`finish`。
+
+目标恢复：组织方给出缺失目标或修正位置时，`recover-targets` 把他们的表原样复制到
+`runs/<run_id>/recovery/incoming.csv`，再调用 `/edge/apply_recovery_targets`。表头为
+`target_id,marker_id,type,x_m,y_m`，可选 `z_m`、`yaw_rad`（标记朝向，决定救援区的位置）；
+已有的目标按 `target_id` 改位置（没给朝向时保留原朝向），新目标必须给 `yaw_rad`。结果是
+新的目标版本 `recovery/targets.json`（另存 `targets-r<版本>.json` 和原表
+`input-r<版本>.csv`），`CompetitionState.target_revision` 随之更新，并记一条
+`target/recovery_import` 事件。Stage 1 评分用的 `task1/` 不变；Stage 2、3 的协调器、
+解释器和验证器改读新版本（`edgeai_common.config.current_target_list`）。救援区按开发
+规则的几何计算，官方几何公布前比赛模式下拒绝。Stage 2 开始后不能再做目标恢复。中期场地的救援协调会自己请求 FROZEN，此时从 `task2b` 继续。权限和阶段检查
 仍由 system_manager 执行。成功时输出一行 JSON，失败时退出码为 1。不要让演练脚本和
 手动命令同时控制同一个运行。
 
