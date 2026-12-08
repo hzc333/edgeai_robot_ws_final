@@ -32,6 +32,7 @@ from edgeai_robot_interfaces.msg import (
 from edgeai_robot_interfaces.srv import FinalizeTask1, SetCompetitionPhase, SubmitMission
 from edgeai_system_manager.audit import audit
 from edgeai_system_manager.storage import atomic_json, new_run_id
+from edgeai_system_manager.submission import assemble
 import rclpy
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -91,6 +92,7 @@ class Rehearsal:
         self.phase_client = self.node.create_client(SetCompetitionPhase, '/competition/set_phase')
         self.finalize = self.node.create_client(FinalizeTask1, '/edge/finalize_task1')
         self.recover = self.node.create_client(Trigger, '/edge/apply_recovery_targets')
+        self.export_rescue = self.node.create_client(Trigger, '/edge/export_rescue_results')
         self.submit = self.node.create_client(SubmitMission, '/edge/submit_mission')
 
     def say(self, activity, **fields):
@@ -214,6 +216,11 @@ class Rehearsal:
         self.failed_task2a_targets = sorted(targets - completed)
         self.say('Task 2A froze', target_ids=sorted(completed),
                  failed_or_incomplete=self.failed_task2a_targets)
+        # The Stage 1 and 2 submission packages, as competition_operator.py export makes
+        # them. (Stage 3 also needs the interpreter's records, which only its Stage 3 mode
+        # writes.)
+        for stage in (1, 2):
+            self.export_submission(stage)
         self.phase(CompetitionState.PHASE_TASK2B)
         self.wait(lambda: self.samples['phase'].phase == CompetitionState.PHASE_TASK2B
                   and all(self.ready(r) for r in self.robots),
@@ -258,6 +265,22 @@ class Rehearsal:
         if self.failed_task2a_targets:
             result['error'] = 'Task 2A did not complete all frozen targets; Task 2B completed'
         return result
+
+    def export_submission(self, stage):
+        rescue = None
+        if stage > 1:
+            deadline = time.monotonic() + 20.0
+            while True:     # the coordinator waits for the robots to stand still
+                response = self.call(self.export_rescue, Trigger.Request())
+                if response.success or time.monotonic() > deadline:
+                    break
+                time.sleep(1.0)
+            if not response.success:
+                raise RuntimeError(f'export_rescue_results: {response.message}')
+            rescue = response.message
+        manifest = assemble(self.directory, stage, rescue)
+        self.say('submission exported', stage=stage,
+                 files=[f['name'] for f in manifest['files']], archive=manifest['archive'])
 
     def completed(self, stage):
         return {e.target_id for e in self.events

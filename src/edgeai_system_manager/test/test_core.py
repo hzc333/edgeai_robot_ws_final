@@ -18,6 +18,8 @@ import copy
 import json
 import math
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 from edgeai_exploration.frontier import Grid
@@ -241,6 +243,74 @@ def test_rescue_zones_match_the_target_fusion(tmp_path):
             assert (pose['position']['x'], pose['position']['y']) == pytest.approx((x, y))
             assert 2 * math.atan2(pose['orientation']['z'], pose['orientation']['w']) == \
                 pytest.approx(zone_yaw)
+
+
+def submission_run(tmp_path):
+    """Return a run directory with every stage's exported files, as the nodes write them."""
+    run = tmp_path / RUN
+    for relative in ('task1/map.pgm', 'task1/map.yaml', 'task1/targets.csv',
+                     'task1/robots.csv', 'rescue/frozen/abc123/stage2/task_allocation.csv',
+                     'rescue/frozen/abc123/stage2/rescue_results.csv',
+                     'rescue/frozen/abc123/stage2/robots.csv',
+                     'rescue/frozen/abc123/stage3/task_updates.json',
+                     'rescue/frozen/abc123/stage3/rescue_results.csv',
+                     'rescue/frozen/abc123/stage3/robots.csv',
+                     'exports/interpreter/instructions.json',
+                     'exports/interpreter/llm_outputs.json'):
+        path = run / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(relative + '\n')
+    for stage in ('stage2', 'stage3'):
+        (run / 'rescue/frozen/abc123' / stage / '.complete').write_text('')
+    return run
+
+
+def test_submission_collects_each_stage_unchanged(tmp_path):
+    import zipfile
+    from edgeai_system_manager.submission import assemble
+    run = submission_run(tmp_path)
+    for stage, names in ((1, {'map.pgm', 'map.yaml', 'targets.csv', 'robots.csv'}),
+                         (2, {'task_allocation.csv', 'rescue_results.csv', 'robots.csv'}),
+                         (3, {'instructions.json', 'llm_outputs.json', 'task_updates.json',
+                              'rescue_results.csv', 'robots.csv'})):
+        manifest = assemble(run, stage)
+        package = run / 'submission' / f'stage{stage}'
+        assert {f['name'] for f in manifest['files']} == names
+        assert {p.name for p in package.iterdir()} == names | {'submission.json'}
+        robots = next(f for f in manifest['files'] if f['name'] in ('robots.csv', 'map.pgm'))
+        assert (package / robots['name']).read_text() == (run / robots['source']).read_text()
+        with zipfile.ZipFile(manifest['archive']) as archive:
+            assert set(archive.namelist()) == names | {'submission.json'}
+    stage3 = json.loads((run / 'submission/stage3/submission.json').read_text())
+    sources = {f['name']: f['source'] for f in stage3['files']}
+    assert sources['instructions.json'] == 'exports/interpreter/instructions.json'
+    assert sources['robots.csv'] == 'rescue/frozen/abc123/stage3/robots.csv'
+
+
+def test_submission_refuses_missing_files_and_silent_rebuilds(tmp_path):
+    from edgeai_system_manager.submission import assemble
+    run = submission_run(tmp_path)
+    assemble(run, 1)
+    with pytest.raises(ValueError, match='exists'):
+        assemble(run, 1)
+    assert assemble(run, 1, replace=True)['stage'] == 1
+    (run / 'exports/interpreter/llm_outputs.json').unlink()
+    with pytest.raises(ValueError, match='llm_outputs.json'):
+        assemble(run, 3)
+    (run / 'rescue/frozen/abc123/stage2/.complete').unlink()      # export not finished
+    with pytest.raises(ValueError, match='stage2'):
+        assemble(run, 2)
+
+
+def test_operator_export_collects_stage1_without_ros(tmp_path):
+    run = submission_run(tmp_path)
+    result = subprocess.run(
+        [sys.executable, str(ROOT / 'tools/competition_operator.py'), 'export', '--stage', '1',
+         '--run-id', RUN, '--runs-root', str(tmp_path)],
+        capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['stage'] == 1
+    assert (run / 'submission/stage1/targets.csv').is_file()
 
 
 def test_freeze_crash_recovery_idempotency_and_tampering(tmp_path, schemas, monkeypatch):

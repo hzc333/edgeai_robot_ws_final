@@ -41,7 +41,7 @@ def main():
     parser.add_argument('command', choices=('status', 'start', 'handover', 'finalize',
                                             'task2a', 'freeze', 'task2b', 'finish', 'estop',
                                             'reset-begin', 'reset-complete', 'reset-abort',
-                                            'recover-targets'))
+                                            'recover-targets', 'export'))
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--runs-root', type=Path, default=Path('runs'))
     parser.add_argument('--reason', default='operator command')
@@ -51,7 +51,15 @@ def main():
                         help='reset-*: robot_1,robot_2 (default: every robot of the run)')
     parser.add_argument('--table', type=Path,
                         help="recover-targets: the organizers' target table (CSV), unchanged")
+    parser.add_argument('--stage', type=int, choices=(1, 2, 3),
+                        help='export: the stage whose submission package to collect')
+    parser.add_argument('--no-call', action='store_true',
+                        help='export: use the files already exported, without the services')
+    parser.add_argument('--replace', action='store_true',
+                        help='export: rebuild an existing submission/stage<N>')
     options = parser.parse_args()
+    if options.command == 'export' and options.stage is None:
+        parser.error('export needs --stage 1|2|3')
     if options.command.startswith('reset-') or options.command == 'recover-targets':
         if not options.approved_by:
             parser.error(f'{options.command} needs --approved-by')
@@ -69,6 +77,17 @@ def main():
 
     if not re.fullmatch(r'run-\d{8}T\d{6}Z-[a-f0-9]{8}', options.run_id):
         parser.error('invalid --run-id')
+    if options.command == 'export' and (options.no_call or options.stage == 1):
+        # Stage 1 is written at the freeze; --no-call collects what was exported before.
+        from edgeai_system_manager.submission import assemble
+        try:
+            result = assemble(options.runs_root / options.run_id, options.stage,
+                              replace=options.replace)
+        except (OSError, ValueError) as error:
+            print(f'export: {error}', file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     phases = {'start': 1, 'handover': 2, 'task2a': 3, 'freeze': 4,
               'task2b': 5, 'finish': 6, 'estop': 7}
     received = {}
@@ -153,6 +172,25 @@ def main():
                 raise RuntimeError(response.message)
             result = {'reset_id': response.reset_id, 'reset_count': response.reset_count,
                       'message': response.message}
+        elif options.command == 'export':
+            # Stage 2: the rescue coordinator's export (in FROZEN after Task 2A); Stage 3
+            # also the interpreter's records (after FINISHED). Then collect the package.
+            from edgeai_system_manager.submission import assemble
+            response = call(Trigger, '/edge/export_rescue_results', Trigger.Request())
+            if not response.success:
+                raise RuntimeError('export_rescue_results: ' + response.message)
+            rescue, interpreter = response.message, None
+            if options.stage == 3:
+                response = call(Trigger, '/edge/export_interpreter_records', Trigger.Request())
+                if not response.success:
+                    raise RuntimeError('export_interpreter_records: ' + response.message)
+                interpreter = response.message
+            if Path(rescue).name != f'stage{options.stage}':
+                raise RuntimeError(f'the rescue coordinator exported {rescue}, not stage '
+                                   f'{options.stage}: export Stage 2 in FROZEN after Task 2A '
+                                   'and Stage 3 after FINISHED')
+            result = assemble(options.runs_root / options.run_id, options.stage, rescue,
+                              interpreter, replace=options.replace)
         elif options.command == 'recover-targets':
             # The table goes in unchanged; system_manager applies it as a new revision.
             recovery = options.runs_root / options.run_id / 'recovery'

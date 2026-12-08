@@ -84,6 +84,7 @@ python tools/competition_operator.py status --run-id "$run_id"
 | `estop` | 急停（锁存） |
 | `reset-begin`、`reset-complete`、`reset-abort` | 组织方批准的机器人重置（`/competition/request_reset`）：先急停，放回机器人后重定位，从 FROZEN 继续；要带 `--approved-by`，`--robots robot_1,robot_2` 限定机器人 |
 | `recover-targets` | 组织方批准的目标恢复（决赛规则书第 9 节）：`--table <csv> --approved-by <名字>`，只在 `finalize` 之后、`task2a` 之前 |
+| `export` | `--stage N`（1、2、3）：收集该阶段的提交包到 `runs/<run_id>/submission/stage<N>/`（和 `.zip`）：Stage 1 取 `task1/` 的地图和两个 CSV（`finalize` 之后），Stage 2 先调 `/edge/export_rescue_results`（FROZEN，Task 2A 之后），Stage 3 再加解释器的 `/edge/export_interpreter_records`（FINISHED 之后）；文件原样复制，`submission.json` 记来源和 sha256（`edgeai_system_manager/submission.py`） |
 
 常规顺序是 `start`、等系统进入 HANDOVER、`finalize`、`task2a`、`freeze`、`task2b`、
 `finish`。

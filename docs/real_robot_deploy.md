@@ -149,7 +149,15 @@ python tools/competition_operator.py reset-complete --run-id $run_id --robots ro
 
 目标恢复只能在 `finalize` 之后、`task2a` 之前；重置先急停，放回机器人后 `reset-complete` 重定位，从 FROZEN 继续。
 
-Stage 1 冻结（`finalize`）后，提交包在边缘节点的 `runs/$run_id/task1/`：`map.pgm`、`map.yaml`、`targets.csv`、`robots.csv`（决赛规则书第 7 节）。Stage 2、3 结束时调用 `ros2 service call /edge/export_rescue_results std_srvs/srv/Trigger '{}'` 导出，文件在 `runs/$run_id/rescue/frozen/<证据目录>/stage2`、`stage3`（`docs/stage3_rescue_integration.md`）。
+每个阶段结束后在边缘节点上收集提交包（决赛规则书第 7 节及 Stage 2、3 的提交表）：
+
+```bash
+python tools/competition_operator.py export --stage 1 --run-id $run_id   # finalize 之后
+python tools/competition_operator.py export --stage 2 --run-id $run_id   # Task 2A 冻结后（FROZEN），task2b 之前
+python tools/competition_operator.py export --stage 3 --run-id $run_id   # finish 之后
+```
+
+它调用相应的导出服务（Stage 2、3：救援协调器的 `/edge/export_rescue_results`；Stage 3 还有解释器的 `/edge/export_interpreter_records`），把这一阶段要交的文件原样复制到 `runs/$run_id/submission/stage<N>/`，附 `submission.json`（每个文件的来源和 sha256），并打包成 `submission/stage<N>.zip` 便于传给组织方。文件缺了就报错；已有的包要重做时加 `--replace`；服务已经停了、只想重新收集已导出的文件时加 `--no-call`。组织方公布正式格式之前不做格式转换。
 
 Task 2B 的解释器默认每条指令先交本地模型（`model_veto`），边缘节点上要先运行 llama-server（`src/edgeai_mission_interpreter/README.md`）；只测链路时在启动边缘节点前设 `EDGEAI_MODEL_MODE=stacked`。
 

@@ -161,6 +161,7 @@ runs/<run_id>/
   task1/robots.csv                   # Stage 1提交：每台机器人冻结时的位置、朝向和状态
   recovery/targets.json              # 组织方目标恢复后的目标列表（新版本），Stage 2、3使用
   recovery/input-r<版本>.csv          # 组织方的原表，原样保存
+  submission/stage<N>/、stage<N>.zip  # 各阶段的提交包（competition_operator.py export），文件原样复制，附submission.json
   task2b/original_instruction.txt
   task2b/mission_intake.json         # schemas/mission_intake.schema.json，含模型原始输出与拒绝原因
   task2b/mission_plan.json           # schemas/mission_plan.schema.json，仅验证通过时存在
