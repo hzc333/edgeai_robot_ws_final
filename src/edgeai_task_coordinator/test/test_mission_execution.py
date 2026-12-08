@@ -858,6 +858,10 @@ def open_arena(settings):
                     settings.allocation_clearance_m)
 
 
+# The test needs the first failure to take the peer-wait path, which needs fresh peer
+# states. On a loaded machine (CI) they can arrive late: the attempt then fails outright and
+# the Task 2B step retry assigns it again, correctly but not what this test checks.
+@pytest.mark.flaky(reruns=2)
 @pytest.mark.parametrize('mission_harness', [{'robot_count': 3, 'timeout': 30}], indirect=True)
 def test_blocked_robot_gets_idle_peers_moved_off_its_route(mission_harness):
     h = mission_harness
