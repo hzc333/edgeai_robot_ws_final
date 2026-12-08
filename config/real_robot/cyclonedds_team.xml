@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- CycloneDDS for this system's team domain across the laptop and the robots (Wi-Fi):
+     multicast only for discovery, data unicast, so a camera stream with several local
+     readers is not multicast over the air (tools/edge_link.sh cyclone-spdp, ADR-0004).
+     export CYCLONEDDS_URI=file://$PWD/config/real_robot/cyclonedds_team.xml
+     If the hotspot drops multicast, add <Peers><Peer address="..."/></Peers> under
+     Discovery with each machine's current address (never commit the addresses). -->
+<CycloneDDS>
+  <Domain>
+    <General>
+      <AllowMulticast>spdp</AllowMulticast>
+    </General>
+    <Discovery>
+      <MaxAutoParticipantIndex>200</MaxAutoParticipantIndex>
+    </Discovery>
+  </Domain>
+</CycloneDDS>

@@ -102,3 +102,18 @@ def test_camera_mount_is_given_from_base_footprint():
                              'camera_pitch': '0.0'})
     assert xyz == pytest.approx([0.090 + 0.0875, 0.0175, 0.105 - 0.049])
     assert rpy == pytest.approx([0, 0, 0])
+
+
+def test_robot_table_gives_the_organizer_domains_and_matches_the_aliases(tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        'real_robot_launch', ROOT / 'src/edgeai_robot_bringup/launch/real_robot.launch.py')
+    real_robot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real_robot)
+    config = ROOT / 'config'
+    robots = yaml.safe_load((config / 'real_robot/robots.yaml').read_text())['robots']
+    assert {real_robot.robot_domain(config, rid) for rid in robots} == {0, 2, 3, 5}
+    assert real_robot.robot_domain(config, 'robot_1', '7') == 7
+    aliases = yaml.safe_load((config / 'real_robot/robot_aliases.yaml').read_text())['aliases']
+    assert aliases == {entry['name']: rid for rid, entry in robots.items()}
+    with pytest.raises(RuntimeError):
+        real_robot.robot_domain(tmp_path, 'robot_1')

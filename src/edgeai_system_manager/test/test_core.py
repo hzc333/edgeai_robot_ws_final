@@ -16,6 +16,7 @@
 
 import copy
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -126,6 +127,120 @@ def test_pgm_has_correct_vertical_orientation():
     image, metadata = encode_map(grid)
     assert image.endswith(bytes([205, 254, 254, 0]))
     assert yaml.safe_load(metadata)['origin'] == [-1.0, -2.0, 0.0]
+
+
+def test_freeze_writes_the_stage1_submission_csvs(tmp_path, schemas):
+    store = RunStore(tmp_path, RUN, {})
+    grid, targets, manifest = fixture_snapshot()
+    robots = [('robot_1', 1.5, 2.0, 0.25, 'standby'), ('robot_2', '', '', '', 'unavailable')]
+    frozen = Task1Transaction(store, schemas).commit(
+        grid, targets, manifest, 'map-12345678', 1, targets['revision'],
+        'team_declared_complete', robots)
+    lines = store.path('task1/targets.csv').read_text().splitlines()
+    assert lines[0] == 'target_id,marker_id,type,x_m,y_m,z_m,yaw_rad,confidence'
+    assert len(lines) == 1 + len(targets['targets'])
+    first = min(targets['targets'], key=lambda t: t['target_id'])
+    cells = lines[1].split(',')
+    assert cells[:3] == [first['target_id'], str(first['marker_id']), first['target_type']]
+    assert float(cells[3]) == first['marker_pose']['position']['x']
+    assert store.path('task1/robots.csv').read_text().splitlines() == [
+        'robot_id,x_m,y_m,yaw_rad,status', 'robot_1,1.5,2.0,0.25,standby',
+        'robot_2,,,,unavailable']
+    paths = {entry['path'] for entry in frozen['files']}
+    assert {'task1/map.pgm', 'task1/map.yaml', 'task1/targets.csv', 'task1/robots.csv'} <= paths
+    store.close()
+
+
+def test_robot_rows_report_map_pose_and_mode(tmp_path):
+    from geometry_msgs.msg import Quaternion
+    from edgeai_robot_interfaces.msg import RobotState
+    from edgeai_system_manager.manager import SystemManager
+
+    def state(x, y, yaw, localized=True, mode=RobotState.MODE_HOLDING):
+        message = RobotState(mode=mode, localized=localized)
+        message.pose.pose.position.x, message.pose.pose.position.y = x, y
+        message.pose.pose.orientation = Quaternion(z=math.sin(yaw / 2), w=math.cos(yaw / 2))
+        return message, 0.0
+
+    # robot_1 was localized at (0.5, 0.5) and now reports unlocalized standby (its SLAM
+    # stopped at the freeze): last localized pose, current mode. robot_2 never localized.
+    # robot_2 is parked at its start pose and never localized there: reported at that pose.
+    # robot_3 never localized and has no start pose; robot_4 never reported.
+    located = state(0.5, 0.5, math.pi / 2)[0]
+    resolved = SimpleNamespace(get=lambda path, default=None: {
+        'localization.start_poses': {'parked_2': {'x': 1.2, 'y': 0.5, 'yaw': 1.5}},
+    }.get(path, default))
+    manager = SimpleNamespace(
+        robots=['robot_1', 'robot_2', 'robot_3', 'robot_4'], resolved=resolved,
+        start_pose_ids={'robot_2': 'parked_2'},
+        robot_states={'robot_1': state(9.0, 9.0, 0.0, False, RobotState.MODE_STANDBY),
+                      'robot_2': state(0.0, 0.0, 0.0, False, RobotState.MODE_STANDBY),
+                      'robot_3': state(2.0, 0.5, 0.0, False)},
+        localized_states={'robot_1': located})
+    rows = SystemManager.robot_rows(manager)
+    assert rows[0][0] == 'robot_1' and rows[0][4] == 'standby'
+    assert rows[0][1:4] == pytest.approx((0.5, 0.5, math.pi / 2))
+    assert rows[1] == ('robot_2', 1.2, 0.5, 1.5, 'standby')
+    assert rows[2] == ('robot_3', '', '', '', 'unavailable')
+    assert rows[3] == ('robot_4', '', '', '', 'unavailable')
+
+
+def test_recovery_table_corrects_and_adds_targets(schemas):
+    from edgeai_system_manager.freeze import validate_targets
+    from edgeai_system_manager.recovery import read_organizer_targets, recovered_targets
+    geometry = yaml.safe_load((ROOT / 'config/development_scenarios.yaml').read_text())[
+        'rescue_geometry']
+    _, targets, _ = fixture_snapshot()
+    targets['frozen_at'] = '2026-12-08T10:00:00Z'
+    known = targets['targets'][0]
+    rows = read_organizer_targets(
+        'target_id,marker_id,type,x_m,y_m,yaw_rad\n'
+        f'{known["target_id"]},{known["marker_id"]},{known["target_type"]},1.0,2.0,\n'
+        'TX,40,normal,3.0,1.0,0.0\n')
+    document, added, corrected = recovered_targets(targets, rows, geometry, 'now')
+    assert (added, corrected) == (['TX'], [known['target_id']])
+    assert document['revision'] == targets['revision'] + 1
+    schemas.check('target_list', document)
+    validate_targets(document)
+    fixed = next(t for t in document['targets'] if t['target_id'] == known['target_id'])
+    assert fixed['marker_yaw_rad'] == pytest.approx(known['marker_yaw_rad'])   # yaw kept
+    assert fixed['marker_pose']['position']['x'] == 1.0
+    new = next(t for t in document['targets'] if t['target_id'] == 'TX')
+    zone = new['rescue_zones'][0]['pose']
+    # In front of the marker (facing +x) by the normal forward offset, facing back at it.
+    assert zone['position']['x'] == pytest.approx(3.0 + geometry['normal']['forward_offset_m'])
+    assert zone['position']['y'] == pytest.approx(1.0)
+    assert abs(zone['orientation']['z']) == pytest.approx(1.0)
+    for table in ('target_id,type,x_m,y_m\nT1,normal,1,1\n',             # no marker_id
+                  'target_id,marker_id,type,x_m,y_m\nT1,1,big,1,1\n',     # bad type
+                  'target_id,marker_id,type,x_m,y_m,colour\nT1,1,normal,1,1,red\n'):
+        with pytest.raises(ValueError):
+            read_organizer_targets(table)
+    with pytest.raises(ValueError, match='needs yaw_rad'):
+        recovered_targets(targets, read_organizer_targets(
+            'target_id,marker_id,type,x_m,y_m\nTY,41,normal,1,1\n'), geometry, 'now')
+
+
+def test_rescue_zones_match_the_target_fusion(tmp_path):
+    from edgeai_system_manager.recovery import rescue_zones
+    from edgeai_target_perception.geometry import RigidTransform
+    from edgeai_target_perception.rescue_geometry import rescue_zone_poses
+    import numpy as np
+    geometry = yaml.safe_load((ROOT / 'config/development_scenarios.yaml').read_text())[
+        'rescue_geometry']
+    yaw = 2.3
+    rotation = np.array([[math.cos(yaw), -math.sin(yaw), 0], [math.sin(yaw), math.cos(yaw), 0],
+                         [0, 0, 1]])
+    for kind in ('normal', 'cooperative'):
+        expected = rescue_zone_poses(RigidTransform(rotation, np.array([1.5, 2.5, 0.35])), yaw,
+                                     kind, geometry)
+        zones = rescue_zones(1.5, 2.5, yaw, kind, geometry)
+        for (index, x, y, _, zone_yaw), zone in zip(expected, zones):
+            pose = zone['pose']
+            assert zone['index'] == index
+            assert (pose['position']['x'], pose['position']['y']) == pytest.approx((x, y))
+            assert 2 * math.atan2(pose['orientation']['z'], pose['orientation']['w']) == \
+                pytest.approx(zone_yaw)
 
 
 def test_freeze_crash_recovery_idempotency_and_tampering(tmp_path, schemas, monkeypatch):

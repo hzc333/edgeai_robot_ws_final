@@ -6,7 +6,8 @@
 |---|---|
 | 已实现 | 多机器人仿真启动；`safety_watchdog`（ADR-0003）及其测试；`robot_stack.launch.py`（看门狗 + 可选Nav2） |
 | 已实现 | `robot_agent`：RobotState、阶段确认、`execute_navigation_goal`和`execute_rescue_task`“到达并保持” |
-| 已实现，未上机 | 实机底盘：`base_driver`（`cmd_vel`→电机占空比的速度闭环、编码器里程计）、`fake_motor_board`、`real_robot.launch.py`、`robot_drivers.launch.py`、标定计算`calibration.py`（见第7节） |
+| 已实现，未上机 | 共用实机：`organizer_bridge`把组织方硬件栈（该车自己的ROS域）接到本系统的团队域（见第7节） |
+| 已实现，未上机 | 实机底盘（没有组织方硬件栈的车）：`base_driver`（`cmd_vel`→电机占空比的速度闭环、编码器里程计）、`fake_motor_board`、`real_robot.launch.py`、`robot_drivers.launch.py`、标定计算`calibration.py`（见第7节） |
 | 已实现，未上机 | 实机相机：`robot_drivers.launch.py`启动RealSense，`real_robot.launch.py`给出安装位置并可启动`target_detector`（见第7节） |
 
 ## 1. 文件清单
@@ -20,9 +21,10 @@
 | `launch/sim_multi_robot.launch.py` | 启动Gazebo世界、1～4台仿真机器人以及各自的软件栈，可选RViz；`robots_file`选出生位姿文件，`nav_modes`、`parked`、`parked_map_origin`按机器人覆盖导航模式和停放；`rescue_straight_max_m`传给每台机器人的软件栈 |
 | `launch/midterm_sim.launch.py` | 中期检查仿真入口：中期场地、两台机器人在起始区；`part:=1`建图＋停放，`part:=2`预建地图＋AMCL。见第5.1节 |
 | `test/test_safety_watchdog.py` | 看门狗测试：纯逻辑测试和ROS通信测试（见第5节） |
+| `edgeai_robot_bringup/organizer_bridge.py` | 共用车的组织方硬件栈（车自己的ROS域）和本系统团队域之间的桥，入口`ros2 run edgeai_robot_bringup organizer_bridge`，见第7节；`test/test_organizer_bridge.py`在两个域之间测转发和停车 |
 | `edgeai_robot_bringup/base_driver.py` | 实机底盘驱动，入口`ros2 run edgeai_robot_bringup base_driver`，见第7节；运动学、里程计积分和单轮速度环是纯函数和小类，便于测试 |
 | `edgeai_robot_bringup/fake_motor_board.py` | 组织方`robp_phidgets`电机和编码器的替身（同样的话题和消息），带死区、一阶响应和左右电机不等，用于不接机器人的测试 |
-| `launch/real_robot.launch.py` | 一台实机的硬件侧：`robot_state_publisher`、`base_driver`，以及按`hardware`（`robp`、`none`、`fake`）启动的驱动，见第7节 |
+| `launch/real_robot.launch.py` | 一台实机的硬件侧：`robot_state_publisher`，按`hardware`启动`organizer_bridge`（`organizer`，默认）或`base_driver`和驱动（`robp`、`none`、`fake`），见第7节 |
 | `launch/robot_drivers.launch.py` | 组织方的驱动（`robp_phidgets`、`sllidar_node`）重映射到`/robot_N`下；只依赖`launch`和`launch_ros`，可在组织方的环境里从源码目录直接运行 |
 | `edgeai_robot_bringup/calibration.py` | `tools/base_calibration.py`用的标定计算：每转计数、轮半径、轮距、电机死区和前馈拟合，参数文件读写 |
 | `test/test_calibration.py` | 标定计算测试 |
@@ -249,7 +251,22 @@ pixi run test     # 或只测本包：colcon test --packages-select edgeai_robot
 
 `test/test_robot_agent.py`覆盖救援动作：到达后保持直到被释放（`RELEASED_BY_COORDINATOR`）、保持超时、被推离后重新逼近（沿车身方向被推时直线倒车、不发Nav2目标，横向被推时用Nav2）、保持中阶段变化、到达容差为0被拒、逼近失败（BLOCKED）和两次逼近仍超差（FAILED）、直线进入每次都偏航时退回接近点并补偿偏差后重进（不发Nav2目标）；以及纯逻辑：模式优先级、Nav2错误码映射、容差和协方差判定、直线回位判定、退回距离和瞄准点补偿；以及使用模拟Nav2/TF/里程计/AMCL的行为测试：状态内容、导航成功与NAVIGATING模式、EXPLORING模式、各类拒绝（`run_id`、地图版本、未定位、Nav2未active、FROZEN）、Nav2错误105→BLOCKED和208→FAILED、精确逼近两次后仍超差→FAILED、取消、阶段变化、急停及旧`generation`被忽略、超时、停不下来时报告`COMMAND_TIMEOUT`、激光中断报告`SENSOR_UNAVAILABLE`。
 
-## 7. 实机底盘：base_driver 与 real_robot.launch.py
+## 7. 实机：organizer_bridge、base_driver 与 real_robot.launch.py
+
+### 共用车：organizer_bridge（hardware:=organizer，默认）
+
+组织方在每台共用车上运行自己的硬件栈（`robot_start.sh`）：里程计`/odom`、`/lidar/scan`、`/realsense/color/{image_raw,camera_info}`，速度适配器订阅`/cmd_vel`，话题不带前缀，每台车在自己的ROS域（`config/real_robot/robots.yaml`）。它们不能改，车上也不能再跑里程计或电机驱动。`organizer_bridge`在一个进程里开两个ROS上下文，一个在车的域、一个在本进程`ROS_DOMAIN_ID`的团队域（两者相同时拒绝启动）：
+
+| 车的域 | 团队域 | 说明 |
+|---|---|---|
+| `/odom` | `/robot_N/odom` 和 TF `robot_N/odom`→`robot_N/base_footprint` | 位姿和速度原样，换坐标系名 |
+| `/lidar/scan` | `/robot_N/scan` | 坐标系改为`robot_N/lidar_link` |
+| `/realsense/color/image_raw`、`camera_info` | `/robot_N/camera/color/image_raw`、`camera_info` | 坐标系改为`camera_color_optical_frame`（检测节点的`image_frame_id`） |
+| `/cmd_vel` | `/robot_N/cmd_vel` | 反方向；看门狗停发`cmd_timeout_s`（0.5 s）后补发一次零速，退出时也发零速 |
+
+输入话题都可以用参数改（`odom_topic`、`scan_topic`、`image_topic`、`camera_info_topic`、`cmd_vel_topic`），默认值来自组织方的部署指南。车的`/tf_static`在启动时逐条打到日志里，用来和本仓库的URDF对照。收到每个输入时打一行`receiving`，5 s内没有里程计、激光或图像时警告。
+
+### 没有组织方硬件栈的车：base_driver
 
 组织方的机器人软件（https://github.com/KTH-CAS-UAV/robp_robot，vt26 分支）里，`robp_phidgets`节点只提供电机占空比输入和编码器计数输出，没有速度闭环和里程计（去年的参考实现也是开环占空比）。`base_driver`补上这两样，接口对齐`docs/real_robot_checklist.md`第1节：
 
@@ -278,6 +295,8 @@ pixi run test     # 或只测本包：colcon test --packages-select edgeai_robot
 | `odom_rate_hz` | 30 | 编码器不报时的补发频率 |
 
 ```bash
+# 共用车（组织方的硬件栈已在运行）：桥，域号取 config/real_robot/robots.yaml
+ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1
 # 组织方的驱动在自己的环境里另行启动（robot_drivers.launch.py），本仓库只起底盘驱动
 ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1 hardware:=none
 # 驱动也装在本环境里时一起启动
@@ -289,7 +308,8 @@ ros2 launch edgeai_robot_bringup real_robot.launch.py hardware:=fake
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `robot_id` | `robot_1` | 命名空间和坐标系前缀 |
-| `hardware` | `robp` | `robp`：包含`robot_drivers.launch.py`；`none`：驱动已在别处运行；`fake`：`fake_motor_board` |
+| `hardware` | `organizer` | `organizer`：`organizer_bridge`连组织方的硬件栈；`robp`：`base_driver`加`robot_drivers.launch.py`；`none`：`base_driver`，驱动已在别处运行；`fake`：`base_driver`加`fake_motor_board` |
+| `robot_domain` | 空 | `hardware:=organizer`：车的ROS域，空时取`config/real_robot/robots.yaml` |
 | `lidar`、`lidar_port` | `true`、`/dev/rplidar` | 只用于`hardware:=robp` |
 | `camera`、`camera_depth` | `true`、`false` | RealSense和对齐到彩色的深度图（`hardware:=robp`时传给`robot_drivers.launch.py`）；`camera_depth`也决定检测用不用深度 |
 | `camera_x`、`camera_y`、`camera_z`、`camera_pitch` | 空 | URDF中`camera_link`相对`base_footprint`的位置（m）和上仰角（rad）；空的项取`config/real_robot/<robot_id>_camera.yaml`里实测的值，没有时取组织方的安装值（0.090、0.0175、0.105、0.0） |

@@ -26,7 +26,7 @@ import os
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
-from edgeai_common.config import find_config_dir, resolve_parameters
+from edgeai_common.config import DEVELOPMENT_ARENA_ENV, find_config_dir, resolve_parameters
 from edgeai_system_manager.bootstrap import initialize_artifacts
 from edgeai_system_manager.storage import atomic_bytes, new_run_id, RunStore
 from launch import LaunchDescription
@@ -49,6 +49,16 @@ def setup(context):
     def value(name):
         return LaunchConfiguration(name).perform(context)
     config = find_config_dir(value('config_dir'))
+    # arena_file:= a real test arena's values (config/arenas/*.yaml: markers, start poses)
+    # for every node of this launch; each machine of a run must name the same file.
+    arena = []
+    if value('arena_file'):
+        path = Path(value('arena_file')).expanduser()
+        path = path if path.is_absolute() or path.is_file() else config / path
+        if not path.is_file():
+            raise ValueError(f'arena_file {value("arena_file")!r} not found')
+        os.environ[DEVELOPMENT_ARENA_ENV] = str(path.resolve())
+        arena = [SetEnvironmentVariable(DEVELOPMENT_ARENA_ENV, str(path.resolve()))]
     runs = Path(value('runs_root')).expanduser().resolve()
     runs.mkdir(parents=True, exist_ok=True)
     active = runs / 'active_run.txt'
@@ -177,6 +187,8 @@ def setup(context):
                      name=f'detection_recorder_{robot}' if robot else 'detection_recorder',
                      output='screen',
                      parameters=[{'use_sim_time': sim, 'robot_ids': ','.join(detecting),
+                                  'marker_size_m': float(resolve_parameters(mode, config).get(
+                                      'aruco.marker_size_m', 0.16)),
                                   'output_dir': str(runs / run_id / 'detections')}],
                      remappings=[] if sim else [
                          (f'/{r}/camera/{topic}', f'/{r}/camera/color/{real}')
@@ -239,9 +251,9 @@ def setup(context):
                               'headless': value('headless'), 'rviz': value('rviz'),
                               'config_dir': str(config)}.items()))
     elif side == 'robots':
-        # The robot's hardware: robot_state_publisher, base_driver, and the organizers'
-        # drivers with hardware:=robp (hardware:=none: already running in their own
-        # environment, docs/real_robot_deploy.md).
+        # The robot's hardware: robot_state_publisher and, with hardware:=organizer, the
+        # bridge to the shared robot's own stack in its ROS domain (docs/real_robot_deploy.md;
+        # robp, none and fake run base_driver instead).
         mount = {name: value(name) for name in CAMERA_MOUNT if value(name)}
         robot_side.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
             str(bringup / 'launch/real_robot.launch.py')),
@@ -299,7 +311,7 @@ def setup(context):
 
         robot_side += [RegisterEventHandler(OnProcessExit(target_action=gate,
                                                           on_exit=mapping_ready)), gate]
-    return {'all': edge + robot_side, 'edge': edge, 'robots': robot_side}[side]
+    return arena + {'all': edge + robot_side, 'edge': edge, 'robots': robot_side}[side]
 
 
 def generate_launch_description():
@@ -336,14 +348,18 @@ def generate_launch_description():
         DeclareLaunchArgument('robot', default_value='',
                               description='simulation:=false, side:=robots: the robot this '
                                           'machine runs (robot_1 ... robot_4)'),
-        DeclareLaunchArgument('hardware', default_value='none',
+        DeclareLaunchArgument('hardware', default_value='organizer',
                               description='robot:= only, passed to real_robot.launch.py: '
-                                          "none (the organizers' drivers already run), robp "
-                                          '(start them here) or fake (no robot)'),
+                                          "organizer (the shared robot's own stack, bridged "
+                                          'from its ROS domain), robp, none or fake'),
         *(DeclareLaunchArgument(name, default_value='',
                                 description='robot:= only: camera mount for '
                                             'real_robot.launch.py (default: its value)')
           for name in CAMERA_MOUNT),
+        DeclareLaunchArgument('arena_file', default_value='',
+                              description='Test arena values (markers, start poses) in place '
+                                          'of the development ones: a path, or relative to '
+                                          'config_dir, e.g. arenas/test_arena.yaml'),
         DeclareLaunchArgument('max_linear_cap_mps', default_value='',
                               description='Robots: lower the linear speed limit to this '
                                           '[m/s] (first motions on real robots)'),

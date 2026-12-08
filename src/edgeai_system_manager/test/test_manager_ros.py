@@ -27,7 +27,8 @@ from edgeai_common.config import load_runtime_contract
 from edgeai_common.qos import qos_from_contract
 from edgeai_exploration.ros_grid import from_message
 from edgeai_robot_interfaces.msg import (
-    MissionIntakeResult, MissionPlan, MissionStep, RescueEvent, Target, TargetArray,
+    CompetitionState, MissionIntakeResult, MissionPlan, MissionStep, RescueEvent, Target,
+    TargetArray,
 )
 from edgeai_robot_interfaces.srv import FinalizeTask1, RequestReset, SetCompetitionPhase
 from edgeai_system_manager.event_logger import EventLogger
@@ -162,6 +163,11 @@ def test_finalize_requires_frozen_target_versions_and_is_idempotent(rig):
     wait(lambda: manager.targets is not None)
     response = call(harness, FinalizeTask1, '/edge/finalize_task1', request)
     assert response.success, response.message
+    # Stage 1 submission next to the map: every robot of the run, unavailable until it reports.
+    robots = manager.store.path('task1/robots.csv').read_text().splitlines()
+    assert robots[0] == 'robot_id,x_m,y_m,yaw_rad,status'
+    assert [row.split(',')[0] for row in robots[1:]] == manager.robots
+    assert manager.store.path('task1/targets.csv').read_text().startswith('target_id,marker_id')
     again = call(harness, FinalizeTask1, '/edge/finalize_task1', request)
     assert again.success
     request.expected_map_revision = 1
@@ -180,6 +186,50 @@ def test_finalize_requires_frozen_target_versions_and_is_idempotent(rig):
     assert not manager.policy.state.resetting_robot_ids
     assert manager.store.read('manifest.json') == frozen_manifest
     assert phase(harness, 3).accepted
+
+
+def test_target_recovery_adds_a_revision_after_finalize_only(rig):
+    manager, _, _, harness, publisher = rig
+    recovery = manager.store.path('recovery')
+
+    def apply(table):
+        recovery.mkdir(exist_ok=True)
+        (recovery / 'incoming.csv').write_text(table)
+        (recovery / 'incoming.json').write_text(json.dumps({'approved_by': 'organizer'}))
+        return call(harness, Trigger, '/edge/apply_recovery_targets', Trigger.Request())
+
+    table = 'target_id,marker_id,type,x_m,y_m,yaw_rad\nT9,9,cooperative,2.0,3.0,1.57\n'
+    assert phase(harness, 1).accepted
+    assert not apply(table).success                     # Task 1 still running
+    assert phase(harness, 2).accepted
+    targets = TargetArray()
+    targets.header.frame_id, targets.run_id = 'map', RUN
+    targets.map_id, targets.map_revision, targets.task1_frozen = 'map-12345678', 2, True
+    publisher.publish(targets)
+    wait(lambda: manager.targets is not None)
+    request = FinalizeTask1.Request()
+    request.run_id, request.map_id = RUN, 'map-12345678'
+    request.expected_map_revision = 2
+    assert call(harness, FinalizeTask1, '/edge/finalize_task1', request).success
+    task1 = manager.store.path('task1/targets.json').read_bytes()
+    response = apply(table)
+    assert response.success, response.message
+    recovered = manager.store.read('recovery/targets.json')
+    assert recovered['revision'] == targets.revision + 1 == manager.recovered_revision
+    assert [t['target_id'] for t in recovered['targets']] == ['T9']
+    assert len(recovered['targets'][0]['rescue_zones']) == 2
+    assert manager.store.path('task1/targets.json').read_bytes() == task1    # untouched
+    assert not (recovery / 'incoming.csv').exists()
+    assert (recovery / f'input-r{recovered["revision"]}.csv').read_text() == table
+    assert any(e['category'] == 'target' and e['event_type'] == 'recovery_import'
+               for e in manager.control_events)
+    states = []
+    harness.create_subscription(CompetitionState, '/competition/state', states.append,
+                                qos_from_contract(load_runtime_contract(), 'control_state'))
+    wait(lambda: states and states[-1].target_revision == recovered['revision'])
+    assert not apply('target_id,marker_id,type,x_m,y_m\nT8,9,normal,1,1\n').success  # marker 9
+    assert phase(harness, 3).accepted
+    assert not apply(table).success                     # Stage 2 started
 
 
 def frozen_after_task2a(manager, harness, publisher):

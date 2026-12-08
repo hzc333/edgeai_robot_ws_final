@@ -1,65 +1,74 @@
-# 实机部署与底盘标定
+# 实机部署
 
-第一次上机前在笔记本上准备好、上机时照着做的步骤。要测量和决定的事项见 `real_robot_checklist.md`；底盘驱动本身见 `src/edgeai_robot_bringup/README.md` 第 7 节。
+第一次上机前在笔记本上准备好、上机时照着做的步骤。要测量和决定的事项见 `real_robot_checklist.md`。
 
-组织方的四台机器人是全新安装的 Ubuntu 24.04，装好了传感器的 ROS 2 包（https://github.com/KTH-CAS-UAV/robp_robot，vt26 分支），传感器驱动不会自动启动，没有速度控制和里程计。登录方式见组织方的说明（机器人标签）；登录由队员完成，账号密码不写进仓库。
+## 0. 组织方的实机环境（2026-12-08 的 Robot Deployment Guide）
+
+- 四台共用的机器人：Grumpy、Bashful、Dopey、Happy。登录账号、密码和边缘节点地址见组织方的说明，由队员输入，**不写进仓库**。机器人的 IP 每次连热点后用 `hostname -I` 现场查。
+- 每台车上由组织方启动自己的硬件栈（`~/robot_startup/robot_start.sh --all`，终端 R1）：Phidgets、RealSense、LiDAR、里程计、三个静态 TF 和速度适配器。话题都是绝对名、不带机器人前缀：`/odom`（约 20 Hz）、`/lidar/scan`、`/realsense/color/image_raw`、`/realsense/depth/...`、`/phidgets/...`；速度适配器订阅 `/cmd_vel`，按开环占空比驱动电机。组织方的通信桥（R2）把里程计用 HTTP 发到他们的边缘节点，并接收 PING/STOP。
+- **每台车在自己的 ROS 域里**（`config/real_robot/robots.yaml`：Grumpy 5、Bashful 0、Dopey 3、Happy 2），用 CycloneDDS。这些域、组织方的 Pixi 环境（`~/dd2419_ws`）、`robot_startup`、`robot_bridge_ws` 都不能改；不能在车上再跑一套里程计或电机驱动，不能跑 Gazebo。
+- 组织方的 `deploy_student.sh` 只支持一个 ament_python 包、依赖都在他们环境里。本仓库是多个包，含自定义接口（ament_cmake），用不了它；邮件允许用自己的部署方式，只要不干扰共用配置，所以本仓库在车上有自己的克隆和 Pixi 环境（第 2 节）。
+- 测试时用一台笔记本开带网络共享的 Wi-Fi 热点，机器人连上去；决赛的网络由组织方事先配好。
+
+**本系统怎么接上去**：每台车上 `real_robot.launch.py hardware:=organizer`（默认）启动 `organizer_bridge`，它同时加入该车的 ROS 域和本系统的**团队域**：把 `/odom` 转成 `/robot_N/odom` 加 `robot_N/odom -> robot_N/base_footprint` 变换，`/lidar/scan` 转成 `/robot_N/scan`（坐标系 `robot_N/lidar_link`），RealSense 彩色图和 `camera_info` 转成 `/robot_N/camera/color/...`；反方向把看门狗的 `/robot_N/cmd_vel` 发到车上的 `/cmd_vel`，看门狗停了 0.5 s 就补发一次零速，桥退出时也发零速。传感器的安装位置用本仓库的 URDF，组织方的静态 TF 在桥启动时打到日志里，现场对一下。`base_driver` 和 `tools/base_calibration.py` 只用于没有组织方硬件栈的车（`hardware:=robp|none|fake`）。
 
 ## 1. 机器人和 robot_id
 
-每台实体机器人固定对应一个 `robot_1`～`robot_4`，整个比赛期间不换：标定文件按 `robot_id` 存放（`config/real_robot/<robot_id>_base_driver.yaml`），文件第一行记着实体机器人的名字（`tools/base_calibration.py --name`）。
+`config/real_robot/robots.yaml` 写着哪台实体车是 `robot_1`～`robot_4`（默认按组织方表格的顺序：Grumpy、Bashful、Dopey、Happy）和它的 ROS 域。整个测试期间不换；要换就同时改 `robot_aliases.yaml`（Stage 3 指令里的车名）和相机文件。
 
 ## 2. 在机器人上安装本仓库
 
+先确认车的架构：`uname -m`。本仓库的 Pixi 环境只有 `linux-64`（x86_64）；如果车是 `aarch64`，环境装不上，改用第 4 节末尾的备用方案。
+
 ```bash
-git clone https://github.com/hzc333/edgeai_robot_ws_final.git edgeai_robot_ws
-cd edgeai_robot_ws
-pixi install        # 需要联网；环境约 6 GB（含 Gazebo 等仿真用包）
+git clone https://github.com/hzc333/edgeai_robot_ws_final.git ~/edgeai_robot_ws
+cd ~/edgeai_robot_ws
+pixi install        # 需要联网（热点笔记本要共享网络）；环境约 6 GB
 pixi run build
 ```
 
-Pixi 本身按 https://pixi.sh 的说明安装。环境下载量大，机器人只在预约时段能用：第一次上机要留出下载和编译的时间，或者提前确认 KTH-IoT 的下载速度。
+装在 `~/edgeai_robot_ws`，和组织方的 `~/dd2419_ws`、`~/student_ws` 分开，不用 `deploy_student.sh`。Pixi 本身按 https://pixi.sh 的说明装在用户目录（车上已有 `~/.pixi/bin/pixi` 就直接用）。环境下载量大：第一次上机要留出时间，或者先问组织方能不能在预约时段之间保留这个目录。组织方说 Happy 上**他们的** Pixi 环境要临时设 `CONDA_OVERRIDE_CUDA=12.4`；本仓库的环境不需要 CUDA，不要设，也不要写进任何启动文件。
 
-Pixi 环境的激活脚本会去掉系统 ROS（`/opt/ros`）的路径（`tools/pixi_activate.sh`），所以组织方的驱动和本仓库的节点放在**两个终端**里启动，见第 4 节。
+## 3. 网络和中间件：团队域
 
-## 3. 中间件：所有进程一致
+本系统的所有进程（笔记本上的边缘侧、每台车上的本仓库节点）用**同一个团队域**和 CycloneDDS，团队域不能和任何一台车的域相同（0、2、3、5 都不行），例如 42。每个终端：
 
-同一网络里的所有 ROS 进程（机器人上组织方的驱动、本仓库的节点、边缘节点、笔记本）必须用同一种 RMW 和同一个 `ROS_DOMAIN_ID`，否则彼此看不见。本仓库的 Pixi 环境默认 `rmw_cyclonedds_cpp`、`ROS_DOMAIN_ID=0`（`pixi.toml`），环境里也有 `rmw_fastrtps_cpp` 和 `rmw_zenoh_cpp`。
+```bash
+export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+export CYCLONEDDS_URI=file://$HOME/edgeai_robot_ws/config/real_robot/cyclonedds_team.xml
+```
 
-组织方建议在 KTH-IoT 上用 Fast DDS Discovery Server，并说正在确认机器人到边缘节点的 Wi-Fi 是否可行；确认前两种方案都备着：
+`cyclonedds_team.xml` 只用组播做发现、数据走单播，免得同一台车上有两个读者的相机流被组播到 Wi-Fi 上。热点不转发组播时，在里面按注释加 `Peers`（现场地址，不提交）。`organizer_bridge` 的车端连接用该车自己的域，和团队域同号时它拒绝启动。
 
-- **Fast DDS Discovery Server（组织方建议）**：每个终端设 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`、`ROS_DISCOVERY_SERVER=<服务器地址>:11811`、相同的 `ROS_DOMAIN_ID`；在一台机器上运行 `fastdds discovery --server-id 0 --port 11811`。用 `ros2 topic list` 等命令行工具时再设 `ROS_SUPER_CLIENT=true`，否则它看不到所有话题。
-- **Zenoh（ADR-0004）**：每台机器运行 `rmw_zenohd`，机器人上的路由器连边缘节点的路由器，所有进程设 `RMW_IMPLEMENTATION=rmw_zenoh_cpp`。组织方的驱动所在的环境也要有 `rmw_zenoh_cpp`。
+团队域必须用 CycloneDDS：桥在一个进程里同时连车上的域，而组织方用 CycloneDDS，一个进程只能用一种 RMW。所以 ADR-0004 的 Zenoh 方案这次不用。
 
 ## 4. 启动顺序（一台机器人）
 
-终端 1，组织方的驱动（在它们安装的环境里；装在系统 ROS 时先 `source /opt/ros/jazzy/setup.bash`）：
+先让组织方（或按他们的指南）在 R1 启动硬件栈，确认车上 `/odom` 有数据（指南第 5 步）。然后在本仓库的终端（第 3 节的环境变量，`pixi shell` 后 `source install/setup.bash`）：
 
 ```bash
-cd ~/edgeai_robot_ws/src/edgeai_robot_bringup/launch
-ros2 launch robot_drivers.launch.py robot_id:=robot_1
+ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1
+python tools/robot_preflight.py --robot robot_1      # 另开终端
 ```
 
-`robot_drivers.launch.py` 只用 `launch` 和 `launch_ros`，不需要本仓库的环境；它把 `robp_phidgets` 的绝对话题（`/motor/...`、`/imu/...`）重映射到 `/robot_1` 下，编码器 50 Hz，LiDAR 坐标系 `robot_1/lidar_link`；RealSense 发布 `/robot_1/camera/color/image_raw` 和 `camera_info`（只开彩色流，`camera_depth:=true` 加对齐的深度图；`camera:=false` 不启动相机；接了多台 RealSense 时用 `camera_serial:=` 选）。驱动和本仓库在同一个环境里时，可以省掉终端 1，第 2 步改用 `hardware:=robp`。
-
-终端 2，本仓库（`pixi shell` 后 `source install/setup.bash`）：
-
-```bash
-ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1 hardware:=none
-python tools/robot_preflight.py --robot robot_1      # 另开终端；检查 RealSense 的话题和帧名
-```
-
-`real_robot.launch.py` 启动 `robot_state_publisher` 和 `base_driver`，自动读取 `config/real_robot/robot_1_base_driver.yaml`（有的话）。相机安装位置（从 `base_footprint` 量，见清单第 2 节）取该车的相机文件（见本节末尾），没有时取组织方的安装值，也可以用 `camera_x`、`camera_y`、`camera_z`、`camera_pitch` 临时给；探索用的机器人加 `detector:=true` 启动目标检测。之后软件栈用下面的命令启动（`nav_profile:=real` 加上实机导航参数 `nav2_real.yaml`）。第一次运动前把限速调低：命令后加 `max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3`（清单第 6 节）。
+`real_robot.launch.py` 启动 `robot_state_publisher` 和 `organizer_bridge`；桥收到每个话题时打一行 `receiving ...`，5 s 内收不到 `/odom`、`/lidar/scan` 或图像就警告（硬件栈没起来，或者域号不对）。探索用的车加 `detector:=true` 启动目标检测。相机安装位置取该车的相机文件（见本节末尾），没有时取组织方的安装值，也可以用 `camera_x`、`camera_y`、`camera_z`、`camera_pitch` 临时给。之后软件栈用下面的命令启动；第一次运动前一定加限速 `max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3`（清单第 6 节）：
 
 ```bash
 ros2 launch edgeai_robot_bringup robot_stack.launch.py robot_id:=robot_1 use_sim_time:=false \
-  nav_mode:=amcl nav_profile:=real
+  nav_mode:=amcl nav_profile:=real max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3
 ```
 
 单台机器人的建图、定位和导航测试按上面分开启动；比赛用的整套启动见第 6 节。
 
-相机安装位置量好后写进 `config/real_robot/<robot_id>_camera.yaml`（键 `camera_x`、`camera_y`、`camera_z`、`camera_pitch`，可以只写量过的几项），和底盘标定文件一样提交进仓库；`real_robot.launch.py` 和第 6 节的整套启动都会读它，启动参数给了的项优先。
+相机安装位置量好后写进 `config/real_robot/<robot_id>_camera.yaml`（键 `camera_x`、`camera_y`、`camera_z`、`camera_pitch`，可以只写量过的几项），提交进仓库；`real_robot.launch.py` 和第 6 节的整套启动都会读它，启动参数给了的项优先。
 
-## 5. 底盘标定（tools/base_calibration.py）
+**结束和清理**：在本仓库的各个终端按 Ctrl+C，确认进程都退出了（`pgrep -af edgeai_robot_ws` 没有输出），桥退出时会给车发零速。不要用 `killall python`、`pkill ros2` 这类宽泛的命令，不要动组织方的 R1、R2 和边缘节点上的进程；车停稳后交还组织方。
+
+**备用方案（车上装不了本仓库的环境时）**：如果组织方硬件栈的发现范围不是只限本机，车上的域在热点上也能被笔记本看到，`real_robot.launch.py` 和软件栈可以在笔记本上跑（每台车一个终端，`robot_id` 不同）。代价是相机和激光都走 Wi-Fi（一路彩色图约 18 MB/s），只适合一两台车、短时间的测试。
+
+## 5. 底盘标定（tools/base_calibration.py，只用于 hardware:=robp）
+
+组织方的硬件栈自带里程计和速度适配器，共用的车上不跑 `base_driver`，这一节不适用；他们的轮径和轮距是名义值、没在地面标定过，里程计的漂移靠 SLAM 和 AMCL 修正，现场开一段记一下偏差。下面的步骤只用于没有组织方硬件栈的车。
 
 驱动（终端 1）运行时，在终端 2 依次执行；每一步把结果合并写进 `config/real_robot/<robot_id>_base_driver.yaml`，下次启动 `real_robot.launch.py` 时生效。前三步用手推，不驱动电机：
 
@@ -81,7 +90,7 @@ ros2 launch edgeai_robot_bringup robot_stack.launch.py robot_id:=robot_1 use_sim
 
 机器人一侧启动的内容：
 
-- 硬件：`real_robot.launch.py`（`robot_state_publisher`、`base_driver`，读该车的标定文件和相机文件）。`hardware:=none`（默认）表示组织方的驱动已经按第 4 节在终端 1 里运行；驱动装在本仓库的环境里时用 `hardware:=robp`。
+- 硬件：`real_robot.launch.py`（`robot_state_publisher`，和 `hardware:=organizer`（默认）时连组织方硬件栈的 `organizer_bridge`，读该车的相机文件）。组织方的硬件栈要先在车上运行（第 4 节）。
 - 软件栈：看门狗、`robot_agent`、Nav2（`use_sim_time:=false`、`nav_profile:=real`），等地图和 TF 就绪后才启动（门控最多等 600 s，所以机器人可以比边缘节点先启动）。
 - robot_1：SLAM（`slam_runner`，由边缘节点的 `map_manager` 启停）、地图坐标系 `robot_1/arena_odom`。
 - 探索的两台（robot_1、robot_2）：目标检测（RealSense 话题）和检测记录，记录写在机器人本机的 `runs/<run_id>/detections`。
@@ -101,7 +110,7 @@ ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=edge \
   run_mode:=development
 ```
 
-每台机器人（先按第 4 节在终端 1 启动组织方的驱动，`robot_N` 换成该车）：
+每台机器人（组织方的硬件栈已在运行，`robot_N` 换成该车；所有终端都设好第 3 节的团队域）：
 
 ```bash
 ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots robot:=robot_N \
@@ -109,7 +118,19 @@ ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots
   run_mode:=development
 ```
 
-只上两台时去掉 `parked_robots`。前几次运行在机器人那条命令后加 `max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3` 限速。起点：地图坐标系是场地坐标系，原点在场地左下角，机器人按 `config/competition_parameters.yaml` 的 `start_poses` 摆放（`midterm_robot_1` (0.5, 0.5)、`midterm_robot_2` (1.2, 0.5)、`start_robot_3` (1.9, 0.5)、`start_robot_4` (2.6, 0.5)，都朝 +y），3 m × 3 m 的测试场地放得下；位置不同时改场景文件里的值。
+所有机器都加 `arena_file:=arenas/test_arena.yaml`（组织方的标记表，见下面的“测试场地”）。只上两台时去掉 `parked_robots`。前几次运行在机器人那条命令后加 `max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3` 限速。起点：地图坐标系是场地坐标系，原点在场地左下角，机器人按 `config/competition_parameters.yaml` 的 `start_poses` 摆放（`midterm_robot_1` (0.5, 0.5)、`midterm_robot_2` (1.2, 0.5)、`start_robot_3` (1.9, 0.5)、`start_robot_4` (2.6, 0.5)，都朝 +y），3 m × 3 m 的测试场地放得下；位置不同时改场景文件里的值。
+
+### 测试场地：标记和起点
+
+开发值和 `config/arenas/test_arena.yaml` 里已经是组织方 ArUco 参考表的值：`DICT_4X4_50`、黑色方块含黑边 0.16 m、标记中心离地约 0.35 m，ID 1–10 依次是 S1、C1、S2、S3、S4、C2、C3、S5、S6、C4（S 为单车救援、半径 0.5 m，C 为双车协作、半径 0.7 m，停留 10 s）；表外的 ID 不会变成目标。场地布置可以照中期检查。测试场地有不同的值时写进 `config/arenas/test_arena.yaml`（只写和开发值不同的项；ID 表、起点表写了就整张替换），整套启动加 `arena_file:=arenas/test_arena.yaml`，边缘节点和每台机器人都要加。单独启动别的 launch 或工具时改用环境变量 `EDGEAI_DEVELOPMENT_ARENA=<文件>`。这个文件只换开发值，官方值和 `competition` 模式不受影响。
+
+不知道标记用哪个字典时，相机运行着，把镜头对着标记（0.5–2 m，一次一个或几个都行）：
+
+```bash
+python tools/marker_probe.py --robot robot_1 --marker-size 0.16
+```
+
+它把所有常见的 ArUco/AprilTag 字典都试一遍，输出字典名、看到的 ID 和一段可以贴进场地文件的 `aruco` 配置；`target_id` 和类型（普通/协作）按组织方的说明填。边长量黑色方块、不含白边。
 
 各阶段由操作员命令推进（`src/edgeai_system_manager/README.md`），在边缘节点上：
 
@@ -117,6 +138,18 @@ ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots
 python tools/competition_operator.py status --run-id $run_id
 python tools/competition_operator.py start --run-id $run_id     # 之后 handover、task2a、freeze、task2b、finish
 ```
+
+组织方批准的恢复（决赛规则书第 9 节）也用这个工具，详见 `src/edgeai_system_manager/README.md` 的“操作员命令”：
+
+```bash
+python tools/competition_operator.py recover-targets --run-id $run_id --table organizer_targets.csv --approved-by <组织方>
+python tools/competition_operator.py reset-begin --run-id $run_id --robots robot_2 --approved-by <组织方>
+python tools/competition_operator.py reset-complete --run-id $run_id --robots robot_2 --approved-by <组织方>
+```
+
+目标恢复只能在 `finalize` 之后、`task2a` 之前；重置先急停，放回机器人后 `reset-complete` 重定位，从 FROZEN 继续。
+
+Stage 1 冻结（`finalize`）后，提交包在边缘节点的 `runs/$run_id/task1/`：`map.pgm`、`map.yaml`、`targets.csv`、`robots.csv`（决赛规则书第 7 节）。Stage 2、3 结束时调用 `ros2 service call /edge/export_rescue_results std_srvs/srv/Trigger '{}'` 导出，文件在 `runs/$run_id/rescue/frozen/<证据目录>/stage2`、`stage3`（`docs/stage3_rescue_integration.md`）。
 
 Task 2B 的解释器默认每条指令先交本地模型（`model_veto`），边缘节点上要先运行 llama-server（`src/edgeai_mission_interpreter/README.md`）；只测链路时在启动边缘节点前设 `EDGEAI_MODEL_MODE=stacked`。
 
@@ -136,5 +169,8 @@ ros2 run edgeai_robot_bringup fake_motor_board --ros-args -r __ns:=/robot_1
 
 ## 8. 还没定的
 
-- 组织方的驱动装在系统 ROS 还是他们自己的 Pixi 环境里（决定终端 1 怎么准备），以及 Wi-Fi 下用哪种中间件：建议直接问组织方。
-- 相机：还没在实机上验证过。第一次上机时确认 RealSense 驱动装在组织方的环境里、图像 15 Hz、`robot_preflight.py` 通过，并按清单第 2 节量安装位置和彩色光心偏移。
+- 车的 CPU 架构（`uname -m`）：本仓库的环境只有 `linux-64`。
+- 组织方硬件栈里的话题和帧名以现场为准：桥的默认话题来自他们的指南（`/odom`、`/lidar/scan`、`/realsense/color/image_raw`、`/realsense/color/camera_info`、`/cmd_vel`），不同就用 `organizer_bridge` 的 `*_topic` 参数改。他们的 `base_link` 按惯例是两轮轴中点（本仓库的 `base_footprint`），用桥日志里的静态 TF 核对。
+- 速度适配器在 `/cmd_vel` 停发后会不会自己停车：桥退出和看门狗停止时都会补发零速，但仍要在低速下实测一次（先确认物理停车手段）。
+- 相机：确认 `/realsense/color/image_raw` 的分辨率和帧率、`robot_preflight.py` 通过，并按清单第 2 节量安装位置和彩色光心偏移。
+- 能不能在预约时段之间保留车上的 `~/edgeai_robot_ws`（6 GB 环境），问组织方。

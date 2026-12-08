@@ -98,7 +98,7 @@ def test_real_robot_1_runs_hardware_slam_detection_and_its_stack(tmp_path):
     context, actions = _actions(tmp_path, simulation='false', side='robots',
                                 robot='robot_1', camera_z='0.12', max_linear_cap_mps='0.1')
     real = _includes(context, actions)['real_robot.launch.py']
-    assert real['robot_id'] == 'robot_1' and real['hardware'] == 'none'
+    assert real['robot_id'] == 'robot_1' and real['hardware'] == 'organizer'
     assert real['detector'] == 'true' and real['camera_z'] == '0.12'
     assert 'camera_x' not in real                # unset: real_robot.launch.py's default
     executables = _executables(actions)
@@ -115,6 +115,23 @@ def test_real_robot_1_runs_hardware_slam_detection_and_its_stack(tmp_path):
     assert stack['robot_id'] == 'robot_1' and stack['nav_mode'] == 'slam'
     assert stack['use_sim_time'] == 'false' and stack['nav_profile'] == 'real'
     assert stack['max_linear_cap_mps'] == '0.1' and stack['max_angular_cap_radps'] == ''
+
+
+def test_arena_file_reaches_every_node_and_the_recorder(tmp_path, monkeypatch):
+    monkeypatch.delenv('EDGEAI_DEVELOPMENT_ARENA', raising=False)
+    arena = tmp_path / 'arena.yaml'
+    arena.write_text('aruco:\n  marker_size_m: 0.2\n')
+    context, actions = _actions(tmp_path, simulation='false', side='robots',
+                                robot='robot_1', arena_file=str(arena))
+    first = actions[0]
+    assert _text(context, first.name) == 'EDGEAI_DEVELOPMENT_ARENA'
+    assert _text(context, first.value) == str(arena.resolve())
+    recorder = next(n for n in _nodes(actions) if n.node_executable == 'detection_recorder')
+    assert _parameters(recorder)['marker_size_m'] == 0.2
+    monkeypatch.delenv('EDGEAI_DEVELOPMENT_ARENA', raising=False)
+    with pytest.raises(ValueError):
+        _actions(tmp_path, side='edge', simulation='false',
+                 arena_file=str(tmp_path / 'missing.yaml'))
 
 
 def test_real_parked_robot_runs_only_its_own_side(tmp_path):

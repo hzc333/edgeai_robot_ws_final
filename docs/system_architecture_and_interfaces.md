@@ -138,6 +138,7 @@ Marker、目标和救援区的几何约定见[Marker坐标约定与救援区几�
 | `/competition/set_phase` | `SetCompetitionPhase`服务 | 操作员或自主模块按跳转表受控切换比赛阶段 |
 | `/competition/request_reset` | `RequestReset`服务 | 裁判批准的两步式重置 |
 | `/edge/finalize_task1` | `FinalizeTask1`服务 | 冻结并原子化导出Task 1结果 |
+| `/edge/apply_recovery_targets` | `std_srvs/Trigger`服务 | Task 1冻结后、Stage 2开始前，把组织方批准的目标表应用为新的目标版本（`recovery/`） |
 | `/edge/submit_mission` | `SubmitMission`服务 | 提交组织方提供的Task 2B自然语言指令，异步返回结果 |
 | `/edge/validate_mission` | `ValidateMission`服务 | 解释器把候选计划交给验证器，验证器接受后发布计划 |
 
@@ -156,6 +157,10 @@ runs/<run_id>/
   task1/map.yaml
   task1/map.pgm
   task1/targets.json                 # schemas/target_list.schema.json
+  task1/targets.csv                  # Stage 1提交：target_id、marker_id、类型、位置、朝向、置信度
+  task1/robots.csv                   # Stage 1提交：每台机器人冻结时的位置、朝向和状态
+  recovery/targets.json              # 组织方目标恢复后的目标列表（新版本），Stage 2、3使用
+  recovery/input-r<版本>.csv          # 组织方的原表，原样保存
   task2b/original_instruction.txt
   task2b/mission_intake.json         # schemas/mission_intake.schema.json，含模型原始输出与拒绝原因
   task2b/mission_plan.json           # schemas/mission_plan.schema.json，仅验证通过时存在
@@ -166,7 +171,7 @@ runs/<run_id>/
 
 阶段、急停、重置和救援事件跨越多个阶段，因此只保留一个按`seq`全序的`events.jsonl`；每条记录带`phase`和`scoring_stage`，提交材料可按阶段筛选导出。多条Task 2B指令时，`mission_intake.json`按`mission_id`拆分为`task2b/<mission_id>/`子目录。
 
-`manifest.json`记录所有得分相关文件的哈希和相对路径。只有地图、元数据、目标列表和Manifest全部写盘并验证成功后，`FinalizeTask1`才可以返回成功。阶段冻结后不能修改文件；任何修正都必须建立新版本并记录审计事件。
+`manifest.json`记录所有得分相关文件的哈希和相对路径。只有地图、元数据、目标列表（JSON和CSV）、机器人状态表和Manifest全部写盘并验证成功后，`FinalizeTask1`才可以返回成功。决赛规则书第7节的Stage 1提交包就是`task1/`下的`map.pgm`、`map.yaml`、`targets.csv`、`robots.csv`：位置单位米、朝向单位弧度，坐标系是`map`，即场地坐标系；`robots.csv`列出本次运行的所有机器人，位姿取每台车最后一次已定位时上报的（冻结时robot_1的SLAM已停、停放的车还没重定位，当下都不算已定位），状态取最新上报的模式；Task 1期间停在已知起点、从没定位过的车（`start_pose_ids`）按起点位姿列出；其余从没定位过的机器人状态为`unavailable`、位置留空。组织方公布正式格式后再按它调整列。阶段冻结后不能修改文件；任何修正都必须建立新版本并记录审计事件。
 
 JSON格式全部由`schemas/`下的Schema定义，样例位于`examples/interfaces/`。
 

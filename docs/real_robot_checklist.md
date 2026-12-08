@@ -1,6 +1,6 @@
 # 实机接入清单
 
-本仓库目前只在 Gazebo 里运行过。这份清单列出仿真里默认成立、换到实机必须测量、标定或决定的事项，以及第一次上机的顺序。实机驱动、话题和标定方法以组织方的 Technical Tutorial 为准；它公布后先对照第 1 节，再逐项处理其余各节。
+本仓库目前只在 Gazebo 里运行过。这份清单列出仿真里默认成立、换到实机必须测量、标定或决定的事项，以及第一次上机的顺序。组织方的实机环境（2026-12-08 的 Robot Deployment Guide）见 `real_robot_deploy.md` 第 0 节：每台车上由组织方运行硬件栈（里程计、传感器、速度适配器），每台车在自己的 ROS 域，本系统经 `organizer_bridge` 接入。
 
 硬件（规则书 2.1）：差速底盘，Phidgets 4A DC 电机控制器和 VINT Hub，Pololu 50:1 电机带 64 CPR 编码器（规则书注释为输出轴每转 3200 计数，去年的参考实现用 48×64=3072），BaneBots 3 7/8 英寸轮，Intel RealSense D435i，SLAMTEC RPLIDAR（A1），Phidgets IMU，Intel NUC11 加 GT 1030。
 
@@ -17,9 +17,10 @@
 | `/robot_N/cmd_vel` | `geometry_msgs/Twist` | — | 驱动订阅 | 只有 `safety_watchdog` 发布（ADR-0003） |
 
 - **TF**：`robot_N/base_footprint` 是两个驱动轮轴中点在地面上的投影（ADR-0002）。`robot_state_publisher` 按 URDF 发布 `base_footprint` 到 `lidar_link`、`camera_optical_frame` 的静态变换，帧名都带 `robot_N/` 前缀。
-- **驱动自己要有命令超时**：看门狗门控时以 20 Hz 发零速度；但看门狗进程本身挂掉时没有人再发零速度，驱动必须在一段时间（建议 ≤0.5 s）收不到 `cmd_vel` 时自行停车。Gazebo 会一直执行最后一条命令，仿真测不到这一点。
-- **实机上的驱动**：组织方的 `robp_phidgets`（https://github.com/KTH-CAS-UAV/robp_robot，vt26 分支）只有电机占空比输入和编码器计数输出；`edgeai_robot_bringup` 的 `base_driver` 在它上面提供 `cmd_vel` 速度闭环、`odom` 和 TF、命令超时（0.5 s），`robot_drivers.launch.py` 启动组织方的驱动并把 `robp_phidgets` 的绝对话题重映射到 `/robot_N` 下，`real_robot.launch.py` 启动 `base_driver` 和 `robot_state_publisher`（见该包 README 第 7 节；安装和启动步骤见 `real_robot_deploy.md`）。
-- **实机上的相机**：`robot_drivers.launch.py` 按组织方的 `rs_d435i_launch.py` 配置启动 RealSense（848×480 RGB8，15 Hz），放在 `/robot_N` 下：`/robot_N/camera/color/image_raw`、`camera/color/camera_info`。驱动的帧名按 `camera_name` 取（`camera_color_optical_frame`），不带机器人编号，四台车的 TF 会冲突，所以关掉它自己的 TF；`robot_N/camera_optical_frame` 由 URDF 按相机安装参数给出。`target_detector` 用 `image_frame_id:=camera_color_optical_frame` 接收这些图像，发布的观测仍在 `robot_N/camera_optical_frame` 下。`real_robot.launch.py detector:=true` 按这些名字启动检测。
+- **驱动自己要有命令超时**：看门狗门控时以 20 Hz 发零速度；但看门狗进程本身挂掉时没有人再发零速度。共用车上 `organizer_bridge` 在看门狗停发 0.5 s 后补发一次零速、退出时也发零速；组织方的速度适配器自己有没有超时还不知道，要实测（`real_robot_deploy.md` 第 8 节）。Gazebo 会一直执行最后一条命令，仿真测不到这一点。
+- **共用车上的驱动**（`hardware:=organizer`，默认）：组织方的硬件栈发布 `/odom`、`/lidar/scan`、`/realsense/color/{image_raw,camera_info}`，速度适配器订阅 `/cmd_vel`（开环占空比），都在该车自己的 ROS 域、不带前缀。`organizer_bridge` 把它们转成上表的 `/robot_N/...` 话题和带前缀的坐标系，放进本系统的团队域；`robot_state_publisher` 按 URDF 给出传感器坐标系。车上不能再跑 `base_driver` 或别的里程计。
+- **没有组织方硬件栈的车**（`hardware:=robp|none|fake`）：`base_driver` 在 `robp_phidgets` 上提供 `cmd_vel` 速度闭环、`odom` 和 TF、命令超时（0.5 s），`robot_drivers.launch.py` 启动驱动并把绝对话题重映射到 `/robot_N` 下（见该包 README 第 7 节）。
+- **实机上的相机**：图像到本系统里是 `/robot_N/camera/color/image_raw`、`camera/color/camera_info`，帧名 `camera_color_optical_frame`（共用车上由桥改写）。`robot_N/camera_optical_frame` 由 URDF 按相机安装参数给出，`target_detector` 用 `image_frame_id:=camera_color_optical_frame` 接收，发布的观测在 `robot_N/camera_optical_frame` 下。`real_robot.launch.py detector:=true` 按这些名字启动检测。
 - **深度图和点云**：目前软件栈不用（`use_depth: false`）。IMU 话题也没有节点使用。
 - 检查方法：`tools/robot_preflight.py --robot robot_N`（第 8 节）。
 
@@ -27,8 +28,8 @@
 
 | 项目 | 现在的值（文件） | 怎么做 |
 |---|---|---|
-| 轮半径、轮距、每转计数 | URDF 0.049 m、0.300 m（`edgeai_robot_real.urdf.xacro`）；`base_driver` 0.04921 m、0.30 m、3072 | 直行 2 m 量实际距离修正轮半径；原地转 10 圈量角度修正轮距；先确认每转计数（3072 还是 3200）。用 `tools/base_calibration.py` 的 `ticks`、`straight`、`rotate` 三步（手推，`real_robot_deploy.md` 第 5 节），结果写进 `config/real_robot/<robot_id>_base_driver.yaml`；URDF 同步更新 |
-| 速度环 | `base_driver` 的 `feedforward_duty_per_radps` 0.048、`static_duty` 0.04、`kp` 0.02、`ki` 0.15 | 架空车轮跑 `tools/base_calibration.py duty`（占空比扫描，拟合 `static_duty` 和前馈）；再落地看 `odom` 速度跟随 `cmd_vel` 的误差和振荡调 `kp`、`ki` |
+| 轮半径、轮距、每转计数（只用于 `hardware:=robp`；共用车由组织方的里程计和开环速度适配器决定） | URDF 0.049 m、0.300 m（`edgeai_robot_real.urdf.xacro`）；`base_driver` 0.04921 m、0.30 m、3072 | 直行 2 m 量实际距离修正轮半径；原地转 10 圈量角度修正轮距；先确认每转计数（3072 还是 3200）。用 `tools/base_calibration.py` 的 `ticks`、`straight`、`rotate` 三步（手推，`real_robot_deploy.md` 第 5 节），结果写进 `config/real_robot/<robot_id>_base_driver.yaml`；URDF 同步更新 |
+| 速度环（只用于 `hardware:=robp`；共用车由组织方的里程计和开环速度适配器决定） | `base_driver` 的 `feedforward_duty_per_radps` 0.048、`static_duty` 0.04、`kp` 0.02、`ki` 0.15 | 架空车轮跑 `tools/base_calibration.py duty`（占空比扫描，拟合 `static_duty` 和前馈）；再落地看 `odom` 速度跟随 `cmd_vel` 的误差和振荡调 `kp`、`ki` |
 | 车体轮廓 | 轴前 0.115 m、轴后 0.315 m、半宽 0.175 m | 实测外形（含线缆、凸出件）。轮廓在多个文件里各有一份，要一起改，见下表 |
 | LiDAR 安装 | `lidar_link` (0.0125, 0.080, 0.155)，朝前 | 量位置；放在长直墙前看扫描是否和墙平行，校正朝向。检查车体是否挡住部分扫描角度（需要时设角度范围或用激光滤波） |
 | 相机安装 | 仿真 `camera_link` (0.0875, 0, 0.100)，上仰 15°；实机默认取组织方 `frames_launch.xml` 的 (0.090, 0.0175, 0.105)，水平（`real_robot.launch.py` 的 `camera_x/y/z/pitch`，从 `base_footprint` 量） | 量位置和俯仰角，写进 `config/real_robot/<robot_id>_camera.yaml`（`real_robot_deploy.md` 第 4 节）。组织方的 `base_link` 按它驱动的转动中心理解为轴中点，需确认。D435i 的彩色光心在 `camera_link` 侧面约 1.5 cm：在一台车上用 `camera_tf:=true` 启动，`ros2 run tf2_ros tf2_echo camera_link camera_color_optical_frame` 读出偏移，加到 `camera_y`。水平安装、离地 0.10 m 时，0.75 m 以内看不全中心高 0.35 m 的标记；最终比赛的标记高度公布后复核俯仰角（`edgeai_robot_description/README.md`） |
@@ -61,7 +62,7 @@
 | 碰撞监视器 StopZone/SlowZone | 见 `nav2_sim.yaml` | `collision_monitor` | 按实测轮廓和刹车距离重定 |
 | SLAM 参数 | `src/edgeai_exploration/config/slam.yaml` | — | 换成 A1 的扫描频率、点数和量程后重新验证建图 |
 | 摄像头覆盖模型 | 视场 50°、距离 2.0 m | `edgeai_exploration/coverage.py` | 按实际能稳定识别标记的距离和视场设定 |
-| 检测参数 | ArUco 字典、标记边长来自配置 | `config/competition_parameters.yaml` | 官方公布后填入；在比赛照明下测识别距离和误检 |
+| 检测参数 | ArUco 字典、标记边长来自配置 | `config/competition_parameters.yaml`；测试场地 `config/arenas/test_arena.yaml` | 官方公布后填入；测试场地用 `tools/marker_probe.py` 认出字典和 ID（`real_robot_deploy.md` 第 6 节）；在比赛照明下测识别距离和误检 |
 
 导航参数文件叫 `nav2_sim.yaml`；实机的值在 `edgeai_robot_navigation/config/nav2_real.yaml` 里逐项覆盖它（`robot_stack.launch.py nav_profile:=real`）。现在放的是第一次上机的起始值：AMCL 运动噪声和激光模型回到 Nav2 默认值，`scan_match_min_ratio` 0.7，收敛标准差 0.15。上表其余项（StopZone、SLAM、扫描频率相关的超时）仍是仿真值，上机测完再写进这个文件，仿真的值保持不动。
 
@@ -78,10 +79,13 @@
 
 ## 5. 网络、时钟和边缘节点（ADR-0004）
 
-- 跨机器用 Zenoh：每台机器运行 `rmw_zenohd`，机器人上的路由器连接边缘节点的路由器（TCP 7447）；所有机器设 `RMW_IMPLEMENTATION=rmw_zenoh_cpp`。不要用 CycloneDDS 的默认配置跨机器运行。
+- 本系统的所有进程用同一个团队域（例如 42，不能是任何一台车的域 0、2、3、5）和 CycloneDDS，`CYCLONEDDS_URI` 指向 `config/real_robot/cyclonedds_team.xml`（组播只用于发现），见 `real_robot_deploy.md` 第 3 节。桥要同时连组织方的 CycloneDDS 域，所以这次不用 Zenoh；不要用 CycloneDDS 的默认配置跨机器运行。
 - 每台机器人和边缘节点用 chrony 同步到同一个时间源（偏差几毫秒以内）；`tools/robot_preflight.py` 在边缘节点上运行时会检查消息时间戳和本机时钟的差。
 - 实机上 `use_sim_time:=false`（各启动文件和节点参数）。
 - 启动分两侧：边缘节点 `task1.launch.py simulation:=false side:=edge`，每台机器人 `side:=robots robot:=robot_N`，都用同一个 `run_id`（`real_robot_deploy.md` 第 6 节）。Task 1 的 SLAM 在 robot_1 上运行（`slam_runner`）。
+- 测试场地的标记和起点写在 `config/arenas/test_arena.yaml`，每台机器都加同一个 `arena_file:=arenas/test_arena.yaml`；有一台没加，它的检测或起点就和别的机器不一致。
+- Task 2B 的解释器默认每条指令先交本地模型：边缘节点上先运行 llama-server；只测链路时启动边缘节点前设 `EDGEAI_MODEL_MODE=stacked`。
+- 一次启动报错退出后先用 `ps` 找它留下的节点（如 `slam_runner`、`slam_toolbox`）并停掉，同名旧节点会让新的 SLAM 配置失败。
 - 通信中断时，看门狗 1 s 收不到边缘心跳就停车（ADR-0003）；实机上要试一次拔网线。
 
 ## 6. 安全
@@ -96,14 +100,14 @@
 
 每一步通过后再做下一步；单台机器人做完前不要上多台。
 
-1. 按 `real_robot_deploy.md` 第 4 节启动组织方的驱动和 `real_robot.launch.py`，`tools/robot_preflight.py --robot robot_1` 全部通过（机器人静止）。可先在笔记本上用 `hardware:=fake` 演练一遍。
-2. 架空车轮，低速限速下用开发模式手动控制，确认转向、方向和停车；停掉看门狗，确认驱动超时停车。
-3. 落地标定轮半径和轮距（第 2 节），更新 URDF 后重新运行 preflight。
-4. 检查 LiDAR 朝向和遮挡、相机内参和俯仰角；在 1–2 m 处识别一个标记，核对检测位置。
+1. `uname -m` 确认架构，装好本仓库（`real_robot_deploy.md` 第 2 节）。组织方的硬件栈运行、车上 `/odom` 有数据后，按第 4 节启动 `real_robot.launch.py`：桥对 `/odom`、`/lidar/scan`、图像都打出 `receiving`，`tools/robot_preflight.py --robot robot_1` 全部通过（机器人静止）。把桥日志里组织方的静态 TF 和 URDF 对一下（LiDAR、相机位置，`base_link` 是否在轴中点）。
+2. 架空车轮或在空地上，低速限速下（`max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3`，第 6 节）用开发模式手动控制，确认转向、方向和停车；停掉看门狗、再停掉桥，确认车都停住（速度适配器的超时）。
+3. 量相机安装位置写进 `config/real_robot/<robot_id>_camera.yaml`，重新运行 preflight，提交进仓库。共用车的轮径、轮距由组织方的里程计决定（名义值），开一段直线和原地转一圈，记下 `/odom` 的偏差（`tools/base_calibration.py` 只用于 `hardware:=robp`）。
+4. 检查 LiDAR 朝向和遮挡、相机内参和俯仰角；用 `tools/marker_probe.py` 认出场地标记的字典和 ID，写进场地文件；在 1–2 m 处识别一个标记，核对检测位置。
 5. 单机 SLAM：手动开一圈，保存地图，看墙是否直、闭环是否正确。同时录一份输入，之后离线反复调参（`src/edgeai_exploration/README.md` 的“录包和离线建图”）。
 6. AMCL：在已知起点重定位，测扫描匹配度分布，定 `scan_match_min_ratio`；开到几个点，对比实测位置，调激光模型和运动噪声。
 7. 单机导航：低速开到目标点，检查碰撞监视器停车距离和原地转向余量。
-8. 边缘节点分开部署（第 5 节）：preflight 的时钟检查通过，再跑单机 Task 1。
+8. 边缘节点分开部署（第 5 节）：preflight 的时钟检查通过，再用整套启动（`real_robot_deploy.md` 第 6 节，边缘节点加 robot_1，低速限速）跑单机 Task 1。
 9. 第二台机器人：分别 preflight，再跑双机 Task 1、交接和 Task 2A。
 
 ## 8. 检查工具
@@ -113,3 +117,9 @@ pixi run bash -c 'source install/setup.bash && python tools/robot_preflight.py -
 ```
 
 检查话题和类型、频率、坐标系名、`base_footprint` 到 LiDAR 和相机的 TF、里程计 TF 是否在更新、LiDAR 是否覆盖一周且大部分光束有返回、`camera_info` 内参和图像尺寸、`cmd_vel` 有驱动订阅且只有看门狗发布、消息时间戳和本机时钟的差（在边缘节点上运行时即时钟同步检查）。有失败项时退出码为 1；`--json` 另存报告，仿真里加 `--use-sim-time`。
+
+其他现场工具：
+
+- `tools/marker_probe.py --robot robot_N`：认出相机看到的标记用的是哪个 ArUco/AprilTag 字典和哪些 ID，输出场地文件的 `aruco` 配置（`real_robot_deploy.md` 第 6 节）。
+- `tools/base_calibration.py`：底盘标定（`real_robot_deploy.md` 第 5 节）。
+- `tools/competition_operator.py`：整套启动后推进各阶段（`src/edgeai_system_manager/README.md`）。

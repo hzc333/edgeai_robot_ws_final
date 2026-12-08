@@ -15,16 +15,19 @@
 """
 Hardware side of one real robot in its namespace, below robot_stack.launch.py.
 
-Starts robot_state_publisher (URDF frames prefixed with the robot ID) and
-base_driver (cmd_vel -> duty cycles, encoders -> odometry), plus the motors,
-encoders and LiDAR depending on hardware:
+Starts robot_state_publisher (URDF frames prefixed with the robot ID) and, depending
+on hardware, the way to the motors and sensors:
 
-* robp: the organizers' drivers from robot_drivers.launch.py (robp_phidgets with
-  its absolute topics remapped under /<robot_id>, sllidar_node when lidar:=true).
-  Needs robp_phidgets and sllidar_ros2 installed in this ROS environment.
-* none: nothing; the drivers already run, started from robot_drivers.launch.py in
-  the environment they are installed in (docs/real_robot_deploy.md).
-* fake: fake_motor_board, to run everything without a robot (no LiDAR).
+* organizer (default): the shared robots' own stack (robot_start.sh, started by the
+  organizers) already publishes odometry and sensors and drives the motors from
+  /cmd_vel, in the robot's ROS domain. organizer_bridge connects it to this system's
+  team domain; the domain comes from config/real_robot/robots.yaml (robot_domain:=
+  overrides). No base_driver: a second odometry or motor driver must not run there.
+* robp: base_driver (cmd_vel -> duty cycles, encoders -> odometry) on the organizers'
+  drivers from robot_drivers.launch.py (robp_phidgets with its absolute topics remapped
+  under /<robot_id>, sllidar_node when lidar:=true), for a robot without that stack.
+* none: base_driver only; the drivers already run, started from robot_drivers.launch.py.
+* fake: base_driver on fake_motor_board, to run everything without a robot (no LiDAR).
 
 base_driver reads its calibrated wheel constants and gains from
 <config_dir>/real_robot/<robot_id>_base_driver.yaml when that file exists
@@ -87,11 +90,22 @@ def camera_mount(config_dir, robot_id, given):
             for name in CAMERA_MOUNT}
 
 
+def robot_domain(config_dir, robot_id, explicit=''):
+    """Return the ROS domain of the robot's organizer stack: explicit, else robots.yaml."""
+    if explicit:
+        return int(explicit)
+    path = Path(config_dir) / 'real_robot' / 'robots.yaml'
+    robots = (yaml.safe_load(path.read_text()) or {}).get('robots', {}) if path.is_file() else {}
+    if robot_id not in robots or 'ros_domain' not in robots[robot_id]:
+        raise RuntimeError(f'{robot_id}: no ros_domain in {path}; pass robot_domain:=')
+    return int(robots[robot_id]['ros_domain'])
+
+
 def _launch_setup(context, *args, **kwargs):
     robot_id = validate_robot_id(LaunchConfiguration('robot_id').perform(context))
     hardware = LaunchConfiguration('hardware').perform(context)
-    if hardware not in ('robp', 'none', 'fake'):
-        raise RuntimeError(f'hardware must be robp, none or fake, got {hardware!r}')
+    if hardware not in ('organizer', 'robp', 'none', 'fake'):
+        raise RuntimeError(f'hardware must be organizer, robp, none or fake, got {hardware!r}')
     config_dir = find_config_dir(LaunchConfiguration('config_dir').perform(context) or None)
     params = base_driver_params(config_dir, robot_id,
                                 LaunchConfiguration('base_driver_params').perform(context))
@@ -109,11 +123,19 @@ def _launch_setup(context, *args, **kwargs):
              name='robot_state_publisher', output='screen',
              parameters=[{'robot_description': description,
                           'frame_prefix': f'{robot_id}/', 'use_sim_time': False}]),
-        Node(package='edgeai_robot_bringup', executable='base_driver', name='base_driver',
-             output='screen',
-             parameters=[{'robot_id': robot_id, 'use_sim_time': False},
-                         *([params] if params else [])]),
     ]
+    if hardware == 'organizer':
+        nodes.append(Node(
+            package='edgeai_robot_bringup', executable='organizer_bridge',
+            name='organizer_bridge', output='screen',
+            parameters=[{'robot_id': robot_id, 'robot_domain': robot_domain(
+                config_dir, robot_id, LaunchConfiguration('robot_domain').perform(context))}]))
+    else:
+        nodes.append(Node(
+            package='edgeai_robot_bringup', executable='base_driver', name='base_driver',
+            output='screen',
+            parameters=[{'robot_id': robot_id, 'use_sim_time': False},
+                        *([params] if params else [])]))
     if LaunchConfiguration('detector').perform(context).lower() in ('true', '1'):
         nodes.append(Node(
             package='edgeai_target_perception', executable='target_detector',
@@ -146,9 +168,14 @@ def _launch_setup(context, *args, **kwargs):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('robot_id', default_value='robot_1'),
-        DeclareLaunchArgument('hardware', default_value='robp',
-                              description="robp: organizers' drivers from this workspace; "
-                                          'none: already running; fake: fake_motor_board'),
+        DeclareLaunchArgument('hardware', default_value='organizer',
+                              description="organizer: the shared robot's own stack (bridged); "
+                                          "robp: organizers' drivers from this workspace; "
+                                          'none: drivers already running; fake: '
+                                          'fake_motor_board'),
+        DeclareLaunchArgument('robot_domain', default_value='',
+                              description='hardware:=organizer: ROS domain of the robot stack '
+                                          '(default: config/real_robot/robots.yaml)'),
         DeclareLaunchArgument('lidar', default_value='true', description='hardware:=robp only'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/rplidar'),
         DeclareLaunchArgument('camera', default_value='true', description='hardware:=robp only'),

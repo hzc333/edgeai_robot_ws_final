@@ -17,7 +17,7 @@
 import json
 from pathlib import Path
 
-from edgeai_common.config import load_runtime_contract
+from edgeai_common.config import current_target_list, load_runtime_contract
 from edgeai_common.qos import qos_from_contract
 from rclpy.node import Node
 from rosidl_runtime_py.convert import message_to_ordereddict
@@ -47,16 +47,21 @@ class ContextNode(Node):
         if not path:
             raise ValueError('frozen_targets parameter is required')
         # Started with the competition system, the node runs before finalize_task1 writes
-        # the registry: it loads the file once it exists and is never reloaded after.
+        # the registry: it loads the file once it exists. An organizer-approved target
+        # recovery (recovery/targets.json, a new target revision) replaces it later.
         self.targets_path = Path(path)
         self.targets = None
         self.run_context = None
+        self.loaded = None          # (path, mtime_ns) of the loaded registry
         self.context_ready()
 
     def context_ready(self):
-        """Load the frozen registry if it exists; True once it is loaded."""
-        if self.targets is None and self.targets_path.is_file():
-            targets = json.loads(self.targets_path.read_text())
+        """Load the registry in force if it exists or changed; True once one is loaded."""
+        path = current_target_list(self.targets_path)
+        key = (path, path.stat().st_mtime_ns) if path.is_file() else None
+        if key is not None and key != self.loaded:
+            targets = json.loads(path.read_text())
+            self.loaded = key
             self.run_context = {'run_id': targets['run_id'],
                                 'map_id': targets['map']['map_id'],
                                 'map_revision': targets['map']['revision'],

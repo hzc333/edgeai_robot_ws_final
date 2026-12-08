@@ -26,6 +26,7 @@ import uuid
 
 from action_msgs.msg import GoalStatus
 from action_msgs.srv import CancelGoal
+from edgeai_common.config import current_target_list
 from edgeai_common.qos import qos_from_contract
 from edgeai_rescue_coordinator.ros_support import message, to_dict
 from edgeai_rescue_coordinator.scheduler import DependencyScheduler
@@ -56,6 +57,10 @@ BLOCKED_RETRY_S = 5.0
 BLOCKED_WINDOW_S = 45.0
 NAVIGATION_RETRIES = 3
 RETRY_BACKOFF_S = 5.0
+# A failed Task 2B step (a robot blocked or stuck, not a phase change or safety stop) is
+# requeued this many times (parameter rescue_step_retries), after the retry backoff and
+# preferring other robots, before it fails and blocks the steps that depend on it.
+TASK2B_STEP_RETRIES = 2
 # A robot whose navigation failed within this distance of where it started could not leave
 # that spot (pinned by walls, a stand or a parked partner); it ranks last while back there.
 STUCK_RADIUS_M = 0.15
@@ -134,6 +139,10 @@ class MissionExecution:
             'rescue_retry_backoff_s', RETRY_BACKOFF_S).value
         if not math.isfinite(self.retry_backoff) or self.retry_backoff < 0:
             raise ValueError('rescue_retry_backoff_s must be finite and not negative')
+        self.step_retry_limit = coordinator.declare_parameter(
+            'rescue_step_retries', TASK2B_STEP_RETRIES).value
+        if type(self.step_retry_limit) is not int or self.step_retry_limit < 0:
+            raise ValueError('rescue_step_retries must be a non-negative integer')
         self.target_path = Path(target_path)
         self.parameters_path = parameters_path
         self.test_mode = coordinator.get_parameter('test_mode').value
@@ -159,6 +168,8 @@ class MissionExecution:
         self.basic_failed = set()
         self.basic_failures = {}
         self.navigation_retries = {}
+        self.step_retries = {}      # Task 2B step ID -> requeues of the current mission
+        self.step_retry_at = {}     # Task 2B step ID -> earliest redispatch (monotonic s)
         self.retry_at = {}
         self.retry_avoid = {}
         self.stuck_spots = {}
@@ -203,8 +214,9 @@ class MissionExecution:
         path = self.parameters_path
         config = node.get_parameter('config_dir').value or None
         self.rules = Rules.load(path, phase, config, test_mode=self.test_mode)
+        # The organizers' target recovery, if applied after the freeze, is the list in force.
         self.targets, digest = load_targets(
-            self.target_path, self.context, self.rules.geometry_version,
+            current_target_list(self.target_path), self.context, self.rules.geometry_version,
             official=phase.run_mode == phase.RUN_MODE_COMPETITION)
         self.journal = Journal(node.get_parameter('output_dir').value, {
             'run_id': phase.run_id, 'map_id': phase.map_id, 'map_revision': phase.map_revision,
@@ -719,7 +731,10 @@ class MissionExecution:
             if self.pending is not None and not self.assigned:
                 self._start_plan()
             if self._active():
-                self._dispatch_ready(self.scheduler.ready_steps(), now)
+                wall = time.monotonic()
+                self._dispatch_ready([s for s in self.scheduler.ready_steps()
+                                      if self.step_retry_at.get(s['step_id'], 0.0) <= wall],
+                                     now)
             self._status('TASK2B_ACTIVE' if self._active() else 'WAITING_FOR_MISSION')
 
     def _start_plan(self):
@@ -737,6 +752,8 @@ class MissionExecution:
             return
         self.seen.add(plan.mission_id)
         self.mission_revision = 0
+        self.step_retries.clear()
+        self.step_retry_at.clear()
         self.seen_updates.clear()
         self.virtual_targets.clear()
         self.virtual_steps.clear()
@@ -1374,7 +1391,8 @@ class MissionExecution:
         elif kind == 'fail' and code == TaskReason.NAVIGATION_FAILED and robot is not None:
             self._note_departure(assignment, robot, left=False)
         if task.scoring_stage == RescueTask.STAGE_TASK2B:
-            self._apply(kind, assignment, reason)
+            if not (kind == 'fail' and self._retry_step(assignment, robot)):
+                self._apply(kind, assignment, reason)
         else:
             if kind == 'fail':
                 self.retry_at[target_id] = time.monotonic() + self.retry_backoff
@@ -1391,6 +1409,32 @@ class MissionExecution:
                     if failures >= self.node.config.settings.max_attempts:
                         self.basic_failed.add(target_id)
             self._save()
+
+    def _retry_step(self, assignment, robot):
+        """Requeue a failed Task 2B step instead of failing it; False once out of retries."""
+        task = assignment.task
+        sid = task.step_id
+        retries = self.step_retries.get(sid, 0)
+        if retries >= self.step_retry_limit:
+            return False
+        stamp = to_dict(self.node.get_clock().now().to_msg())
+        previous = self.last_state['header']['stamp']
+        if (stamp['sec'], stamp['nanosec']) < (previous['sec'], previous['nanosec']):
+            stamp = previous
+        try:
+            self.scheduler = self.scheduler.revised([], {}, stamp, requeue={sid})
+        except ValueError as error:
+            self.node.get_logger().warning(f'{sid}: cannot requeue the failed step: {error}')
+            return False
+        self.step_retries[sid] = retries + 1
+        self.step_retry_at[sid] = time.monotonic() + self.retry_backoff
+        # The robot that failed is often hemmed in and would fail the same way (_choose).
+        self.retry_avoid[task.target_id] = {robot} if robot else set(task.assigned_robot_ids)
+        self.node.get_logger().info(
+            f'{sid} ({task.target_id}) failed; retry {retries + 1} of {self.step_retry_limit} '
+            f'in {self.retry_backoff:.0f} s')
+        self._publish()
+        return True
 
     def _event(self, assignment, event_type, reason=None, *, provisional=False):
         task = assignment.task

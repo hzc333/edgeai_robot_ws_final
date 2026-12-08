@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 from pathlib import Path
 
 from edgeai_common.config import (
     ConfigurationError,
+    current_target_list,
+    DEVELOPMENT_ARENA_ENV,
     MissingOfficialParameters,
     relocalization_poses,
     resolve_parameters,
@@ -110,6 +113,28 @@ def test_arena_id_mapping_replaces_only_the_development_table(tmp_path, monkeypa
         'aruco.id_mapping') == official
 
 
+def test_arena_file_replaces_development_values_only(tmp_path, monkeypatch):
+    arena = tmp_path / 'arena.yaml'
+    arena.write_text(yaml.safe_dump({
+        'aruco': {'dictionary': 'DICT_5X5_100', 'marker_size_m': 0.2,
+                  'id_mapping': {7: {'target_id': 'T7', 'type': 'normal'}}},
+        'motion': {'max_angular_speed_radps': 0.1}}))
+    document = copy.deepcopy(SYNTHETIC)
+    document['development']['aruco'].update(dictionary='DICT_4X4_50', marker_size_m=0.16)
+    document['development']['motion']['max_linear_speed_mps'] = 0.15
+    config = _write(tmp_path, document)
+    monkeypatch.setenv(DEVELOPMENT_ARENA_ENV, str(arena))
+    resolved = resolve_parameters('development', config)
+    assert resolved.get('aruco.dictionary') == 'DICT_5X5_100'
+    assert resolved.get('aruco.marker_size_m') == 0.2
+    assert resolved.get('aruco.id_mapping') == {7: {'target_id': 'T7', 'type': 'normal'}}
+    assert resolved.get('motion.max_linear_speed_mps') == 0.15      # not in the file
+    assert resolved.get('motion.max_angular_speed_radps') == 0.5    # official still wins
+    arena.write_text(yaml.safe_dump({'aruco': {'marker_size': 0.2}}))
+    with pytest.raises(ConfigurationError):
+        resolve_parameters('development', config)
+
+
 def test_unknown_run_mode_is_rejected(tmp_path):
     with pytest.raises(ConfigurationError):
         resolve_parameters('race', _write(tmp_path, SYNTHETIC))
@@ -138,3 +163,12 @@ def test_relocalization_poses_join_start_and_task2b_poses(tmp_path):
     resolved = resolve_parameters('development', _write(tmp_path, document))
     with pytest.raises(ConfigurationError, match='both'):
         relocalization_poses(resolved)
+
+
+def test_current_target_list_prefers_the_recovery(tmp_path):
+    task1 = tmp_path / 'task1' / 'targets.json'
+    assert current_target_list(task1) == task1
+    recovered = tmp_path / 'recovery' / 'targets.json'
+    recovered.parent.mkdir()
+    recovered.write_text('{}')
+    assert current_target_list(task1) == recovered

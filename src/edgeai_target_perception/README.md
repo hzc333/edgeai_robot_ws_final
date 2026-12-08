@@ -19,6 +19,7 @@ Schema v2 校验和原子写出组件。竞赛规则未公布的官方救援几�
 - `launch/target_detector.launch.py`：在 `robot_N` 命名空间启动节点。
 - `launch/target_fusion.launch.py`：启动边缘侧集中式多机器人融合节点。
 - `edgeai_target_perception/detection_recorder.py`：中期Part 1检测证据记录（见“中期检测证据”一节）。
+- `edgeai_target_perception/marker_probe.py`：在所有常见 ArUco/AprilTag 字典里找图像中的标记，报出要配置的字典和 ID；现场用 `tools/marker_probe.py`（`docs/real_robot_deploy.md` 第 6 节）。
 - `launch/midterm_detection.launch.py`：一台机器人的检测器加证据记录。
 - `test/`：几何、融合算法和 ROS 消息适配合成测试。
 

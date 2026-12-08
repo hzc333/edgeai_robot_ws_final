@@ -94,7 +94,10 @@ class Harness:
         # Mirror production: the coordinator has a serial executor; the robot's blocking action
         # servers run independently, as they do in their own real processes.
         self.executor = SingleThreadedExecutor()
-        self.mock_executor = MultiThreadedExecutor(num_threads=2 * robot_count + 2)
+        # Mock actions can block a thread for seconds (ScriptedRobot.navigation_delay, long
+        # rescue holds): keep threads free for the state and phase callbacks, whose silence
+        # past the edge timeout makes a mock reject goals.
+        self.mock_executor = MultiThreadedExecutor(num_threads=4 * robot_count + 4)
         for node in (self.control, self.coordinator, self.coordinator.registry,
                      self.coordinator.verifier_node):
             self.executor.add_node(node)
