@@ -356,6 +356,19 @@ def test_a_robot_named_only_as_the_one_to_join_is_kept():
     assert steps(prefix)['S2']['required_robot_ids'] == [], 'robot_12 does not name robot_1'
 
 
+def test_the_team_alias_table_resolves_the_real_robot_names():
+    # config/real_robot/robot_aliases.yaml as in the repository (Huang's bd46f27).
+    names = S.load_robot_aliases(PACKAGE.parents[1] / 'config')
+    assert names == {'Grumpy': 'robot_1', 'Bashful': 'robot_2', 'Dopey': 'robot_3',
+                     'Happy': 'robot_4'}
+    grumpy = build(task('S2', robots=['Grumpy']), names=names, instruction='send Grumpy to S2')
+    assert grumpy.ok and steps(grumpy)['S2']['required_robot_ids'] == ['robot_1']
+    bashful = build(task('S2', robots=['Bashful']), names=names,
+                    instruction='Bashful, take S2 please')
+    assert bashful.ok, bashful.issues
+    assert steps(bashful)['S2']['required_robot_ids'] == ['robot_2']
+
+
 def test_release_only_from_a_running_step_that_holds_the_named_robot():
     # Card 10d: release_step_ids the coordinator would refuse are dropped, not the update.
     moved = build(task('S2', robots=['robot_3'], take_from=['C1']),
