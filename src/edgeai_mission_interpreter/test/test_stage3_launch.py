@@ -47,7 +47,7 @@ def interpreter_env(tmp_path, monkeypatch, value=None):
     found = {}
     for node in nodes:
         env = {''.join(s.perform(context) for s in k): ''.join(s.perform(context) for s in v)
-               for k, v in (getattr(node, '_ExecuteProcess__additional_env', None) or [])}
+               for k, v in (node.additional_env or [])}
         found[node.node_executable] = env
     return found
 
