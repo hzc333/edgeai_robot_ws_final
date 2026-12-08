@@ -512,12 +512,12 @@ def build_update(meaning: Mapping[str, Any], context: Context,
                 continue
             sid_source = context.step_of(source)
             if sid_source is not None and instruction is not None:
-                # The coordinator releases only a running step, and the robot named to move
-                # must be one of those on it; otherwise the batch would be refused.
+                # The coordinator releases only a running step, and only for a robot this
+                # step names that is on it; otherwise the batch would be refused.
                 on_source = context.targets.get(source, {}).get('robots', [])
                 if context.steps[sid_source].get('status') != 'ongoing':
                     b.notes.append(f'{tid}：{source} 的步骤没有在执行，不写 release_step_ids')
-                elif robots and not set(robots) & set(on_source):
+                elif not set(robots) & set(on_source):
                     b.notes.append(f'{tid}：点名的车不在 {source} 上，不写 release_step_ids')
                 else:
                     release.append(sid_source)

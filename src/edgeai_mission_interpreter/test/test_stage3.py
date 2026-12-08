@@ -369,8 +369,8 @@ def test_release_only_from_a_running_step_that_holds_the_named_robot():
     assert pending.ok and steps(pending)['S1']['release_step_ids'] == []
     assert any('没有在执行' in n for n in pending.notes)
     unnamed = build(task('S2', take_from=['C1']), instruction='Move a robot from C1 to S2.')
-    assert steps(unnamed)['S2']['release_step_ids'] == ['rescue-C1'], \
-        'no robot named: the running source is released and the coordinator picks'
+    assert unnamed.ok and steps(unnamed)['S2']['release_step_ids'] == [], \
+        'the coordinator releases only for a named robot on the source'
 
 
 def test_a_task_does_not_release_its_own_step():
