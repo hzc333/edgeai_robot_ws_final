@@ -66,7 +66,7 @@ pixi run midterm-demo                     # 中期检查现场演示：按回车
 - **Task 1 用时**：在随机练习场地上不依赖已知标记位置也能找到标记，但用时接近开发用的 Task 1 时限，大部分时间花在摄像头覆盖补看阶段。改动后用随机练习场地（5.5 节）在多个种子上比较。
 - **多机救援**：通用救援协调从 Task 1 冻结的目标列表按几何规则生成救援区和停车位，支持多目标，和中期 S1/C1 一样由 `task1.launch.py` 启动（`rescue:=frozen`，见 7 节）；两台机器人的完整流程在随机练习场地上验证过，3～4 台机器人一起救援还没有完整演练。救援区几何、到位容差和停留时间仍是开发值，等组织方公布。
 - **Task 2B**：任务解释器、计划验证器和分配器随 `rescue:=frozen` 一起启动，Task 2A 冻结后按指令执行；解释器还是规则基线（[docs/task2b_local_ros2.md](docs/task2b_local_ros2.md)），本地 LLM 尚未接入。
-- **边缘节点和 5G**：节点放置和中间件已定（[ADR-0004](docs/decisions/0004-edge-node-deployment.md)：跨机器用 Zenoh），在本机模拟的网络上跑通，在组织方的测试容器上（经 SSH 转发）跑通了两机 Task 1；真实链路上的断网和比赛用的 5G 链路尚未验证。
+- **边缘节点和网络**：节点放置已定（[ADR-0004](docs/decisions/0004-edge-node-deployment.md)）。组织方的共用实机每台在自己的 ROS 域，本系统经 `organizer_bridge` 接入，跨机器用 CycloneDDS 团队域（组播只用于发现，ADR-0004 的 2026-12-08 修订）；Zenoh 方案在本机模拟的网络上跑通，在组织方的测试容器上（经 SSH 转发）跑通了两机 Task 1，现在只用于这类模拟和容器测试。真实热点和决赛网络上的通信、断网尚未验证。
 - **真实机器人和真实传感器**尚未验证；接入步骤和要重标的参数见 [docs/real_robot_checklist.md](docs/real_robot_checklist.md)。
 
 ---
@@ -511,7 +511,7 @@ examples/interfaces/            Schema 的有效样例
   - `tools/edge_link.sh` 不需要 root，在本机模拟机器人和边缘节点之间的网络（延迟、丢包、带宽）；`tools/edge_traffic.py` 测量跨两侧的流量；
   - `detection_recorder` 改到机器人一侧运行（它用原始相机图像）；
   - 分开部署时 SLAM 在 robot_1 上运行（新节点 `slam_runner`，由边缘节点上的 `map_manager` 启停）：Task 1 中 robot_1 的 `map -> odom` 不再经过网络；
-  - 加入 `rmw_zenoh_cpp`：跨机器部署用 Zenoh。CycloneDDS 的默认配置会把机器人本机的相机图像以组播发到网络上。
+  - 加入 `rmw_zenoh_cpp`：跨机器部署用 Zenoh。CycloneDDS 的默认配置会把机器人本机的相机图像以组播发到网络上。（2026-12-08 起组织方的共用实机上改用 CycloneDDS 团队域，见 ADR-0004 修订。）
 - **Task 2B 指令链路**（PR #1）：新包 `edgeai_mission_interpreter`（规则基线解释器，`/edge/submit_mission`）和 `edgeai_rescue_coordinator`（计划验证器、依赖调度库），`tools/task2b/` 的 Mock 验收。
 - **断网和跨机器测试**：`tools/edge_link.sh --outage START:SECONDS` 在模拟链路上断网；演练脚本新增 `--robots-elsewhere`（只启动边缘一侧，打印另一台机器上启动机器人的命令）；`docs/edge_node_test_plan.md` 是在组织方 GPU 容器上的测试步骤。
 - **断网宽限期**（`config/interface_runtime.yaml` 的 `link_loss_grace_s`，20 s）：运动阶段机器人状态晚到时，`system_manager` 先只记警告，超过宽限期才急停；原来晚到 1 s 就锁存急停，实机上一次短暂断网就会结束整场比赛，而机器人自己 1 s 后已经停车。这些检查改用墙钟定时器。见 ADR-0004。

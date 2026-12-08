@@ -1,6 +1,6 @@
 # ADR-0004：机器人与边缘节点的部署和通信
 
-- 状态：已采用（2026-11-20），待在组织方的边缘节点和 5G 网络上验证。
+- 状态：已采用（2026-11-20），待在组织方的边缘节点和 5G 网络上验证。2026-12-08 修订：组织方的共用实机上跨机器改用 CycloneDDS，见文末“修订”。
 适用范围：机器人和边缘节点分处不同机器时（实机、组织方的 L4 测试容器、12 月的 5G 场地）
 
 ## 背景
@@ -51,7 +51,9 @@ Zenoh 和组播只用于发现的 CycloneDDS 在模拟的 5G 类链路（单向 
 
 **SLAM 在 robot_1 上。** `map_manager` 管地图权威（冻结、导出、地图版本），要和 `system_manager` 共用运行目录，所以留在边缘节点；SLAM 进程由 robot_1 上的 `/robot_1/slam_runner` 启动和结束（`map_manager slam_runner:=/robot_1/slam_runner`，服务 `start`/`stop`，状态心跳 `status`）。冻结时 `map_manager` 要等到 `slam_runner` 确认 SLAM 已结束，才把地图标为冻结；确认不了就拒绝冻结，避免 SLAM 和 AMCL 同时发布 `map -> odom`。地图仍经 `/edge/slam_map` 送到边缘节点，每次更新约 10 KB。`task1.launch.py side:=robots|edge` 按上表拆分；所有进程在一台机器上时（`side:=all`），SLAM 仍是 `map_manager` 的子进程。
 
-### 2. 中间件：rmw_zenoh
+### 2. 中间件：rmw_zenoh（共用实机上已被修订取代）
+
+> 2026-12-08 修订：组织方的共用实机上不能用 Zenoh，改用 CycloneDDS 团队域，见文末“修订”。下面的 Zenoh 方案仍用于本机分开部署的模拟（`tools/edge_link.sh`）和 L4 容器测试。
 
 跨机器部署使用 `rmw_zenoh_cpp`（已加入 `pixi.toml`）：
 
@@ -94,6 +96,25 @@ Zenoh 和组播只用于发现的 CycloneDDS 在模拟的 5G 类链路（单向 
 - Task 2A 中断网时，中期救援协调器（`edgeai_task_coordinator`）按设计中断正在停留的任务，但随后取消机器人动作的确认在断网期间到不了，协调器停在 `RELEASE_NOT_CONFIRMED`，链路恢复后也不再继续（模拟中 8 s 的断网落在 S1 停留期间时出现）。最终比赛的救援协调器要在链路恢复后重新确认释放并继续任务。
 - 超过 Zenoh 默认 10 s 连接租约的断网（模拟中 15 s）会让路由器之间断开重连、重新声明话题，恢复时间超过宽限期，仍会急停。这样的长断网要人来处理，机器人在此之前早已停车。
 
+## 修订（2026-12-08）：组织方共用实机上的中间件
+
+**新情况。** 组织方 2026-12-08 的 Robot Deployment Guide：四台共用机器人上由组织方运行自己的硬件栈（`robot_start.sh`：里程计 `/odom`、`/lidar/scan`、RealSense、把 `/cmd_vel` 转成占空比的速度适配器），话题不带前缀，**每台车在自己的 ROS 域**（Grumpy 5、Bashful 0、Dopey 3、Happy 2），用 CycloneDDS；这些配置不能改，车上不能再跑里程计或电机驱动。测试时用一台笔记本开 Wi-Fi 热点，决赛的网络由组织方事先配好。
+
+**为什么 Zenoh 用不了。** 本系统要的是所有机器人在同一个 ROS 图里、话题带 `/robot_N` 前缀、坐标系带 `robot_N/` 前缀。接入组织方的硬件栈只能靠一个桥（`organizer_bridge`，`edgeai_robot_bringup`）在**同一个进程**里既订阅车自己域里的 `/odom`、`/lidar/scan`、图像，又发布到本系统的域。ROS 2 的一个进程只能用一种 RMW，而组织方用 CycloneDDS，所以桥的两侧都必须是 CycloneDDS；本系统的其余进程要和桥通信，也只能用 CycloneDDS。
+
+**决定。**
+
+- 本系统所有进程（笔记本或边缘节点上的边缘侧、每台车上的本仓库节点）用同一个**团队域**（例如 42，不能是任何一台车的域）和 CycloneDDS。
+- CycloneDDS 用 `config/real_robot/cyclonedds_team.xml`：组播只用于发现（`AllowMulticast spdp`），数据走单播。这就是上面“测量”里 `cyclone-spdp` 那一行，在模拟的 5G 类链路上跑通过中期全流程，跨链路约 1.3 MiB/s。热点不转发组播时，在文件里加静态 `Peers`（现场地址，不提交）。
+- 每台车上 `real_robot.launch.py hardware:=organizer`（默认）启动 `organizer_bridge`，它加入该车的域（`config/real_robot/robots.yaml`）和团队域；团队域与车的域相同时拒绝启动。决定 1 的节点放置不变，只是“底盘驱动、传感器”由组织方的硬件栈提供，本仓库在车上多一个桥。
+- Zenoh 只留给本机分开部署的模拟和容器测试（`tools/edge_link.sh --rmw zenoh`、`docs/edge_node_test_plan.md`）。
+
+**代价和待验证。**
+
+- 跨机器的流量比 Zenoh 大（约 1.3 vs 0.34 MiB/s），每个边缘侧订阅者各收一份。原始图像仍不出车：检测和检测记录都在车上，只有它们的读者在本机。
+- 断网宽限期（`link_loss_grace_s` 20 s）是按 Zenoh 路由器之间 TCP 重传的时间定的。CycloneDDS 走 UDP，恢复行为不同，要在热点上实测一次拔网线。
+- 决赛的网络由组织方配置：如果不转发组播或要跨网段，用静态 `Peers`（`tools/edge_link.sh --rmw cyclone-unicast` 可以先在本机模拟），拿到组织方的网络说明后再定。
+
 ## 待验证（在组织方的边缘节点和网络上）
 
 1. 机器人能否直接连到边缘节点的 TCP 7447，还是只能经 SSH 转发。测试容器只开放 SSH，只能转发；容器里能运行 `rmw_zenohd`。比赛用的 5G 部署要另行确认。
@@ -101,6 +122,7 @@ Zenoh 和组播只用于发现的 CycloneDDS 在模拟的 5G 类链路（单向 
 3. 时钟同步：测试容器没有自己的 chrony，用宿主机时间，和本机（NTP 已同步）相差约 3 ms。实机按“时钟同步”一节处理。
 4. 链路短暂中断（几秒）后，机器人停车、恢复，任务能否继续（目前只在本机模拟中验证）。
 5. 链路较差时 Task 2A 的表现（本机模拟中被仿真专用的数据流掩盖，见“测量”）。
+6. 共用实机（修订）：热点上 CycloneDDS 团队域的发现是否正常，断网后的停车和恢复。
 
 步骤见 [`docs/edge_node_test_plan.md`](../edge_node_test_plan.md)。
 

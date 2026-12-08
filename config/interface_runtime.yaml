@@ -43,7 +43,8 @@ timeouts_s:
   # SLAM on robot_1, its SLAM status and map) has been missing this much longer than
   # usual; robots stop on their own after edge_connection (ADR-0003, ADR-0004). After a
   # link loss, TCP (Zenoh's router link) resends only after its doubled timeouts (12.6 s
-  # into an 8 s loss): 10 s ended the run after an 8 s loss, so 20 s.
+  # into an 8 s loss): 10 s ended the run after an 8 s loss, so 20 s. Measured with Zenoh;
+  # the shared real robots use CycloneDDS (ADR-0004 revision): verify there.
   link_loss_grace_s: 20.0
   edge_connection: 1.00
   phase_ack: 3.00
