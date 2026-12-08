@@ -1,0 +1,29 @@
+# Real test arena (December real-robot tests, about 3 m x 3 m): the values that differ
+# from the development section of competition_parameters.yaml. Start every machine of a
+# run with task1.launch.py arena_file:=arenas/test_arena.yaml (or export
+# EDGEAI_DEVELOPMENT_ARENA=<this file> before other launches and tools). Only development
+# values change: official values and competition runs never use this file.
+#
+# Fill in on site; tools/marker_probe.py names the dictionary and IDs of the markers the
+# camera sees. A key left out keeps the development value; an ID table or start-pose
+# table given here replaces the whole table.
+
+arena:
+  width_m: 3.0
+  height_m: 3.0
+
+aruco:
+  # Midterm values until the test arena's markers are known.
+  dictionary: "DICT_4X4_50"
+  # Black square side without the white margin [m].
+  marker_size_m: 0.16
+  id_mapping:
+    1: {target_id: "S1", type: "normal"}
+    2: {target_id: "C1", type: "cooperative"}
+
+# localization:
+#   start_poses:            # arena frame, origin at the lower-left corner; the whole table
+#     midterm_robot_1: {x: 0.50, y: 0.5, yaw: 1.5707963}
+#     midterm_robot_2: {x: 1.20, y: 0.5, yaw: 1.5707963}
+#     start_robot_3: {x: 1.90, y: 0.5, yaw: 1.5707963}
+#     start_robot_4: {x: 2.60, y: 0.5, yaw: 1.5707963}

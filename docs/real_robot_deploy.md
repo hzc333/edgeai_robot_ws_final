@@ -109,7 +109,19 @@ ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots
   run_mode:=development
 ```
 
-只上两台时去掉 `parked_robots`。前几次运行在机器人那条命令后加 `max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3` 限速。起点：地图坐标系是场地坐标系，原点在场地左下角，机器人按 `config/competition_parameters.yaml` 的 `start_poses` 摆放（`midterm_robot_1` (0.5, 0.5)、`midterm_robot_2` (1.2, 0.5)、`start_robot_3` (1.9, 0.5)、`start_robot_4` (2.6, 0.5)，都朝 +y），3 m × 3 m 的测试场地放得下；位置不同时改场景文件里的值。
+测试场地的标记和起点和开发值不同时，所有机器都加 `arena_file:=arenas/test_arena.yaml`（见下面的“测试场地”）。只上两台时去掉 `parked_robots`。前几次运行在机器人那条命令后加 `max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3` 限速。起点：地图坐标系是场地坐标系，原点在场地左下角，机器人按 `config/competition_parameters.yaml` 的 `start_poses` 摆放（`midterm_robot_1` (0.5, 0.5)、`midterm_robot_2` (1.2, 0.5)、`start_robot_3` (1.9, 0.5)、`start_robot_4` (2.6, 0.5)，都朝 +y），3 m × 3 m 的测试场地放得下；位置不同时改场景文件里的值。
+
+### 测试场地：标记和起点
+
+开发值里的标记是中期的（`DICT_4X4_50`、边长 0.16 m、ID 1 = S1、ID 2 = C1），别的字典读不出来，别的 ID 不会变成目标。测试场地的值写进 `config/arenas/test_arena.yaml`（只写和开发值不同的项；ID 表、起点表写了就整张替换），整套启动加 `arena_file:=arenas/test_arena.yaml`，边缘节点和每台机器人都要加。单独启动别的 launch 或工具时改用环境变量 `EDGEAI_DEVELOPMENT_ARENA=<文件>`。这个文件只换开发值，官方值和 `competition` 模式不受影响。
+
+不知道标记用哪个字典时，相机运行着，把镜头对着标记（0.5–2 m，一次一个或几个都行）：
+
+```bash
+python tools/marker_probe.py --robot robot_1 --marker-size 0.16
+```
+
+它把所有常见的 ArUco/AprilTag 字典都试一遍，输出字典名、看到的 ID 和一段可以贴进场地文件的 `aruco` 配置；`target_id` 和类型（普通/协作）按组织方的说明填。边长量黑色方块、不含白边。
 
 各阶段由操作员命令推进（`src/edgeai_system_manager/README.md`），在边缘节点上：
 

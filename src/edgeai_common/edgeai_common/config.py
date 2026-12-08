@@ -45,6 +45,10 @@ CONFIG_DIR_ENV = 'EDGEAI_CONFIG_DIR'
 # It replaces the development aruco.id_mapping only, so official values still win and
 # competition runs never use it.
 DEVELOPMENT_ID_MAPPING_ENV = 'EDGEAI_DEVELOPMENT_ID_MAPPING'
+# A real test arena's values (config/arenas/*.yaml): the development values it sets, e.g.
+# the markers (aruco) and start poses, replace those in competition_parameters.yaml.
+# Like the ID table it never changes official values or competition runs.
+DEVELOPMENT_ARENA_ENV = 'EDGEAI_DEVELOPMENT_ARENA'
 PARAMETERS_FILE = 'competition_parameters.yaml'
 RUNTIME_FILE = 'interface_runtime.yaml'
 
@@ -205,6 +209,28 @@ def _is_leaf_mapping(path: str) -> bool:
     return path in _LEAF_MAPPINGS
 
 
+def apply_arena(development: dict[str, Any], arena: dict[str, Any]) -> dict[str, Any]:
+    """
+    Return the development values with an arena file's values in their place.
+
+    The arena file has the shape of the ``development`` section; only the values it sets
+    change, and an ID table or start-pose table replaces the whole table. A key that the
+    development section does not have is a typo and is refused.
+    """
+    def unknown(values, reference, path):
+        for key, value in values.items():
+            where = f'{path}.{key}' if path else str(key)
+            if key not in reference:
+                yield where
+            elif isinstance(value, dict) and not _is_leaf_mapping(where) \
+                    and isinstance(reference[key], dict):
+                yield from unknown(value, reference[key], where)
+    typos = sorted(unknown(arena or {}, development, ''))
+    if typos:
+        raise ConfigurationError(f'arena file sets unknown parameters: {typos}')
+    return _merge(arena or {}, development, '', [])
+
+
 def resolve_parameters(run_mode: str,
                        config_dir: str | os.PathLike | None = None) -> ResolvedParameters:
     """
@@ -219,6 +245,8 @@ def resolve_parameters(run_mode: str,
     document = load_yaml(path)
     official = document.get('official') or {}
     development = document.get('development') or {}
+    if os.environ.get(DEVELOPMENT_ARENA_ENV):
+        development = apply_arena(development, load_yaml(Path(os.environ[DEVELOPMENT_ARENA_ENV])))
     if os.environ.get(DEVELOPMENT_ID_MAPPING_ENV):
         development = copy.deepcopy(development)
         development.setdefault('aruco', {})['id_mapping'] = load_yaml(

@@ -61,7 +61,7 @@
 | 碰撞监视器 StopZone/SlowZone | 见 `nav2_sim.yaml` | `collision_monitor` | 按实测轮廓和刹车距离重定 |
 | SLAM 参数 | `src/edgeai_exploration/config/slam.yaml` | — | 换成 A1 的扫描频率、点数和量程后重新验证建图 |
 | 摄像头覆盖模型 | 视场 50°、距离 2.0 m | `edgeai_exploration/coverage.py` | 按实际能稳定识别标记的距离和视场设定 |
-| 检测参数 | ArUco 字典、标记边长来自配置 | `config/competition_parameters.yaml` | 官方公布后填入；在比赛照明下测识别距离和误检 |
+| 检测参数 | ArUco 字典、标记边长来自配置 | `config/competition_parameters.yaml`；测试场地 `config/arenas/test_arena.yaml` | 官方公布后填入；测试场地用 `tools/marker_probe.py` 认出字典和 ID（`real_robot_deploy.md` 第 6 节）；在比赛照明下测识别距离和误检 |
 
 导航参数文件叫 `nav2_sim.yaml`；实机的值在 `edgeai_robot_navigation/config/nav2_real.yaml` 里逐项覆盖它（`robot_stack.launch.py nav_profile:=real`）。现在放的是第一次上机的起始值：AMCL 运动噪声和激光模型回到 Nav2 默认值，`scan_match_min_ratio` 0.7，收敛标准差 0.15。上表其余项（StopZone、SLAM、扫描频率相关的超时）仍是仿真值，上机测完再写进这个文件，仿真的值保持不动。
 
@@ -82,6 +82,9 @@
 - 每台机器人和边缘节点用 chrony 同步到同一个时间源（偏差几毫秒以内）；`tools/robot_preflight.py` 在边缘节点上运行时会检查消息时间戳和本机时钟的差。
 - 实机上 `use_sim_time:=false`（各启动文件和节点参数）。
 - 启动分两侧：边缘节点 `task1.launch.py simulation:=false side:=edge`，每台机器人 `side:=robots robot:=robot_N`，都用同一个 `run_id`（`real_robot_deploy.md` 第 6 节）。Task 1 的 SLAM 在 robot_1 上运行（`slam_runner`）。
+- 测试场地的标记和起点写在 `config/arenas/test_arena.yaml`，每台机器都加同一个 `arena_file:=arenas/test_arena.yaml`；有一台没加，它的检测或起点就和别的机器不一致。
+- Task 2B 的解释器默认每条指令先交本地模型：边缘节点上先运行 llama-server；只测链路时启动边缘节点前设 `EDGEAI_MODEL_MODE=stacked`。
+- 一次启动报错退出后先用 `ps` 找它留下的节点（如 `slam_runner`、`slam_toolbox`）并停掉，同名旧节点会让新的 SLAM 配置失败。
 - 通信中断时，看门狗 1 s 收不到边缘心跳就停车（ADR-0003）；实机上要试一次拔网线。
 
 ## 6. 安全
@@ -97,13 +100,13 @@
 每一步通过后再做下一步；单台机器人做完前不要上多台。
 
 1. 按 `real_robot_deploy.md` 第 4 节启动组织方的驱动和 `real_robot.launch.py`，`tools/robot_preflight.py --robot robot_1` 全部通过（机器人静止）。可先在笔记本上用 `hardware:=fake` 演练一遍。
-2. 架空车轮，低速限速下用开发模式手动控制，确认转向、方向和停车；停掉看门狗，确认驱动超时停车。
-3. 落地标定轮半径和轮距（第 2 节），更新 URDF 后重新运行 preflight。
-4. 检查 LiDAR 朝向和遮挡、相机内参和俯仰角；在 1–2 m 处识别一个标记，核对检测位置。
+2. 架空车轮，低速限速下（`max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3`，第 6 节）用开发模式手动控制，确认转向、方向和停车；停掉看门狗，确认驱动超时停车。
+3. 用 `tools/base_calibration.py` 标定每转计数、轮半径、轮距和占空比（第 2 节，`real_robot_deploy.md` 第 5 节），结果写进 `config/real_robot/<robot_id>_base_driver.yaml`；量相机安装位置写进 `<robot_id>_camera.yaml`；重新运行 preflight。两个文件都提交进仓库。
+4. 检查 LiDAR 朝向和遮挡、相机内参和俯仰角；用 `tools/marker_probe.py` 认出场地标记的字典和 ID，写进场地文件；在 1–2 m 处识别一个标记，核对检测位置。
 5. 单机 SLAM：手动开一圈，保存地图，看墙是否直、闭环是否正确。同时录一份输入，之后离线反复调参（`src/edgeai_exploration/README.md` 的“录包和离线建图”）。
 6. AMCL：在已知起点重定位，测扫描匹配度分布，定 `scan_match_min_ratio`；开到几个点，对比实测位置，调激光模型和运动噪声。
 7. 单机导航：低速开到目标点，检查碰撞监视器停车距离和原地转向余量。
-8. 边缘节点分开部署（第 5 节）：preflight 的时钟检查通过，再跑单机 Task 1。
+8. 边缘节点分开部署（第 5 节）：preflight 的时钟检查通过，再用整套启动（`real_robot_deploy.md` 第 6 节，边缘节点加 robot_1，低速限速）跑单机 Task 1。
 9. 第二台机器人：分别 preflight，再跑双机 Task 1、交接和 Task 2A。
 
 ## 8. 检查工具
@@ -113,3 +116,9 @@ pixi run bash -c 'source install/setup.bash && python tools/robot_preflight.py -
 ```
 
 检查话题和类型、频率、坐标系名、`base_footprint` 到 LiDAR 和相机的 TF、里程计 TF 是否在更新、LiDAR 是否覆盖一周且大部分光束有返回、`camera_info` 内参和图像尺寸、`cmd_vel` 有驱动订阅且只有看门狗发布、消息时间戳和本机时钟的差（在边缘节点上运行时即时钟同步检查）。有失败项时退出码为 1；`--json` 另存报告，仿真里加 `--use-sim-time`。
+
+其他现场工具：
+
+- `tools/marker_probe.py --robot robot_N`：认出相机看到的标记用的是哪个 ArUco/AprilTag 字典和哪些 ID，输出场地文件的 `aruco` 配置（`real_robot_deploy.md` 第 6 节）。
+- `tools/base_calibration.py`：底盘标定（`real_robot_deploy.md` 第 5 节）。
+- `tools/competition_operator.py`：整套启动后推进各阶段（`src/edgeai_system_manager/README.md`）。
