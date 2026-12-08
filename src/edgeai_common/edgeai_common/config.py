@@ -103,6 +103,30 @@ def relocalization_poses(resolved: ResolvedParameters) -> dict[str, Any]:
     return poses
 
 
+def speed_limits(resolved: ResolvedParameters, linear_cap: str = '',
+                 angular_cap: str = '') -> tuple[float, float]:
+    """
+    Return (linear m/s, angular rad/s): the run mode's motion limits, lowered by the caps.
+
+    A cap (launch argument text, empty for none) only lowers a limit, never raises it:
+    for the first motions of a real robot, without editing the run mode's values.
+    """
+    limits = []
+    for path, cap in (('motion.max_linear_speed_mps', linear_cap),
+                      ('motion.max_angular_speed_radps', angular_cap)):
+        limit = float(resolved.require(path))
+        if str(cap).strip():
+            try:
+                value = float(cap)
+            except ValueError:
+                raise ConfigurationError(f'speed cap for {path} is not a number: {cap!r}')
+            if not value > 0.0:
+                raise ConfigurationError(f'speed cap for {path} must be positive: {cap!r}')
+            limit = min(limit, value)
+        limits.append(limit)
+    return limits[0], limits[1]
+
+
 def find_config_dir(explicit: str | os.PathLike | None = None) -> Path:
     """
     Locate the repository ``config`` directory.

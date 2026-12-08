@@ -40,6 +40,8 @@ from launch_ros.actions import Node
 # Camera mount arguments passed on to real_robot.launch.py when given.
 CAMERA_MOUNT = ('camera_x', 'camera_y', 'camera_z', 'camera_pitch')
 REAL_GATE_TIMEOUT_S = 600.0
+# Lower the run mode's motion limits on the robots (robot_stack.launch.py).
+SPEED_CAPS = ('max_linear_cap_mps', 'max_angular_cap_radps')
 
 
 def setup(context):
@@ -274,6 +276,7 @@ def setup(context):
                               'use_sim_time': str(sim).lower(),
                               'nav_profile': 'sim' if sim else 'real',
                               'config_dir': str(config), 'require_competition_state': 'true',
+                              **{name: value(name) for name in SPEED_CAPS},
                               'nav_mode': ('slam' if r == 'robot_1' and not frozen_map
                                            else 'amcl'),
                               **placement.get(r, {})}.items())
@@ -337,6 +340,12 @@ def generate_launch_description():
                                 description='robot:= only: camera mount for '
                                             'real_robot.launch.py (default: its value)')
           for name in CAMERA_MOUNT),
+        DeclareLaunchArgument('max_linear_cap_mps', default_value='',
+                              description='Robots: lower the linear speed limit to this '
+                                          '[m/s] (first motions on real robots)'),
+        DeclareLaunchArgument('max_angular_cap_radps', default_value='',
+                              description='Robots: lower the angular speed limit to this '
+                                          '[rad/s]'),
         DeclareLaunchArgument('world', default_value='',
                               description='scenario:=midterm: SDF world in the midterm arena '
                                           'frame (default: the midterm arena)'),

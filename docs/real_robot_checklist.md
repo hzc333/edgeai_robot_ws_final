@@ -87,7 +87,7 @@
 ## 6. 安全
 
 - 物理急停按钮先于一切软件检查可用（规则书 7.4）。
-- 第一次运动时把 `motion.max_linear_speed_mps` 和 `max_angular_speed_radps` 设低（例如 0.1 m/s、0.3 rad/s），确认看门狗限速有效再逐步提高。
+- 第一次运动时把限速调低：启动时加 `max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3`（`robot_stack.launch.py` 和 `task1.launch.py` 都有，看门狗和 Nav2 一起生效，只能调低、不会调高 `motion.*`，不用改配置文件），确认看门狗限速有效再逐步提高。
 - 确认 `cmd_vel` 只有看门狗一个发布者；开发时的手动控制走 `cmd_vel_manual`，只在 `development` 模式下生效。
 - 确认停掉看门狗进程后驱动在超时内停车（第 1 节）。
 - 软件急停：`/competition/estop` 触发后所有机器人停车，且不会自动恢复运动。

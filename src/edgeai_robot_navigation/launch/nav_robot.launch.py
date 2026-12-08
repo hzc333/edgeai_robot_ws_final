@@ -39,7 +39,8 @@ from pathlib import Path
 import tempfile
 
 from ament_index_python.packages import get_package_share_directory
-from edgeai_common.config import find_config_dir, relocalization_poses, resolve_parameters
+from edgeai_common.config import (find_config_dir, relocalization_poses, resolve_parameters,
+                                  speed_limits)
 from edgeai_common.frames import validate_robot_id
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, OpaqueFunction
@@ -118,8 +119,10 @@ def _launch_setup(context, *args, **kwargs):
     overlay = Path(overlay_path).read_text(encoding='utf-8') if overlay_path else ''
     with open(template_path, encoding='utf-8') as stream:
         rendered = render_params(stream.read(), robot_id,
-                                 resolved.require('motion.max_linear_speed_mps'),
-                                 resolved.require('motion.max_angular_speed_radps'),
+                                 *speed_limits(resolved, *(
+                                     LaunchConfiguration(name).perform(context)
+                                     for name in ('max_linear_cap_mps',
+                                                  'max_angular_cap_radps'))),
                                  share_config, overlay)
     start_poses = relocalization_poses(resolved)
     origin = None
@@ -223,6 +226,11 @@ def generate_launch_description():
                               description='Start pose of this robot in the arena: SLAM and '
                                           'AMCL then use <robot>/arena_odom so that map is '
                                           'the arena frame (SLAM ignores map_start_pose)'),
+        DeclareLaunchArgument('max_linear_cap_mps', default_value='',
+                              description='Lower motion.max_linear_speed_mps to this [m/s]'),
+        DeclareLaunchArgument('max_angular_cap_radps', default_value='',
+                              description='Lower motion.max_angular_speed_radps to this '
+                                          '[rad/s]'),
         DeclareLaunchArgument('autostart_localization', default_value='false',
                               description='Activate AMCL immediately instead of on the '
                                           'first relocalize call'),

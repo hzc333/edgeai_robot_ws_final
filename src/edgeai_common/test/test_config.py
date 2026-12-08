@@ -19,6 +19,7 @@ from edgeai_common.config import (
     MissingOfficialParameters,
     relocalization_poses,
     resolve_parameters,
+    speed_limits,
 )
 import pytest
 import yaml
@@ -66,6 +67,16 @@ def test_competition_uses_only_official_values(tmp_path):
     with pytest.raises(MissingOfficialParameters) as info:
         resolve_parameters('competition', _write(tmp_path, SYNTHETIC))
     assert info.value.missing == ['motion.max_linear_speed_mps', 'aruco.id_mapping']
+
+
+def test_speed_caps_only_lower_the_motion_limits(tmp_path):
+    resolved = resolve_parameters('development', _write(tmp_path, SYNTHETIC))
+    assert speed_limits(resolved) == (0.15, 0.5)      # the official angular limit wins
+    assert speed_limits(resolved, '0.1', '') == (0.1, 0.5)
+    assert speed_limits(resolved, '0.5', '0.2') == (0.15, 0.2)     # never raised
+    for cap in ('0', '-0.1', 'fast'):
+        with pytest.raises(ConfigurationError):
+            speed_limits(resolved, cap)
 
 
 def test_development_allows_missing_required_values(tmp_path):

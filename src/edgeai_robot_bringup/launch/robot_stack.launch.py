@@ -25,7 +25,8 @@ required official values are still unset.
 import os
 
 from ament_index_python.packages import get_package_share_directory
-from edgeai_common.config import find_config_dir, load_runtime_contract, resolve_parameters
+from edgeai_common.config import (find_config_dir, load_runtime_contract, resolve_parameters,
+                                  speed_limits)
 from edgeai_common.frames import validate_robot_id
 from launch import LaunchDescription
 from launch.actions import (
@@ -37,6 +38,11 @@ from launch.actions import (
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, PushRosNamespace
+
+
+# Launch arguments that lower the run mode's motion limits (empty: no cap), for the
+# watchdog and Nav2 alike.
+SPEED_CAPS = ('max_linear_cap_mps', 'max_angular_cap_radps')
 
 
 def _as_bool(text):
@@ -52,6 +58,8 @@ def _launch_setup(context, *args, **kwargs):
 
     parameters = resolve_parameters(run_mode, config_dir)
     timeouts = load_runtime_contract(config_dir)['timeouts_s']
+    caps = {name: LaunchConfiguration(name).perform(context) for name in SPEED_CAPS}
+    max_linear, max_angular = speed_limits(parameters, *caps.values())
 
     watchdog = Node(
         package='edgeai_robot_bringup',
@@ -62,8 +70,8 @@ def _launch_setup(context, *args, **kwargs):
             'robot_id': robot_id,
             'run_mode': run_mode,
             'config_dir': config_dir,
-            'max_linear_mps': float(parameters.require('motion.max_linear_speed_mps')),
-            'max_angular_radps': float(parameters.require('motion.max_angular_speed_radps')),
+            'max_linear_mps': max_linear,
+            'max_angular_radps': max_angular,
             'input_timeout_s': float(timeouts['velocity_command']),
             'edge_timeout_s': float(timeouts['edge_connection']),
             'require_competition_state': require_state,
@@ -108,6 +116,7 @@ def _launch_setup(context, *args, **kwargs):
                 'config_dir': config_dir,
                 'use_sim_time': str(use_sim_time).lower(),
                 'require_competition_state': str(require_state).lower(),
+                **caps,
                 'parked_start_pose_id':
                     LaunchConfiguration('parked_start_pose_id').perform(context),
                 'parked_map_origin_pose_id':
@@ -142,6 +151,11 @@ def generate_launch_description():
         DeclareLaunchArgument('parked_map_origin_pose_id', default_value='',
                               description='Start pose at which the SLAM map is anchored '
                                           '(empty: map is the arena frame)'),
+        DeclareLaunchArgument('max_linear_cap_mps', default_value='',
+                              description='Lower the linear speed limit to this [m/s] '
+                                          '(first motions of a real robot; never raises it)'),
+        DeclareLaunchArgument('max_angular_cap_radps', default_value='',
+                              description='Lower the angular speed limit to this [rad/s]'),
         DeclareLaunchArgument('rescue_straight_max_m', default_value='0.6',
                               description='Longest straight approach -> slot move of a '
                                           'rescue'),

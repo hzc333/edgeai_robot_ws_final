@@ -69,8 +69,8 @@
 |---|---|---|---|
 | `robot_id` | `robot_1` | — | 启动参数 |
 | `run_mode` | `development` | — | 启动参数：`development`/`rehearsal`/`competition` |
-| `max_linear_mps` | 0.15 | m/s | 解析后的`motion.max_linear_speed_mps` |
-| `max_angular_radps` | 0.30 | rad/s | 解析后的`motion.max_angular_speed_radps` |
+| `max_linear_mps` | 0.15 | m/s | 解析后的`motion.max_linear_speed_mps`；`robot_stack.launch.py`的`max_linear_cap_mps`可以调低它（Nav2同样） |
+| `max_angular_radps` | 0.30 | rad/s | 解析后的`motion.max_angular_speed_radps`；`max_angular_cap_radps`可以调低它 |
 | `input_timeout_s` | 0.5 | s | `interface_runtime.yaml`的`timeouts_s.velocity_command` |
 | `edge_timeout_s` | 1.0 | s | `timeouts_s.edge_connection` |
 | `require_competition_state` | `true` | — | 启动参数；只有`run_mode=development`允许设为`false`，否则节点报错退出 |

@@ -48,7 +48,7 @@ ros2 launch edgeai_robot_bringup real_robot.launch.py robot_id:=robot_1 hardware
 python tools/robot_preflight.py --robot robot_1      # 另开终端；检查 RealSense 的话题和帧名
 ```
 
-`real_robot.launch.py` 启动 `robot_state_publisher` 和 `base_driver`，自动读取 `config/real_robot/robot_1_base_driver.yaml`（有的话）。相机安装位置（从 `base_footprint` 量，见清单第 2 节）取该车的相机文件（见本节末尾），没有时取组织方的安装值，也可以用 `camera_x`、`camera_y`、`camera_z`、`camera_pitch` 临时给；探索用的机器人加 `detector:=true` 启动目标检测。之后软件栈用下面的命令启动（`nav_profile:=real` 加上实机导航参数 `nav2_real.yaml`）。第一次运动前按清单第 6 节把限速调低。
+`real_robot.launch.py` 启动 `robot_state_publisher` 和 `base_driver`，自动读取 `config/real_robot/robot_1_base_driver.yaml`（有的话）。相机安装位置（从 `base_footprint` 量，见清单第 2 节）取该车的相机文件（见本节末尾），没有时取组织方的安装值，也可以用 `camera_x`、`camera_y`、`camera_z`、`camera_pitch` 临时给；探索用的机器人加 `detector:=true` 启动目标检测。之后软件栈用下面的命令启动（`nav_profile:=real` 加上实机导航参数 `nav2_real.yaml`）。第一次运动前把限速调低：命令后加 `max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3`（清单第 6 节）。
 
 ```bash
 ros2 launch edgeai_robot_bringup robot_stack.launch.py robot_id:=robot_1 use_sim_time:=false \
@@ -109,7 +109,7 @@ ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots
   run_mode:=development
 ```
 
-只上两台时去掉 `parked_robots`。起点：地图坐标系是场地坐标系，原点在场地左下角，机器人按 `config/competition_parameters.yaml` 的 `start_poses` 摆放（`midterm_robot_1` (0.5, 0.5)、`midterm_robot_2` (1.2, 0.5)、`start_robot_3` (1.9, 0.5)、`start_robot_4` (2.6, 0.5)，都朝 +y），3 m × 3 m 的测试场地放得下；位置不同时改场景文件里的值。
+只上两台时去掉 `parked_robots`。前几次运行在机器人那条命令后加 `max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3` 限速。起点：地图坐标系是场地坐标系，原点在场地左下角，机器人按 `config/competition_parameters.yaml` 的 `start_poses` 摆放（`midterm_robot_1` (0.5, 0.5)、`midterm_robot_2` (1.2, 0.5)、`start_robot_3` (1.9, 0.5)、`start_robot_4` (2.6, 0.5)，都朝 +y），3 m × 3 m 的测试场地放得下；位置不同时改场景文件里的值。
 
 各阶段由操作员命令推进（`src/edgeai_system_manager/README.md`），在边缘节点上：
 
