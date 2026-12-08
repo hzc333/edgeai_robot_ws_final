@@ -44,6 +44,15 @@ models:
     sha256:
       - d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785
     server_args: ['--jinja', '--chat-template-kwargs', '{"enable_thinking": false}']
+  # 卡 11b：只和 14B 比较，不改冻结版。Qwen/Qwen3-14B-GGUF 修订 530227a7d994db8eca5ab5ced2fb692b614357fd，
+  # Apache-2.0，9,001,752,960 字节，sha256 取自 Hugging Face 的文件记录。思考模式的关法和 D 一样。
+  E:
+    name: qwen3-14b-q4_k_m
+    files:
+      - Qwen3-14B-Q4_K_M.gguf
+    sha256:
+      - 500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0
+    server_args: ['--jinja', '--chat-template-kwargs', '{"enable_thinking": false}']
   A:
     name: qwen2.5-1.5b-instruct-q4_k_m
     files:
