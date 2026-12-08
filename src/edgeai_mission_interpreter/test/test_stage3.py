@@ -278,6 +278,52 @@ def test_one_more_robot_adds_to_the_step_or_to_the_target_type():
     assert capped.categories == ['too_many_robots'] and '上限 2' in capped.issues[0].detail
 
 
+def test_naming_fewer_robots_keeps_the_count_the_step_needs():
+    # Card 10c: "send robot_3 to C1" made a cooperative C1 a one-robot rescue.
+    ctx = context()
+    ctx.steps['rescue-C1']['robot_count'] = 2
+    assert steps(build(task('C1', robots=['robot_3']), ctx=ctx))['C1']['robot_count'] == 2
+    del ctx.steps['rescue-C1']
+    assert steps(build(task('C1', robots=['robot_3']), ctx=ctx))['C1']['robot_count'] == 2
+    assert steps(build(task('C1', count=1, robots=['robot_3'])))['C1']['robot_count'] == 1, \
+        'an explicit total, even a downgrade to one, is kept'
+    assert steps(build(task('S2', robots=['robot_1', 'robot_4'])))['S2']['robot_count'] == 2
+
+
+def test_aliases_are_resolved_before_repeats_are_dropped():
+    names = {'Grumpy': 'robot_1'}
+    built = build(task('C1', robots=['Grumpy', 'robot_1', 'grumpy']), names=names)
+    assert built.ok and steps(built)['C1']['required_robot_ids'] == ['robot_1']
+    assert steps(built)['C1']['robot_count'] == 1, 'one named robot, C1 runs with one here'
+    avoid = build(task('S2', avoid=['Grumpy', 'robot_1']), names=names)
+    assert steps(avoid)['S2']['excluded_robot_ids'] == ['robot_1']
+    unknown = build(task('S2', robots=['Bashful', 'Bashful']))
+    assert unknown.categories == ['unknown_robot'], 'a repeated unknown name is reported once'
+
+
+def test_a_single_priority_tier_ranks_above_the_rest():
+    built = build(task('S2'), task('S3', robots=['robot_1']), priority=[['S2']])
+    assert (steps(built)['S2']['priority'], steps(built)['S3']['priority']) == (1, 0)
+    two = build(task('S2'), task('S3', robots=['robot_1']), priority=[['S2'], ['S3']])
+    assert (steps(two)['S2']['priority'], steps(two)['S3']['priority']) == (1, 0)
+
+
+def test_releasing_and_changing_the_same_step_is_sent_as_two_batches():
+    # Card 10c: the prompt's own example; the coordinator refuses it as one batch.
+    built = build(task('S2', robots=['robot_2'], take_from=['C1']),
+                  task('C1', robots=['robot_4']))
+    assert built.ok, built.issues
+    first, second = S.split_update(built.update)
+    assert [(s['operation'], s['target_id'], s['release_step_ids']) for s in first['steps']] == [
+        ('MODIFY', 'S2', ['rescue-C1'])]
+    assert [(s['operation'], s['step_id']) for s in second['steps']] == [('MODIFY', 'rescue-C1')]
+    assert second['virtual_targets'] == []
+    for part in (first, second):
+        parse_update(json.dumps(part))
+    single = build(task('S2', robots=['robot_2'], take_from=['C1']))
+    assert S.split_update(single.update) == [single.update], 'nothing else is split'
+
+
 def test_a_target_a_robot_is_taken_from_is_never_cancelled():
     built = build(task('S1', robots=['robot_2'], take_from=['S2']), task('S2', cancel=True))
     assert built.ok and [s['operation'] for s in built.update['steps']] == ['MODIFY']

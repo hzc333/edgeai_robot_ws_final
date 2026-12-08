@@ -354,6 +354,23 @@ class _Builder:
         return [x, y]
 
 
+def split_update(update: Mapping[str, Any]) -> list[dict]:
+    """
+    Return the update as the batches to send, in order: usually one, sometimes two.
+
+    The coordinator refuses a batch that both releases a step and changes it ("move Bolt off
+    C2 and over to S5, Cog replaces it on C2"). Such a batch goes as two: first everything but
+    the changes to released steps (the release itself included), then those changes.
+    """
+    released = {r for s in update[STEPS] for r in s.get(RELEASE, [])}
+    later = [s for s in update[STEPS] if s[STEP_ID] in released]
+    if not later:
+        return [dict(update)]
+    first = [s for s in update[STEPS] if s[STEP_ID] not in released]
+    return [{VERSION: update[VERSION], VIRTUAL_TARGETS: update[VIRTUAL_TARGETS], STEPS: first},
+            {VERSION: update[VERSION], VIRTUAL_TARGETS: [], STEPS: later}]
+
+
 def build_update(meaning: Mapping[str, Any], context: Context,
                  robot_names: Mapping[str, str] | None,
                  bounds: tuple[float, float, float, float],
@@ -391,7 +408,10 @@ def build_update(meaning: Mapping[str, Any], context: Context,
         step_ids[tid] = sid
     tiers = meaning.get('priority') or []
     ranked = [[b.target(t) for t in tier] for tier in tiers]
-    priority = {t: len(ranked) - 1 - i for i, tier in enumerate(ranked) for t in tier}
+    # One tier ("S2 is urgent") ranks it above everything else, as converter.py does: the
+    # implied lower tier holds the rest.
+    levels = len(ranked) + (1 if len(ranked) == 1 else 0)
+    priority = {t: levels - 1 - i for i, tier in enumerate(ranked) for t in tier}
     excluded: dict[str, list[str]] = {}
     cancel: list[str] = []
     steps: list[dict] = []
@@ -404,8 +424,10 @@ def build_update(meaning: Mapping[str, Any], context: Context,
             continue
         if tid not in new and tid not in context.targets:
             b.fail('unknown_target', f'{tid} 不在冻结清单和本计划的虚拟目标里', tid)
-        robots = [b.robot(n, tid) or n for n in dict.fromkeys(task['robots'])]
-        avoid = [b.robot(n, tid) or n for n in dict.fromkeys(task['avoid_robots'])]
+        # Resolve aliases first, then drop repeats ("Grumpy and robot_1" may be one robot).
+        robots = list(dict.fromkeys(b.robot(n, tid) or n for n in dict.fromkeys(task['robots'])))
+        avoid = list(dict.fromkeys(
+            b.robot(n, tid) or n for n in dict.fromkeys(task['avoid_robots'])))
         if avoid:
             excluded[tid] = avoid
             if not options.excluded_robots:
@@ -432,7 +454,9 @@ def build_update(meaning: Mapping[str, Any], context: Context,
         # "One more robot" adds to what the step has now, or to what the target type needs.
         base = old[ROBOT_COUNT] if old else TYPE_COUNTS.get(kind, 1)
         added = task.get('robots_added', 0)
-        count = task['robots_required'] or (base + added if added else len(robots) or base)
+        # Without a stated total, naming robots never lowers what the step needs ("send robot_3
+        # to C1" keeps a cooperative C1 at two); an explicit total, even one, is kept.
+        count = task['robots_required'] or (base + added if added else max(base, len(robots)))
         if count < len(robots):
             b.notes.append(f'{tid}：人数 {count} 少于点名的 {len(robots)} 台，按点名的算')
             count = len(robots)

@@ -22,6 +22,7 @@ the Task 1 robots, target detection; robot_1 also runs SLAM (slam_runner).
 """
 
 import json
+import os
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
@@ -206,12 +207,15 @@ def setup(context):
                                                          'system/parameters.yaml'),
                                   'output_dir': str(runs / run_id / 'rescue/frozen')}],
                      additional_env={'GZ_PARTITION': 'edgeai-' + run_id} if sim else {}),
+                # Stage 3: the interpreter sends rescue updates unless the operator's
+                # environment says otherwise (EDGEAI_OUTPUT=mission_plan for the Task 2B path).
                 *(Node(package=package, executable=executable, output='screen',
                        parameters=[{'use_sim_time': sim, 'config_dir': str(config),
-                                    'frozen_targets': targets}])
-                  for package, executable in (
-                      ('edgeai_mission_interpreter', 'mission_interpreter'),
-                      ('edgeai_rescue_coordinator', 'mission_validator')))]
+                                    'frozen_targets': targets}], additional_env=env)
+                  for package, executable, env in (
+                      ('edgeai_mission_interpreter', 'mission_interpreter',
+                       {'EDGEAI_OUTPUT': os.environ.get('EDGEAI_OUTPUT', 'rescue_update')}),
+                      ('edgeai_rescue_coordinator', 'mission_validator', {})))]
     if value('mock_targets').lower() == 'true':
         if mode != 'development':
             raise ValueError('mock_targets requires development mode')
