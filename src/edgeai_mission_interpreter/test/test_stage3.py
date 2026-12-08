@@ -324,6 +324,13 @@ def test_releasing_and_changing_the_same_step_is_sent_as_two_batches():
     assert S.split_update(single.update) == [single.update], 'nothing else is split'
 
 
+def test_a_task_does_not_release_its_own_step():
+    built = build(task('S2', robots=['robot_2'], take_from=['C1']),
+                  task('C1', robots=['robot_4'], take_from=['C1']))
+    assert built.ok and steps(built)['C1']['release_step_ids'] == [] and built.notes
+    assert len(S.split_update(built.update)) == 2
+
+
 def test_a_target_a_robot_is_taken_from_is_never_cancelled():
     built = build(task('S1', robots=['robot_2'], take_from=['S2']), task('S2', cancel=True))
     assert built.ok and [s['operation'] for s in built.update['steps']] == ['MODIFY']

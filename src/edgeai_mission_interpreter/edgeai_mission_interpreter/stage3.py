@@ -480,6 +480,10 @@ def build_update(meaning: Mapping[str, Any], context: Context,
         release = []
         for source in task['take_from']:
             source = b.target(source)
+            if source == tid:
+                # A task cannot release its own step; the coordinator would refuse the batch.
+                b.notes.append(f'{tid}：从自己调车没有意义，不写 release_step_ids')
+                continue
             sid_source = context.step_of(source)
             if sid_source is not None:
                 release.append(sid_source)
