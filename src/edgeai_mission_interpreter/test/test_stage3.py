@@ -456,6 +456,29 @@ def test_model_entry_point_failures(content, code):
     assert not result.ok and [i.code for i in result.issues] == [code]
 
 
+@pytest.mark.parametrize('reason', S.DECLINE_REASONS)
+def test_a_declined_answer_may_say_why(reason):
+    # en-s3-v6: the reason the scoring entry and the intake report.
+    content = json.dumps({'ok': False, 'code': 13, 'reason': reason})
+    jsonschema.validate(json.loads(content), S.output_schema())
+    interp = M.ModelInterpreter(M.load_config(), transport=StandIn(content))
+    result = interp.interpret_update('whatever', context())
+    assert not result.ok and result.issues[0].code == 13
+    assert f'原因：{reason}' in result.issues[0].detail
+    sys.path.insert(0, str(PACKAGE / 'scripts'))
+    import predict_stage3
+    assert predict_stage3.prediction('x', result, None)[0]['refuse_reason'] == reason
+
+
+@pytest.mark.parametrize('content', [
+    {'ok': False, 'code': 13, 'reason': 'bored'},
+    {'ok': False, 'code': 13, 'reason': 'ambiguous', 'extra': 1}])
+def test_a_declined_answer_with_another_reason_is_unstructured(content):
+    interp = M.ModelInterpreter(M.load_config(), transport=StandIn(json.dumps(content)))
+    result = interp.interpret_update('whatever', context())
+    assert not result.ok and result.issues[0].code == 12
+
+
 def test_config_keeps_the_task2b_output_by_default(monkeypatch):
     for var in ('EDGEAI_OUTPUT', 'EDGEAI_PROMPT_VERSION_S3'):
         monkeypatch.delenv(var, raising=False)

@@ -392,10 +392,14 @@ class ModelInterpreter:
             if not isinstance(value, dict) or not isinstance(value.get('ok'), bool):
                 raise ConversionError('output is not an intermediate object')
             if not value['ok']:
-                code = value.get('code')
-                if code not in INTERMEDIATE_CODES or set(value) != {'ok', 'code'}:
-                    raise ConversionError('a declined answer needs only ok and code 12 or 13')
-                return _fail(code, '模型判断这条指令解释不了', notes)
+                code, reason = value.get('code'), value.get('reason')
+                if (code not in INTERMEDIATE_CODES or not {'ok', 'code'} <= set(value)
+                        <= {'ok', 'code', 'reason'}
+                        or reason not in (None, *stage3.DECLINE_REASONS)):
+                    raise ConversionError('a declined answer needs ok, code 12 or 13 and at '
+                                          'most a reason')
+                why = f'（原因：{reason}）' if reason else ''
+                return _fail(code, f'模型判断这条指令解释不了{why}', notes)
         except (ValueError, ConversionError) as err:
             return _fail(CODE_OUTPUT_UNSTRUCTURED, f'模型输出不成结构：{err}', notes)
         return value

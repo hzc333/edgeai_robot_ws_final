@@ -60,6 +60,7 @@ REASONS = (('unknown_target', 'unknown_target'), ('unknown_robot', 'unknown_robo
            ('nothing_to_cancel', 'unsupported'), ('hold', 'unsupported'),
            ('unsupported', 'unsupported'))
 DECLINED = {12: 'off_topic', 13: 'ambiguous'}
+_REASON = re.compile(r'原因：(' + '|'.join(S.DECLINE_REASONS) + r')')
 
 
 def case_context(case: dict) -> S.Context:
@@ -94,7 +95,10 @@ def prediction(case_id: str, result: S.UpdateResult, built: S.Built | None) -> t
     pred = {'id': case_id, 'outcome': 'refuse', 'refuse_reason': '', 'virtual_targets': [],
             'steps': [], 'excluded_robots': {}, 'cancel_targets': []}
     if not result.ok:
-        pred['refuse_reason'] = DECLINED.get(result.issues[0].code, 'ambiguous')
+        # en-s3-v6 says why; otherwise the code decides.
+        said = _REASON.search(result.issues[0].detail)
+        pred['refuse_reason'] = (said.group(1) if said
+                                 else DECLINED.get(result.issues[0].code, 'ambiguous'))
         return pred, pred
     if built is None or not built.update:
         pred['refuse_reason'] = 'ambiguous'

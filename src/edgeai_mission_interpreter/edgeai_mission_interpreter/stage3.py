@@ -70,6 +70,9 @@ TARGET_ID, POSITION = 'target_id', 'position'
 OPERATION, STEP_ID, ROBOT_COUNT, PRIORITY = 'operation', 'step_id', 'robot_count', 'priority'
 PREDECESSORS, REQUIRED, RELEASE = 'predecessor_step_ids', 'required_robot_ids', 'release_step_ids'
 ADD, MODIFY = 'ADD', 'MODIFY'
+# Why the model declines (en-s3-v6): no rescue order, a request the system cannot do, unclear,
+# or self-contradictory.
+DECLINE_REASONS = ('off_topic', 'unsupported', 'ambiguous', 'contradiction')
 # Ye's 1bdad3e (switches in Options, on by default).
 EXCLUDED, CANCEL = 'excluded_robot_ids', 'CANCEL'
 TYPE_COUNTS = {'normal': 1, 'cooperative': 2}
@@ -231,9 +234,11 @@ class Built:
 
 def output_schema() -> dict:
     """JSON schema of the en-s3 output; ids are any id-shaped strings (checked later)."""
+    # en-s3-v6 adds why it declines (optional, so v5 answers still fit).
     declined = {'type': 'object', 'additionalProperties': False, 'required': ['ok', 'code'],
                 'properties': {'ok': {'const': False},
-                               'code': {'enum': list(INTERMEDIATE_CODES)}}}
+                               'code': {'enum': list(INTERMEDIATE_CODES)},
+                               'reason': {'enum': list(DECLINE_REASONS)}}}
     number = {'type': 'number', 'minimum': -100, 'maximum': 100}
     location = {'anyOf': [
         {'type': 'object', 'additionalProperties': False, 'required': ['x', 'y'],
