@@ -33,6 +33,26 @@ models:
       - a09ea5e7b1eafb1b30b241726c3cc3c905c96f14ad41e246ffa5f44e53904f68
       - 21b9457d079680d284e90ef69607c4b2d8ef64a09d4729cb7b5e1357bdba41ae
       - c8d37006760a387a35216e070e6664d7da927f10be8eb870fef2e3d4833d9976
+  # 卡 11：只和 14B 比较，不改冻结版。Qwen/Qwen3-8B-GGUF 修订 7c41481f57cb95916b40956ab2f0b139b296d974，
+  # Apache-2.0，sha256 取自 Hugging Face 的文件记录。思考模式按官方模板关掉：用 GGUF 自带的聊天模板
+  # （--jinja）并设 enable_thinking=false，模板会预填空的 <think></think>。提示词不改。
+  # 和官方不同：官方对非思考模式建议 temperature 0.7，这里和其他模型一样用 0 加固定 seed。
+  D:
+    name: qwen3-8b-q4_k_m
+    files:
+      - Qwen3-8B-Q4_K_M.gguf
+    sha256:
+      - d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785
+    server_args: ['--jinja', '--chat-template-kwargs', '{"enable_thinking": false}']
+  # 卡 11b：只和 14B 比较，不改冻结版。Qwen/Qwen3-14B-GGUF 修订 530227a7d994db8eca5ab5ced2fb692b614357fd，
+  # Apache-2.0，9,001,752,960 字节，sha256 取自 Hugging Face 的文件记录。思考模式的关法和 D 一样。
+  E:
+    name: qwen3-14b-q4_k_m
+    files:
+      - Qwen3-14B-Q4_K_M.gguf
+    sha256:
+      - 500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0
+    server_args: ['--jinja', '--chat-template-kwargs', '{"enable_thinking": false}']
   A:
     name: qwen2.5-1.5b-instruct-q4_k_m
     files:
