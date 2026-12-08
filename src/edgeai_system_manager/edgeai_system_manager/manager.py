@@ -15,12 +15,13 @@
 """Authoritative competition state, safe handover, reset and Task 1 finalization."""
 
 import json
+import math
 import threading
 import time
 import uuid
 
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from edgeai_common.config import find_config_dir, load_runtime_contract
+from edgeai_common.config import find_config_dir, load_runtime_contract, relocalization_poses
 from edgeai_common.qos import qos_from_contract
 from edgeai_exploration.frontier import Grid
 from edgeai_exploration.ros_grid import from_message
@@ -46,6 +47,11 @@ from .storage import RunStore, sha256, utc_now
 def pose_ids(text):
     """Parse 'robot_1:pose_a,robot_2:pose_b' into {robot: pose ID}."""
     return dict(item.split(':', 1) for item in text.split(',') if item)
+
+
+# robots.csv status: RobotState mode names (as in the rescue coordinator's stage exports).
+MODE_NAMES = {getattr(RobotState, name): name[len('MODE_'):].lower()
+              for name in dir(RobotState) if name.startswith('MODE_')}
 
 
 class SystemManager(Node):
@@ -87,6 +93,9 @@ class SystemManager(Node):
         self.transaction.recover()
         self.operation = threading.Lock()
         self.acks, self.robot_states = {}, {}
+        # Each robot's last localized state: at the Task 1 freeze robot_1's SLAM has stopped
+        # and a parked robot is not yet relocalized, so neither reports localized then.
+        self.localized_states = {}
         self.metadata, self.targets, self.grid = None, None, None
         self.logger_status = None
         self.handover_ready = False
@@ -195,6 +204,8 @@ class SystemManager(Node):
     def on_robot(self, message):
         if message.run_id == self.run_id and message.robot_id in self.robots:
             self.robot_states[message.robot_id] = (message, time.monotonic())
+            if message.localized:
+                self.localized_states[message.robot_id] = message
 
     def on_ack(self, message):
         if message.run_id == self.run_id and message.robot_id in self.robots:
@@ -450,6 +461,38 @@ class SystemManager(Node):
                 raise ValueError(robot + ' relocalization failed: ' + result.message)
         self.handover_ready = True
 
+    def robot_rows(self):
+        """
+        Return robots.csv rows: each robot's last localized map pose and its latest mode.
+
+        A robot parked at a known start pose during Task 1 (start_pose_ids) and never
+        localized there is reported at that start pose. Any other robot that has never
+        reported a localized pose is unavailable, without a pose.
+        """
+        starts = relocalization_poses(self.resolved)
+        rows = []
+        for robot in self.robots:
+            latest = self.robot_states.get(robot, (None, 0.0))[0]
+            located = self.localized_states.get(robot)
+            if located is not None:
+                pose = located.pose.pose
+                x, y = pose.position.x, pose.position.y
+                yaw = math.atan2(
+                    2.0 * (pose.orientation.w * pose.orientation.z
+                           + pose.orientation.x * pose.orientation.y),
+                    1.0 - 2.0 * (pose.orientation.y ** 2 + pose.orientation.z ** 2))
+            elif self.start_pose_ids.get(robot) in starts:
+                start = starts[self.start_pose_ids[robot]]
+                x, y, yaw = float(start['x']), float(start['y']), float(start['yaw'])
+            else:
+                x = y = yaw = math.nan
+            if not all(math.isfinite(v) for v in (x, y, yaw)):
+                rows.append((robot, '', '', '', 'unavailable'))
+                continue
+            mode = (latest or located).mode if (latest or located) else RobotState.MODE_OFFLINE
+            rows.append((robot, x, y, yaw, MODE_NAMES.get(mode, 'unknown')))
+        return rows
+
     def finalize(self, request, response):
         if not self.operation.acquire(blocking=False):
             response.message = 'another control operation is active'
@@ -479,7 +522,7 @@ class SystemManager(Node):
             self.transaction.commit(frozen_grid, document, self.store.read('manifest.json'),
                                     meta['map_id'], meta['revision'], targets.revision,
                                     'time_limit' if self.task1_end_reason == 'time_limit'
-                                    else 'team_declared_complete')
+                                    else 'team_declared_complete', self.robot_rows())
             response.success = True
             response.manifest_uri = self.store.path('manifest.json').as_uri()
             response.map_yaml_uri = self.store.path('task1/map.yaml').as_uri()

@@ -16,6 +16,7 @@
 
 import copy
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -126,6 +127,62 @@ def test_pgm_has_correct_vertical_orientation():
     image, metadata = encode_map(grid)
     assert image.endswith(bytes([205, 254, 254, 0]))
     assert yaml.safe_load(metadata)['origin'] == [-1.0, -2.0, 0.0]
+
+
+def test_freeze_writes_the_stage1_submission_csvs(tmp_path, schemas):
+    store = RunStore(tmp_path, RUN, {})
+    grid, targets, manifest = fixture_snapshot()
+    robots = [('robot_1', 1.5, 2.0, 0.25, 'standby'), ('robot_2', '', '', '', 'unavailable')]
+    frozen = Task1Transaction(store, schemas).commit(
+        grid, targets, manifest, 'map-12345678', 1, targets['revision'],
+        'team_declared_complete', robots)
+    lines = store.path('task1/targets.csv').read_text().splitlines()
+    assert lines[0] == 'target_id,marker_id,type,x_m,y_m,z_m,yaw_rad,confidence'
+    assert len(lines) == 1 + len(targets['targets'])
+    first = min(targets['targets'], key=lambda t: t['target_id'])
+    cells = lines[1].split(',')
+    assert cells[:3] == [first['target_id'], str(first['marker_id']), first['target_type']]
+    assert float(cells[3]) == first['marker_pose']['position']['x']
+    assert store.path('task1/robots.csv').read_text().splitlines() == [
+        'robot_id,x_m,y_m,yaw_rad,status', 'robot_1,1.5,2.0,0.25,standby',
+        'robot_2,,,,unavailable']
+    paths = {entry['path'] for entry in frozen['files']}
+    assert {'task1/map.pgm', 'task1/map.yaml', 'task1/targets.csv', 'task1/robots.csv'} <= paths
+    store.close()
+
+
+def test_robot_rows_report_map_pose_and_mode(tmp_path):
+    from geometry_msgs.msg import Quaternion
+    from edgeai_robot_interfaces.msg import RobotState
+    from edgeai_system_manager.manager import SystemManager
+
+    def state(x, y, yaw, localized=True, mode=RobotState.MODE_HOLDING):
+        message = RobotState(mode=mode, localized=localized)
+        message.pose.pose.position.x, message.pose.pose.position.y = x, y
+        message.pose.pose.orientation = Quaternion(z=math.sin(yaw / 2), w=math.cos(yaw / 2))
+        return message, 0.0
+
+    # robot_1 was localized at (0.5, 0.5) and now reports unlocalized standby (its SLAM
+    # stopped at the freeze): last localized pose, current mode. robot_2 never localized.
+    # robot_2 is parked at its start pose and never localized there: reported at that pose.
+    # robot_3 never localized and has no start pose; robot_4 never reported.
+    located = state(0.5, 0.5, math.pi / 2)[0]
+    resolved = SimpleNamespace(get=lambda path, default=None: {
+        'localization.start_poses': {'parked_2': {'x': 1.2, 'y': 0.5, 'yaw': 1.5}},
+    }.get(path, default))
+    manager = SimpleNamespace(
+        robots=['robot_1', 'robot_2', 'robot_3', 'robot_4'], resolved=resolved,
+        start_pose_ids={'robot_2': 'parked_2'},
+        robot_states={'robot_1': state(9.0, 9.0, 0.0, False, RobotState.MODE_STANDBY),
+                      'robot_2': state(0.0, 0.0, 0.0, False, RobotState.MODE_STANDBY),
+                      'robot_3': state(2.0, 0.5, 0.0, False)},
+        localized_states={'robot_1': located})
+    rows = SystemManager.robot_rows(manager)
+    assert rows[0][0] == 'robot_1' and rows[0][4] == 'standby'
+    assert rows[0][1:4] == pytest.approx((0.5, 0.5, math.pi / 2))
+    assert rows[1] == ('robot_2', 1.2, 0.5, 1.5, 'standby')
+    assert rows[2] == ('robot_3', '', '', '', 'unavailable')
+    assert rows[3] == ('robot_4', '', '', '', 'unavailable')
 
 
 def test_freeze_crash_recovery_idempotency_and_tampering(tmp_path, schemas, monkeypatch):

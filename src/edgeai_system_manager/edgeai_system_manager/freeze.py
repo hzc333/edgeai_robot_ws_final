@@ -15,6 +15,8 @@
 """Versioned Task 1 artifact transaction with explicit crash recovery."""
 
 import copy
+import csv
+import io
 import math
 import os
 import shutil
@@ -36,6 +38,33 @@ def encode_map(grid):
                 'origin': [grid.origin_x, grid.origin_y, grid.origin_yaw], 'negate': 0,
                 'occupied_thresh': 0.65, 'free_thresh': 0.25}
     return image, yaml.safe_dump(document, sort_keys=True).encode()
+
+
+# Stage 1 submission (final rulebook section 7): map.pgm and map.yaml, targets.csv and
+# robots.csv in task1/. Positions in metres and yaw in radians in the map frame, which is
+# the arena frame (map origin at the arena origin).
+TARGET_FIELDS = ('target_id', 'marker_id', 'type', 'x_m', 'y_m', 'z_m', 'yaw_rad', 'confidence')
+ROBOT_FIELDS = ('robot_id', 'x_m', 'y_m', 'yaw_rad', 'status')
+
+
+def csv_text(fields, rows):
+    """Return a CSV document with a header row."""
+    stream = io.StringIO()
+    writer = csv.writer(stream, lineterminator='\n')
+    writer.writerow(fields)
+    writer.writerows(rows)
+    return stream.getvalue()
+
+
+def target_rows(document):
+    """Return targets.csv rows of a frozen target list, in target ID order."""
+    rows = []
+    for target in sorted(document['targets'], key=lambda t: t['target_id']):
+        position = target['marker_pose']['position']
+        rows.append((target['target_id'], target['marker_id'], target['target_type'],
+                     position['x'], position['y'], position['z'], target['marker_yaw_rad'],
+                     target['confidence']))
+    return rows
 
 
 def validate_targets(document):
@@ -130,7 +159,13 @@ class Task1Transaction:
         return intent
 
     def commit(self, grid, targets, base_manifest, map_id, map_revision,
-               expected_target_revision, end_reason):
+               expected_target_revision, end_reason, robots=()):
+        """
+        Freeze the Task 1 map and targets once; return the verified manifest.
+
+        `robots` are robots.csv rows (robot_id, x_m, y_m, yaw_rad, status) as the edge node
+        last saw them, one per robot of the run.
+        """
         current = self.recover()
         if current and current['task1'] is not None:
             frozen = current['task1']
@@ -172,6 +207,9 @@ class Task1Transaction:
         validate_targets(target_doc)
         atomic_json(staging / 'targets.json', target_doc)
         atomic_json(staging / 'map_metadata.json', target_doc['map'])
+        atomic_bytes(staging / 'targets.csv',
+                     csv_text(TARGET_FIELDS, target_rows(target_doc)).encode())
+        atomic_bytes(staging / 'robots.csv', csv_text(ROBOT_FIELDS, robots).encode())
         metrics = grid.metrics()
         metrics['coverage_fraction'] = None  # no authoritative arena area supplied
         metrics['coverage_note'] = 'known area is measured; arena coverage is unavailable'
@@ -182,7 +220,8 @@ class Task1Transaction:
                              'target_revision': expected_target_revision, 'end_reason': end_reason}
         for name, role in [('map.pgm', 'map_image'), ('map.yaml', 'map_yaml'),
                            ('targets.json', 'target_list'), ('map_metadata.json', 'other'),
-                           ('map_quality.json', 'other')]:
+                           ('map_quality.json', 'other'), ('targets.csv', 'other'),
+                           ('robots.csv', 'other')]:
             path = staging / name
             manifest['files'].append({'path': 'task1/' + name, 'role': role, 'stage': 'task1',
                                       'sha256': sha256(path), 'size_bytes': path.stat().st_size})

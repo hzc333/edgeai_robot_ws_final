@@ -130,6 +130,8 @@ python tools/competition_operator.py status --run-id $run_id
 python tools/competition_operator.py start --run-id $run_id     # 之后 handover、task2a、freeze、task2b、finish
 ```
 
+Stage 1 冻结（`finalize`）后，提交包在边缘节点的 `runs/$run_id/task1/`：`map.pgm`、`map.yaml`、`targets.csv`、`robots.csv`（决赛规则书第 7 节）。Stage 2、3 结束时调用 `ros2 service call /edge/export_rescue_results std_srvs/srv/Trigger '{}'` 导出，文件在 `runs/$run_id/rescue/frozen/<证据目录>/stage2`、`stage3`（`docs/stage3_rescue_integration.md`）。
+
 Task 2B 的解释器默认每条指令先交本地模型（`model_veto`），边缘节点上要先运行 llama-server（`src/edgeai_mission_interpreter/README.md`）；只测链路时在启动边缘节点前设 `EDGEAI_MODEL_MODE=stacked`。
 
 一次启动失败退出后，先 `ps` 看有没有它留下的节点（例如 `slam_runner` 和它启动的 `slam_toolbox`），停掉再重启：同名的旧节点会让新的 SLAM 配置失败。

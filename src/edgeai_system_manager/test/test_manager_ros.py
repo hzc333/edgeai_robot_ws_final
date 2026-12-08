@@ -162,6 +162,11 @@ def test_finalize_requires_frozen_target_versions_and_is_idempotent(rig):
     wait(lambda: manager.targets is not None)
     response = call(harness, FinalizeTask1, '/edge/finalize_task1', request)
     assert response.success, response.message
+    # Stage 1 submission next to the map: every robot of the run, unavailable until it reports.
+    robots = manager.store.path('task1/robots.csv').read_text().splitlines()
+    assert robots[0] == 'robot_id,x_m,y_m,yaw_rad,status'
+    assert [row.split(',')[0] for row in robots[1:]] == manager.robots
+    assert manager.store.path('task1/targets.csv').read_text().startswith('target_id,marker_id')
     again = call(harness, FinalizeTask1, '/edge/finalize_task1', request)
     assert again.success
     request.expected_map_revision = 1

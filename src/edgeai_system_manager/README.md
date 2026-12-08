@@ -152,6 +152,8 @@ ros2 run edgeai_system_manager validate_sim --timeout 660
 日志器退出、MCAP 录制进程死亡、证据校验失败或 SLAM 地图超时均阻止继续运动。
 最终产物包含源文件哈希和源代码快照，便于复现尚未提交的开发版本。
 地图质量面积保存在 task1/map_quality.json；未提供权威场地面积时覆盖率为 null。
+冻结时同时写出 Stage 1 提交用的 task1/targets.csv 和 task1/robots.csv（列见
+`docs/system_architecture_and_interfaces.md` 第 7 节），和地图一起记进 Manifest。
 system/final_state.json 是不可变终态证据，system/state.json 保留实时安全控制状态。
 
 ## 用 RViz 查看运行
