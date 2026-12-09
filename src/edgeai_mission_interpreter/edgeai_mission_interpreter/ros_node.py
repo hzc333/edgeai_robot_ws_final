@@ -49,6 +49,9 @@ from .interpreter import registry_from_target_list
 from .model import load_config, ModelInterpreter
 
 EXPORT_SERVICE = '/edge/export_interpreter_records'
+# Seconds to wait for /edge/submit_rescue_update: the coordinator plans routes and stopping
+# places before it accepts an update, which can take longer than a plan validation.
+UPDATE_TIMEOUT_S = 15.0
 # MissionStepState -> the status words of the Stage 3 prompt.
 STEP_STATUS = {MissionStepState.STATE_WAITING_FOR_PREDECESSORS: 'pending',
                MissionStepState.STATE_READY: 'pending',
@@ -57,6 +60,8 @@ STEP_STATUS = {MissionStepState.STATE_WAITING_FOR_PREDECESSORS: 'pending',
                MissionStepState.STATE_FAILED: 'failed',
                MissionStepState.STATE_BLOCKED: 'pending',
                MissionStepState.STATE_CANCELLED: 'cancelled'}
+# Mission states in which the coordinator still takes updates to that mission.
+ACTIVE = (MissionExecutionState.STATE_IDLE, MissionExecutionState.STATE_EXECUTING)
 ROBOT_STATUS = {RobotState.MODE_STANDBY: 'idle', RobotState.MODE_NAVIGATING: 'busy',
                 RobotState.MODE_HOLDING: 'busy', RobotState.MODE_EXPLORING: 'exploring',
                 RobotState.MODE_OFFLINE: 'offline', RobotState.MODE_SAFE: 'safe',
@@ -98,6 +103,7 @@ class MissionInterpreter(ContextNode):
             self.robot_states = {}
             self.mission_state = None
             self.updating = {}
+            self.plan_stale = False
             self.records = {'instructions': [], 'llm_outputs': []}
             self.export_dir = self.declare_parameter('export_dir', '').value
             self.update_client = self.create_client(SubmitRescueUpdate, stage3.SERVICE)
@@ -130,12 +136,24 @@ class MissionInterpreter(ContextNode):
 
     def on_mission_state(self, msg):
         self.mission_state = msg
+        plan = self.plan
+        # After an e-stop or abort the coordinator takes no more updates to that mission, and a
+        # new MissionPlan starts another one at revision 0: forget the remembered plan so the
+        # next instruction starts afresh (or adopts the running mission).
+        aborted = (msg.state == MissionExecutionState.STATE_ABORTED
+                   and msg.mission_id == plan.mission_id)
+        replaced = (msg.mission_id != plan.mission_id and msg.state in ACTIVE)
+        if plan.mission_id and (aborted or replaced):
+            what = 'aborted' if aborted else f'replaced by {msg.mission_id}'
+            self.get_logger().info(f'mission {plan.mission_id} {what}; '
+                                   'the next update starts from the coordinator state')
+            self.plan = stage3.Plan()
+            self.plan_stale = False
 
     def stage3_context(self) -> stage3.Context:
         """Targets (frozen list plus virtual ones), steps of the plan and robots as they stand."""
         plan, state = self.plan, self.mission_state
-        if (not plan.mission_id and state is not None
-                and state.state == MissionExecutionState.STATE_EXECUTING):
+        if not plan.mission_id and state is not None and state.state in ACTIVE:
             # A plan started by a MissionPlan is updated from revision 0 (Ye's interface).
             plan.mission_id = state.mission_id
         steps = {}
@@ -185,7 +203,8 @@ class MissionInterpreter(ContextNode):
             return
         built = stage3.build_update(result.meaning, ctx, self.robot_names,
                                     map_bounds(self.targets),
-                                    self.interpreter.config.stage3_options())
+                                    self.interpreter.config.stage3_options(),
+                                    instruction=intake.original_instruction)
         record.update(update_json=built.update, checks=built.categories, notes=built.notes)
         if not built.ok:
             record['issues'] = [vars(i).copy() for i in built.issues]
@@ -193,48 +212,85 @@ class MissionInterpreter(ContextNode):
                                                            detail=i.detail)
                                     for i in built.issues])
             return
-        c = self.competition
+        parts = stage3.split_update(built.update)
+        if len(parts) > 1:
+            record['notes'] = record['notes'] + ['同一条指令既从一个目标调车又改这个目标，分两次发']
+        entry = {'intake': intake, 'record': record, 'parts': parts, 'index': 0,
+                 'retried': False}
+        record['sent'] = []
+        self.send_part(entry)
+        self.updating[intake.mission_id] = entry
+
+    def send_part(self, entry):
+        """Prepare the request for the entry's current part; tick_updates sends it."""
+        c, intake, index = self.competition, entry['intake'], entry['index']
         mission_id = self.plan.mission_id or intake.mission_id
-        request = SubmitRescueUpdate.Request(
+        update_id = intake.mission_id if index == 0 else f'{intake.mission_id}-{index + 1}'
+        entry['request'] = SubmitRescueUpdate.Request(
             run_id=c.run_id, map_id=c.map_id, map_revision=c.map_revision,
-            target_revision=c.target_revision, mission_id=mission_id,
-            update_id=intake.mission_id, base_revision=self.plan.revision,
-            update_json=json.dumps(built.update))
-        record.update(mission_id=mission_id, update_id=intake.mission_id,
-                      base_revision=self.plan.revision)
-        self.updating[intake.mission_id] = [
-            intake, None, time.monotonic(), request, built, record]
+            target_revision=c.target_revision, mission_id=mission_id, update_id=update_id,
+            base_revision=self.plan.revision, update_json=json.dumps(entry['parts'][index]))
+        entry['future'], entry['started'] = None, time.monotonic()
+        entry['record'].setdefault('mission_id', mission_id)
+        entry['record'].setdefault('update_id', update_id)
+        entry['record'].setdefault('base_revision', self.plan.revision)
+        entry['record']['sent'].append({'update_id': update_id,
+                                        'base_revision': self.plan.revision})
 
     def tick_updates(self):
-        """Call the update service for checked updates and finish their intakes."""
-        for mid, (intake, future, started, request, built, record) in list(
-                self.updating.items()):
+        """Send checked updates one batch at a time and finish their intakes."""
+        for mid, entry in list(self.updating.items()):
+            intake, record, future = entry['intake'], entry['record'], entry['future']
+            sent = record['sent'][-1]
             if future is not None and future.done():
-                del self.updating[mid]
                 try:
                     reply = future.result()
                 except Exception as exc:
+                    del self.updating[mid]
                     self.finish(intake, 2, [MissionValidationIssue(code=0, detail=str(exc))])
                     continue
+                sent.update(accepted=reply.accepted, revision=reply.revision,
+                            message=reply.message)
                 record.update(accepted=reply.accepted, revision=reply.revision,
                               message=reply.message)
                 if reply.accepted:
-                    self.plan.accept(built.update, request.mission_id, reply.revision)
+                    request = entry['request']
+                    self.plan.accept(entry['parts'][entry['index']], request.mission_id,
+                                     reply.revision)
+                    self.plan_stale = False
+                    entry['index'] += 1
+                    if entry['index'] < len(entry['parts']):
+                        self.send_part(entry)
+                        continue
+                    del self.updating[mid]
                     self.finish(intake, 3, [])
+                elif (self.plan_stale and not entry['retried']
+                      and 'stale mission revision' in reply.message):
+                    # After a timeout the revision here may be behind; the refusal carries the
+                    # current one, so the same batch goes once more from it.
+                    entry['retried'] = True
+                    self.plan.revision = reply.revision
+                    self.send_part(entry)
                 else:
+                    del self.updating[mid]
                     # A refusal carries the current revision; the next update starts from it.
                     self.plan.revision = reply.revision
+                    earlier = '（同一条指令的前一部分已被接受）' if entry['index'] else ''
                     self.finish(intake, 2, [MissionValidationIssue(
-                        code=0, detail=f'协调器拒绝：{reply.message}')])
-            elif time.monotonic() - started > self.contract['timeouts_s']['validate_mission']:
+                        code=0, detail=f'协调器拒绝：{reply.message}{earlier}')])
+            elif time.monotonic() - entry['started'] > UPDATE_TIMEOUT_S:
                 del self.updating[mid]
                 if future is not None:
                     future.cancel()
-                record['message'] = 'update service timeout'
+                sent['message'] = record['message'] = 'update service timeout'
+                # The coordinator may have applied it: the next instruction reads the steps
+                # from /edge/mission_state again and retries once on a stale revision.
+                self.plan_stale = True
                 self.finish(intake, 2, [MissionValidationIssue(
-                    code=0, detail='更新服务超时；协调器那边结果未知')])
+                    code=0, detail=f'更新服务 {UPDATE_TIMEOUT_S:.0f} 秒没有回复；协调器那边结果未知，'
+                                   '下一条指令会重新读取任务状态')])
             elif future is None and self.update_client.service_is_ready():
-                self.updating[mid][1] = self.update_client.call_async(request)
+                entry['future'] = self.update_client.call_async(entry['request'])
 
     def export(self, _request, response):
         """Write instructions.json and llm_outputs.json; times count from the Stage 3 start."""
@@ -372,7 +428,9 @@ class MissionInterpreter(ContextNode):
         if self.working is not None and self.working[1].done():
             self.interpreted(*self.working)
             self.working = None
-        if self.working is None and self.queue:
+        # Stage 3: the next instruction waits until the previous update has its reply, so it
+        # is read against the revision and steps that update produced.
+        if self.working is None and self.queue and not (self.stage3 and self.updating):
             intake = self.queue.popleft()
             if not self.context_ready():
                 self.finish(intake, 1, [MissionValidationIssue(

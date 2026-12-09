@@ -67,10 +67,11 @@ def task(target=None, location=None, cancel=False, count=0, robots=(), avoid=(),
 OFF = S.Options(excluded_robots=False, cancel=False)
 
 
-def build(*tasks, priority=(), ctx=None, names=None, options=S.Options()):
+def build(*tasks, priority=(), ctx=None, names=None, options=S.Options(), instruction=None):
     meaning = {'ok': True, 'tasks': list(tasks), 'priority': list(priority)}
     jsonschema.validate(meaning, S.output_schema())
-    built = S.build_update(meaning, ctx or context(), names, BOUNDS, options)
+    built = S.build_update(meaning, ctx or context(), names, BOUNDS, options,
+                           instruction=instruction)
     if built.ok:
         parse_update(json.dumps(built.update))
     return built
@@ -276,6 +277,120 @@ def test_one_more_robot_adds_to_the_step_or_to_the_target_type():
     assert three.ok and steps(three)['S2']['robot_count'] == 3
     capped = build(task('S2', count=3), options=S.Options(max_robots=2))
     assert capped.categories == ['too_many_robots'] and '上限 2' in capped.issues[0].detail
+
+
+def test_naming_fewer_robots_keeps_the_count_the_step_needs():
+    # Card 10c: "send robot_3 to C1" made a cooperative C1 a one-robot rescue.
+    ctx = context()
+    ctx.steps['rescue-C1']['robot_count'] = 2
+    assert steps(build(task('C1', robots=['robot_3']), ctx=ctx))['C1']['robot_count'] == 2
+    del ctx.steps['rescue-C1']
+    assert steps(build(task('C1', robots=['robot_3']), ctx=ctx))['C1']['robot_count'] == 2
+    assert steps(build(task('C1', count=1, robots=['robot_3'])))['C1']['robot_count'] == 1, \
+        'an explicit total, even a downgrade to one, is kept'
+    assert steps(build(task('S2', robots=['robot_1', 'robot_4'])))['S2']['robot_count'] == 2
+
+
+def test_aliases_are_resolved_before_repeats_are_dropped():
+    names = {'Grumpy': 'robot_1'}
+    built = build(task('C1', robots=['Grumpy', 'robot_1', 'grumpy']), names=names)
+    assert built.ok and steps(built)['C1']['required_robot_ids'] == ['robot_1']
+    assert steps(built)['C1']['robot_count'] == 1, 'one named robot, C1 runs with one here'
+    avoid = build(task('S2', avoid=['Grumpy', 'robot_1']), names=names)
+    assert steps(avoid)['S2']['excluded_robot_ids'] == ['robot_1']
+    unknown = build(task('S2', robots=['Bashful', 'Bashful']))
+    assert unknown.categories == ['unknown_robot'], 'a repeated unknown name is reported once'
+
+
+def test_a_single_priority_tier_ranks_above_the_rest():
+    built = build(task('S2'), task('S3', robots=['robot_1']), priority=[['S2']])
+    assert (steps(built)['S2']['priority'], steps(built)['S3']['priority']) == (1, 0)
+    two = build(task('S2'), task('S3', robots=['robot_1']), priority=[['S2'], ['S3']])
+    assert (steps(two)['S2']['priority'], steps(two)['S3']['priority']) == (1, 0)
+
+
+def test_releasing_and_changing_the_same_step_is_sent_as_two_batches():
+    # Card 10c: the prompt's own example; the coordinator refuses it as one batch.
+    built = build(task('S2', robots=['robot_2'], take_from=['C1']),
+                  task('C1', robots=['robot_4']))
+    assert built.ok, built.issues
+    first, second = S.split_update(built.update)
+    assert [(s['operation'], s['target_id'], s['release_step_ids']) for s in first['steps']] == [
+        ('MODIFY', 'S2', ['rescue-C1'])]
+    assert [(s['operation'], s['step_id']) for s in second['steps']] == [('MODIFY', 'rescue-C1')]
+    assert second['virtual_targets'] == []
+    for part in (first, second):
+        parse_update(json.dumps(part))
+    single = build(task('S2', robots=['robot_2'], take_from=['C1']))
+    assert S.split_update(single.update) == [single.update], 'nothing else is split'
+
+
+def test_a_robot_the_instruction_does_not_name_is_not_pinned():
+    # Card 10d: the model added robots of its own choosing to required_robot_ids.
+    built = build(task('S2', robots=['robot_2', 'robot_4']), instruction='Send robot_2 to S2.')
+    assert built.ok and steps(built)['S2']['required_robot_ids'] == ['robot_2']
+    assert steps(built)['S2']['robot_count'] == 1
+    assert any('robot_4' in n for n in built.notes)
+    picked = build(task('S2', robots=['robot_4']), instruction='Send an available robot to S2.')
+    assert picked.ok and steps(picked)['S2']['required_robot_ids'] == []
+    assert steps(build(task('S2', robots=['robot_4'])))['S2']['required_robot_ids'] == [
+        'robot_4'], 'without the text (older callers) nothing is dropped'
+
+
+@pytest.mark.parametrize('instruction, robots, names', [
+    ('GRUMPY goes to S2 now', ['robot_1'], {'Grumpy': 'robot_1'}),
+    ('grumpy goes to S2 now', ['Grumpy'], {'Grumpy': 'robot_1'}),
+    ('robot 1 goes to S2 now', ['robot_1'], None),
+    ('Robot_1 goes to S2 now', ['robot_1'], None),
+], ids=['alias in capitals', 'alias in lower case', 'id with a space', 'id in another case'])
+def test_a_named_robot_is_kept_whatever_way_the_text_writes_it(instruction, robots, names):
+    built = build(task('S2', robots=robots), names=names, instruction=instruction)
+    assert built.ok and steps(built)['S2']['required_robot_ids'] == ['robot_1']
+
+
+def test_a_robot_named_only_as_the_one_to_join_is_kept():
+    built = build(task('C1', robots=['robot_1', 'robot_3']),
+                  instruction='Send robot_1 to C1 to join robot_3.')
+    assert built.ok and steps(built)['C1']['required_robot_ids'] == ['robot_1', 'robot_3']
+    prefix = build(task('S2', robots=['robot_1']), instruction='Send robot_12 to S2.')
+    assert steps(prefix)['S2']['required_robot_ids'] == [], 'robot_12 does not name robot_1'
+
+
+def test_the_team_alias_table_resolves_the_real_robot_names():
+    # config/real_robot/robot_aliases.yaml as in the repository (Huang's bd46f27).
+    names = S.load_robot_aliases(PACKAGE.parents[1] / 'config')
+    assert names == {'Grumpy': 'robot_1', 'Bashful': 'robot_2', 'Dopey': 'robot_3',
+                     'Happy': 'robot_4'}
+    grumpy = build(task('S2', robots=['Grumpy']), names=names, instruction='send Grumpy to S2')
+    assert grumpy.ok and steps(grumpy)['S2']['required_robot_ids'] == ['robot_1']
+    bashful = build(task('S2', robots=['Bashful']), names=names,
+                    instruction='Bashful, take S2 please')
+    assert bashful.ok, bashful.issues
+    assert steps(bashful)['S2']['required_robot_ids'] == ['robot_2']
+
+
+def test_release_only_from_a_running_step_that_holds_the_named_robot():
+    # Card 10d: release_step_ids the coordinator would refuse are dropped, not the update.
+    moved = build(task('S2', robots=['robot_3'], take_from=['C1']),
+                  instruction='Pull robot_3 off C1 and send it to S2.')
+    assert steps(moved)['S2']['release_step_ids'] == ['rescue-C1']
+    wrong = build(task('S2', robots=['robot_1'], take_from=['C1']),
+                  instruction='Move robot_1 from C1 to S2.')
+    assert wrong.ok and steps(wrong)['S2']['release_step_ids'] == []
+    assert any('不在 C1 上' in n for n in wrong.notes)
+    pending = build(task('S1', take_from=['S2']), instruction='Take a robot from S2 to S1.')
+    assert pending.ok and steps(pending)['S1']['release_step_ids'] == []
+    assert any('没有在执行' in n for n in pending.notes)
+    unnamed = build(task('S2', take_from=['C1']), instruction='Move a robot from C1 to S2.')
+    assert unnamed.ok and steps(unnamed)['S2']['release_step_ids'] == [], \
+        'the coordinator releases only for a named robot on the source'
+
+
+def test_a_task_does_not_release_its_own_step():
+    built = build(task('S2', robots=['robot_2'], take_from=['C1']),
+                  task('C1', robots=['robot_4'], take_from=['C1']))
+    assert built.ok and steps(built)['C1']['release_step_ids'] == [] and built.notes
+    assert len(S.split_update(built.update)) == 2
 
 
 def test_a_target_a_robot_is_taken_from_is_never_cancelled():

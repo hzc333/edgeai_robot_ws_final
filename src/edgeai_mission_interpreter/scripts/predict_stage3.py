@@ -154,7 +154,8 @@ def main(argv: list[str] | None = None) -> int:
             begin = time.perf_counter()
             result = interp.interpret_update(case['instruction'], context)
             built = (S.build_update(result.meaning, context, None, bounds,
-                                    config.stage3_options()) if result.ok else None)
+                                    config.stage3_options(), instruction=case['instruction'])
+                     if result.ok else None)
             total = time.perf_counter() - begin
             pred, understood = prediction(case['id'], result, built)
             out.write(json.dumps(pred, ensure_ascii=False) + '\n')

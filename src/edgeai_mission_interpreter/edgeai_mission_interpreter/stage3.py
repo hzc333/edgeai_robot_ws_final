@@ -317,6 +317,12 @@ class _Builder:
             self.fail('unknown_robot', name, target_id)
         return None
 
+    def mentioned(self, name, instruction):
+        """Whether the instruction names this robot: as written, by its id or by an alias."""
+        names = {name} | self.matches(name)
+        names |= {alias for alias, rid in self.names.items() if rid in names}
+        return any(_names_robot(instruction, n) for n in names)
+
     def position(self, ref):
         """Return the map position of a target, virtual target or robot, or None."""
         tid = self.target(ref)
@@ -354,11 +360,40 @@ class _Builder:
         return [x, y]
 
 
+def split_update(update: Mapping[str, Any]) -> list[dict]:
+    """
+    Return the update as the batches to send, in order: usually one, sometimes two.
+
+    The coordinator refuses a batch that both releases a step and changes it ("move Bolt off
+    C2 and over to S5, Cog replaces it on C2"). Such a batch goes as two: first everything but
+    the changes to released steps (the release itself included), then those changes.
+    """
+    released = {r for s in update[STEPS] for r in s.get(RELEASE, [])}
+    later = [s for s in update[STEPS] if s[STEP_ID] in released]
+    if not later:
+        return [dict(update)]
+    first = [s for s in update[STEPS] if s[STEP_ID] not in released]
+    return [{VERSION: update[VERSION], VIRTUAL_TARGETS: update[VIRTUAL_TARGETS], STEPS: first},
+            {VERSION: update[VERSION], VIRTUAL_TARGETS: [], STEPS: later}]
+
+
+def _names_robot(instruction: str, name: str) -> bool:
+    """Whether a robot name occurs in the text as a word, in any case ("robot 1" for robot_1)."""
+    pattern = r'[\s_-]?'.join(re.escape(part) for part in re.split(r'[\s_-]+', name) if part)
+    return bool(pattern) and re.search(
+        rf'(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])', instruction, re.IGNORECASE) is not None
+
+
 def build_update(meaning: Mapping[str, Any], context: Context,
                  robot_names: Mapping[str, str] | None,
                  bounds: tuple[float, float, float, float],
-                 options: Options = Options()) -> Built:
-    """Turn the model's reading into update_json version 1 and run the checks."""
+                 options: Options = Options(), instruction: str | None = None) -> Built:
+    """
+    Turn the model's reading into update_json version 1 and run the checks.
+
+    With the instruction text, a robot the model pins to a task is kept only if the text names
+    it, and a source step is released only while it runs and holds the robot named to move.
+    """
     b = _Builder(context, robot_names, bounds)
     tasks = meaning['tasks']
     ids: list[str] = []
@@ -391,7 +426,10 @@ def build_update(meaning: Mapping[str, Any], context: Context,
         step_ids[tid] = sid
     tiers = meaning.get('priority') or []
     ranked = [[b.target(t) for t in tier] for tier in tiers]
-    priority = {t: len(ranked) - 1 - i for i, tier in enumerate(ranked) for t in tier}
+    # One tier ("S2 is urgent") ranks it above everything else, as converter.py does: the
+    # implied lower tier holds the rest.
+    levels = len(ranked) + (1 if len(ranked) == 1 else 0)
+    priority = {t: levels - 1 - i for i, tier in enumerate(ranked) for t in tier}
     excluded: dict[str, list[str]] = {}
     cancel: list[str] = []
     steps: list[dict] = []
@@ -404,8 +442,18 @@ def build_update(meaning: Mapping[str, Any], context: Context,
             continue
         if tid not in new and tid not in context.targets:
             b.fail('unknown_target', f'{tid} 不在冻结清单和本计划的虚拟目标里', tid)
-        robots = [b.robot(n, tid) or n for n in dict.fromkeys(task['robots'])]
-        avoid = [b.robot(n, tid) or n for n in dict.fromkeys(task['avoid_robots'])]
+        named = list(dict.fromkeys(task['robots']))
+        if instruction is not None:
+            # A robot the instruction never names is the model's own pick: the allocator
+            # chooses instead ("send an available robot" must not pin one).
+            unnamed = [n for n in named if not b.mentioned(n, instruction)]
+            if unnamed:
+                b.notes.append(f'{tid}：指令没有提到 {"、".join(unnamed)}，不写进指定车')
+                named = [n for n in named if n not in unnamed]
+        # Resolve aliases first, then drop repeats ("Grumpy and robot_1" may be one robot).
+        robots = list(dict.fromkeys(b.robot(n, tid) or n for n in named))
+        avoid = list(dict.fromkeys(
+            b.robot(n, tid) or n for n in dict.fromkeys(task['avoid_robots'])))
         if avoid:
             excluded[tid] = avoid
             if not options.excluded_robots:
@@ -432,7 +480,9 @@ def build_update(meaning: Mapping[str, Any], context: Context,
         # "One more robot" adds to what the step has now, or to what the target type needs.
         base = old[ROBOT_COUNT] if old else TYPE_COUNTS.get(kind, 1)
         added = task.get('robots_added', 0)
-        count = task['robots_required'] or (base + added if added else len(robots) or base)
+        # Without a stated total, naming robots never lowers what the step needs ("send robot_3
+        # to C1" keeps a cooperative C1 at two); an explicit total, even one, is kept.
+        count = task['robots_required'] or (base + added if added else max(base, len(robots)))
         if count < len(robots):
             b.notes.append(f'{tid}：人数 {count} 少于点名的 {len(robots)} 台，按点名的算')
             count = len(robots)
@@ -456,8 +506,22 @@ def build_update(meaning: Mapping[str, Any], context: Context,
         release = []
         for source in task['take_from']:
             source = b.target(source)
+            if source == tid:
+                # A task cannot release its own step; the coordinator would refuse the batch.
+                b.notes.append(f'{tid}：从自己调车没有意义，不写 release_step_ids')
+                continue
             sid_source = context.step_of(source)
-            if sid_source is not None:
+            if sid_source is not None and instruction is not None:
+                # The coordinator releases only a running step, and only for a robot this
+                # step names that is on it; otherwise the batch would be refused.
+                on_source = context.targets.get(source, {}).get('robots', [])
+                if context.steps[sid_source].get('status') != 'ongoing':
+                    b.notes.append(f'{tid}：{source} 的步骤没有在执行，不写 release_step_ids')
+                elif not set(robots) & set(on_source):
+                    b.notes.append(f'{tid}：点名的车不在 {source} 上，不写 release_step_ids')
+                else:
+                    release.append(sid_source)
+            elif sid_source is not None:
                 release.append(sid_source)
             elif source not in context.targets:
                 b.fail('unknown_target', f'调离来源 {source} 不是已知目标', tid)
