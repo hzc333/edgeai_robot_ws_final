@@ -9,9 +9,10 @@
 # 决赛规则书 4.1、5.3 要求每条指令都经 LLM 理解，所以决赛只用 model_veto 或 model。
 mode: model_veto
 
-# Yueer 2026-11-22 拍板用 B；2026-12-02 冻结改用 C（14B），EDGEAI_MODEL=B 切回 7B。
-# 14B 要放 GPU（n_gpu_layers 99）；笔记本 CPU 上用 B。
-model: C
+# Yueer 2026-11-22 拍板用 B；2026-12-02 冻结改用 C（Qwen2.5-14B）；2026-12-09 改用 E（Qwen3-14B）：
+# Stage 3 开发集和 Huang 的仿真全链路对照都不比 C 差（卡 11b）。EDGEAI_MODEL=C 切回 Qwen2.5-14B，
+# B 是 7B。14B 要放 GPU（n_gpu_layers 99）；笔记本 CPU 上用 B。
+model: E
 
 models:
   B:
