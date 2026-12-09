@@ -45,9 +45,11 @@ ros2 launch edgeai_system_manager task1.launch.py run_id:=new
 - 输出：`/edge/exploration_status`（共享接口）、`/map`（OccupancyGrid）。
 - 调用：`/robot_1/execute_navigation_goal`、`/competition/set_phase`。
 - 内部：`/edge/map_metadata`（String JSON，run_id/map_id/revision/frozen/has_map/
-  slam_running）；`/edge/map_manager/freeze`（Trigger）。这些端点不替代团队公共消息。
+  slam_running）；`/edge/map_manager/freeze`、`/edge/map_manager/replace`（Trigger）。这些端点不替代团队公共消息。
 - 冻结仅允许 HANDOVER。先停止 SLAM 及其 TF，再持久化最终地图、递增版本并发布冻结图。
   system_manager 负责取得机器人安全确认，并与目标快照一起完成 FinalizeTask1。
+- 替换（组织方批准的地图恢复）也只在 HANDOVER、地图已冻结时：读 system_manager 写好的
+  `system/map_replacement.json`，持久化为新版本并重新发布 `/map`（`edgeai_system_manager` README 的“地图恢复”）。
 
 ## 参数
 

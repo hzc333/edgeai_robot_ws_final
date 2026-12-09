@@ -142,12 +142,13 @@ python tools/competition_operator.py start --run-id $run_id     # 之后 handove
 组织方批准的恢复（决赛规则书第 9 节）也用这个工具，详见 `src/edgeai_system_manager/README.md` 的“操作员命令”：
 
 ```bash
+python tools/competition_operator.py recover-map --run-id $run_id --map organizer_map/map.yaml --approved-by <组织方>
 python tools/competition_operator.py recover-targets --run-id $run_id --table organizer_targets.csv --approved-by <组织方>
 python tools/competition_operator.py reset-begin --run-id $run_id --robots robot_2 --approved-by <组织方>
 python tools/competition_operator.py reset-complete --run-id $run_id --robots robot_2 --approved-by <组织方>
 ```
 
-目标恢复只能在 `finalize` 之后、`task2a` 之前；重置先急停，放回机器人后 `reset-complete` 重定位，从 FROZEN 继续。
+地图和目标恢复都只能在 `finalize` 之后、`task2a` 之前（两样都要时先恢复地图）；重置先急停，放回机器人后 `reset-complete` 重定位，从 FROZEN 继续。
 
 每个阶段结束后在边缘节点上收集提交包（决赛规则书第 7 节及 Stage 2、3 的提交表）：
 

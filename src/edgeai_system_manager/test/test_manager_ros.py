@@ -43,6 +43,7 @@ from rclpy.node import Node
 from rclpy.parameter import Parameter
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
+import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 RUN = 'run-20261031T120000Z-12345678'
@@ -95,8 +96,20 @@ def rig(tmp_path, request):
         response.message = json.dumps(metadata)
         return response
 
+    def replace(request, response):
+        replacement = manager.store.read('system/map_replacement.json')
+        grid.info.width, grid.info.height = replacement['width'], replacement['height']
+        grid.info.resolution = replacement['resolution']
+        grid.data = replacement['data']
+        metadata.update(revision=metadata['revision'] + 1)
+        publish()
+        response.success = True
+        response.message = json.dumps(metadata)
+        return response
+
     harness.create_timer(0.1, publish)
     harness.create_service(Trigger, '/edge/map_manager/freeze', freeze)
+    harness.create_service(Trigger, '/edge/map_manager/replace', replace)
     executor = MultiThreadedExecutor(num_threads=8)
     for node in (manager, logger, robot, harness):
         executor.add_node(node)
@@ -230,6 +243,62 @@ def test_target_recovery_adds_a_revision_after_finalize_only(rig):
     assert not apply('target_id,marker_id,type,x_m,y_m\nT8,9,normal,1,1\n').success  # marker 9
     assert phase(harness, 3).accepted
     assert not apply(table).success                     # Stage 2 started
+
+
+def test_map_recovery_serves_a_new_map_revision_after_finalize_only(rig, tmp_path):
+    manager, _, _, harness, publisher = rig
+    recovery = manager.store.path('recovery')
+    source = tmp_path / 'organizer'
+    source.mkdir()
+    (source / 'reference.pgm').write_bytes(b'P5\n4 2\n255\n' + bytes([254] * 4 + [0] * 4))
+    (source / 'reference.yaml').write_text(
+        'image: reference.pgm\nresolution: 0.05\norigin: [0.0, 0.0, 0.0]\n')
+
+    def apply():
+        incoming = recovery / 'incoming_map'
+        incoming.mkdir(parents=True, exist_ok=True)
+        for name in ('reference.yaml', 'reference.pgm'):
+            (incoming / name).write_bytes((source / name).read_bytes())
+        (recovery / 'incoming_map.json').write_text(json.dumps(
+            {'approved_by': 'organizer', 'yaml': 'reference.yaml'}))
+        return call(harness, Trigger, '/edge/apply_recovery_map', Trigger.Request())
+
+    assert phase(harness, 1).accepted
+    assert not apply().success                          # Task 1 still running
+    assert phase(harness, 2).accepted
+    targets = TargetArray()
+    targets.header.frame_id, targets.run_id = 'map', RUN
+    targets.map_id, targets.map_revision, targets.task1_frozen = 'map-12345678', 2, True
+    publisher.publish(targets)
+    wait(lambda: manager.targets is not None)
+    request = FinalizeTask1.Request()
+    request.run_id, request.map_id = RUN, 'map-12345678'
+    request.expected_map_revision = 2
+    assert call(harness, FinalizeTask1, '/edge/finalize_task1', request).success
+    task1 = manager.store.path('task1/map.pgm').read_bytes()
+    sequence = manager.policy.state.sequence
+    response = apply()
+    assert response.success, response.message
+    recovered = manager.store.read('recovery/targets.json')
+    assert recovered['map']['revision'] == 3 and recovered['map']['yaml'] == 'recovery/map-r3.yaml'
+    assert (recovered['map']['width_cells'], recovered['map']['height_cells']) == (4, 2)
+    assert recovered['revision'] == targets.revision + 1 == manager.recovered_revision
+    assert manager.store.path('task1/map.pgm').read_bytes() == task1       # untouched
+    assert (recovery / 'input-map-r3/reference.pgm').is_file()
+    assert not (recovery / 'incoming_map').exists()
+    served = yaml.safe_load(manager.store.path('recovery/map-r3.yaml').read_text())
+    assert served['image'] == 'map-r3.pgm'
+    assert any(e['category'] == 'map' and e['event_type'] == 'recovery_import'
+               for e in manager.control_events)
+    # The new map identity reaches the competition state with the matching target revision.
+    states = []
+    harness.create_subscription(CompetitionState, '/competition/state', states.append,
+                                qos_from_contract(load_runtime_contract(), 'control_state'))
+    wait(lambda: states and states[-1].map_revision == 3
+         and states[-1].target_revision == recovered['revision'])
+    assert manager.policy.state.sequence > sequence
+    assert phase(harness, 3).accepted
+    assert not apply().success                          # Stage 2 started
 
 
 def frozen_after_task2a(manager, harness, publisher):

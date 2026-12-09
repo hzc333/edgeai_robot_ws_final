@@ -229,6 +229,7 @@ class MapManager(Node):
                            durability=DurabilityPolicy.TRANSIENT_LOCAL),
                 callback_group=group)
         self.create_service(Trigger, '/edge/map_manager/freeze', self.freeze)
+        self.create_service(Trigger, '/edge/map_manager/replace', self.replace)
         # system_manager checks this heartbeat against the wall clock (3 s): a sim-time
         # timer would miss it whenever the simulation runs slower than about 0.33x.
         self.create_timer(1.0, self.publish_metadata,
@@ -360,6 +361,38 @@ class MapManager(Node):
             response.success = True
             response.message = json.dumps(self.metadata())
         except (OSError, subprocess.SubprocessError) as error:
+            response.message = str(error)
+        return response
+
+    def replace(self, request, response):
+        """
+        Serve the organizers' reference map (system/map_replacement.json) as a new revision.
+
+        Organizer-approved map recovery (final rulebook section 9): system_manager checks
+        the approval and the phase, converts the map and writes the grid there; this only
+        swaps the frozen map, so Nav2, AMCL and the rescue coordinator receive it on /map.
+        """
+        del request
+        if not self.state or self.state.phase != CompetitionState.PHASE_HANDOVER:
+            response.message = 'map replacement requires HANDOVER'
+            return response
+        if not self.frozen:
+            response.message = 'map replacement requires the frozen Task 1 map'
+            return response
+        try:
+            grid = Grid(**json.loads((self.directory / 'system/map_replacement.json').read_text()))
+            previous = self.grid
+            self.grid, self.revision = grid, self.revision + 1
+            try:
+                self.persist()
+            except OSError:
+                self.grid, self.revision = previous, self.revision - 1
+                raise
+            self.frozen_published = False
+            self.publish()
+            response.success = True
+            response.message = json.dumps(self.metadata())
+        except (OSError, ValueError, TypeError) as error:
             response.message = str(error)
         return response
 

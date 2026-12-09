@@ -139,6 +139,7 @@ Marker、目标和救援区的几何约定见[Marker坐标约定与救援区几�
 | `/competition/request_reset` | `RequestReset`服务 | 裁判批准的两步式重置 |
 | `/edge/finalize_task1` | `FinalizeTask1`服务 | 冻结并原子化导出Task 1结果 |
 | `/edge/apply_recovery_targets` | `std_srvs/Trigger`服务 | Task 1冻结后、Stage 2开始前，把组织方批准的目标表应用为新的目标版本（`recovery/`） |
+| `/edge/apply_recovery_map` | `std_srvs/Trigger`服务 | 同一时间窗口，把组织方批准的参考地图发布为新的地图版本，目标表随之转到这个版本（`recovery/`） |
 | `/edge/submit_mission` | `SubmitMission`服务 | 提交组织方提供的Task 2B自然语言指令，异步返回结果 |
 | `/edge/validate_mission` | `ValidateMission`服务 | 解释器把候选计划交给验证器，验证器接受后发布计划 |
 

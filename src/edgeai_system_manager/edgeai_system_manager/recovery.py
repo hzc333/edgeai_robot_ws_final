@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """
-Organizer-approved target recovery after the Task 1 freeze (final rulebook section 9).
+Organizer-approved map and target recovery after the Task 1 freeze (final rulebook section 9).
 
 The organizers may supply missing targets or corrected target positions before Stage 2.
 Their table replaces or adds rows of the frozen target list in a new revision under
@@ -21,12 +21,20 @@ recovery/; task1/targets.json, which Stage 1 is scored on, never changes. The ta
 CSV with a header row: target_id, marker_id, type (normal | cooperative), x_m, y_m and,
 optionally, z_m and yaw_rad (the direction the marker faces, which places its rescue
 zones). A new target needs yaw_rad; a corrected one keeps its yaw when none is given.
+
+For a missing or unusable map they may supply a reference map: a ROS map_server YAML
+with its image (PGM, or another format OpenCV reads), in the global frame the target list
+uses. It replaces the frozen map as a new map revision; the target list in force is
+carried over to that revision unchanged.
 """
 
 import copy
 import csv
 import io
 import math
+from pathlib import Path
+
+import yaml
 
 REQUIRED = ('target_id', 'marker_id', 'type', 'x_m', 'y_m')
 OPTIONAL = ('z_m', 'yaw_rad')
@@ -128,3 +136,99 @@ def recovered_targets(document, rows, geometry, frozen_at):
         markers[row['marker_id']] = row['target_id']
     result['targets'] = sorted(targets.values(), key=lambda t: t['target_id'])
     return result, added, corrected
+
+
+def _read_pgm(data):
+    """Return (width, height, max value, pixel values) of a binary (P5) or ASCII (P2) PGM."""
+    tokens, position = [], 0
+    while len(tokens) < 4:
+        while position < len(data) and data[position:position + 1].isspace():
+            position += 1
+        if data[position:position + 1] == b'#':
+            position = data.index(b'\n', position) + 1
+            continue
+        end = position
+        while end < len(data) and not data[end:end + 1].isspace():
+            end += 1
+        if end == position:
+            raise ValueError('truncated PGM header')
+        tokens.append(data[position:end])
+        position = end
+    magic, (width, height, maximum) = tokens[0], (int(v) for v in tokens[1:])
+    if magic == b'P5':
+        if maximum > 255:
+            raise ValueError('16-bit PGM maps are not supported')
+        pixels = data[position + 1:position + 1 + width * height]
+    elif magic == b'P2':
+        pixels = [int(v) for v in data[position:].split()]
+    else:
+        raise ValueError(f'not a PGM image ({magic!r})')
+    if len(pixels) != width * height:
+        raise ValueError('PGM pixel count does not match its size')
+    return width, height, maximum, list(pixels)
+
+
+def _read_image(path):
+    """Return (width, height, max value, top-down grey values) of a map image."""
+    data = Path(path).read_bytes()
+    if data[:2] in (b'P5', b'P2'):
+        return _read_pgm(data)
+    import cv2      # only for images other than PGM
+    image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        raise ValueError(f'cannot read map image {path}')
+    return image.shape[1], image.shape[0], 255, [int(v) for v in image.flatten()]
+
+
+def read_organizer_map(yaml_path):
+    """
+    Read a map_server map (YAML and image) into occupancy as nav_msgs/OccupancyGrid has it.
+
+    Return a dict with width, height, resolution, origin_x, origin_y, origin_yaw and data
+    (rows bottom-up, -1 unknown, 0..100 occupancy), or raise ValueError. Pixels convert as
+    map_server does: occupancy p = (max - value) / max (value / max with negate), occupied
+    above occupied_thresh, free below free_thresh; between them unknown (trinary) or
+    scaled to 1..99 (scale).
+    """
+    yaml_path = Path(yaml_path)
+    try:
+        document = yaml.safe_load(yaml_path.read_text())
+        image = yaml_path.parent / document['image']
+        resolution = float(document['resolution'])
+        origin = [float(v) for v in document['origin']]
+        negate = int(document.get('negate', 0))
+        occupied = float(document.get('occupied_thresh', 0.65))
+        free = float(document.get('free_thresh', 0.25))
+        mode = document.get('mode', 'trinary')
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f'map YAML {yaml_path.name}: {error}')
+    if len(origin) != 3 or not all(math.isfinite(v) for v in (resolution, *origin)):
+        raise ValueError('map YAML origin must be [x, y, yaw]')
+    if resolution <= 0 or not 0 <= free < occupied <= 1 or mode not in ('trinary', 'scale'):
+        raise ValueError('map YAML needs resolution > 0, 0 <= free_thresh < occupied_thresh'
+                         ' <= 1 and mode trinary or scale')
+    width, height, maximum, pixels = _read_image(image)
+    data = []
+    for row in range(height - 1, -1, -1):
+        for value in pixels[row * width:(row + 1) * width]:
+            p = value / maximum if negate else (maximum - value) / maximum
+            if p > occupied:
+                data.append(100)
+            elif p < free:
+                data.append(0)
+            elif mode == 'scale':
+                data.append(min(99, max(1, round(99 * (p - free) / (occupied - free)))))
+            else:
+                data.append(-1)
+    return {'width': width, 'height': height, 'resolution': resolution,
+            'origin_x': origin[0], 'origin_y': origin[1], 'origin_yaw': origin[2],
+            'data': data}
+
+
+def carried_targets(document, map_metadata, frozen_at):
+    """Carry the target list in force, unchanged, to a new revision on the recovered map."""
+    result = copy.deepcopy(document)
+    result['revision'] = document['revision'] + 1
+    result['frozen_at'] = frozen_at
+    result['map'] = map_metadata
+    return result

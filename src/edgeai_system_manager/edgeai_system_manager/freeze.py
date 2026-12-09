@@ -26,7 +26,7 @@ import yaml
 from .storage import atomic_bytes, atomic_json, sha256, sync_directory, utc_now
 
 
-def encode_map(grid):
+def encode_map(grid, image_name='map.pgm'):
     """Encode ROS bottom-up occupancy as top-down trinary PGM for Nav2."""
     pixels = bytearray()
     for row in range(grid.height - 1, -1, -1):
@@ -34,7 +34,7 @@ def encode_map(grid):
             value = grid.data[row * grid.width + col]
             pixels.append(205 if value < 0 or 25 < value < 65 else (254 if value <= 25 else 0))
     image = f'P5\n{grid.width} {grid.height}\n255\n'.encode() + pixels
-    document = {'image': 'map.pgm', 'mode': 'trinary', 'resolution': grid.resolution,
+    document = {'image': image_name, 'mode': 'trinary', 'resolution': grid.resolution,
                 'origin': [grid.origin_x, grid.origin_y, grid.origin_yaw], 'negate': 0,
                 'occupied_thresh': 0.65, 'free_thresh': 0.25}
     return image, yaml.safe_dump(document, sort_keys=True).encode()

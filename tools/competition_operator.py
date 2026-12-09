@@ -23,6 +23,8 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 
 def matching_freeze(run_id, state, mapping, targets):
     """Match the two frozen artifacts to the manager's current revision."""
@@ -41,16 +43,20 @@ def main():
     parser.add_argument('command', choices=('status', 'start', 'handover', 'finalize',
                                             'task2a', 'freeze', 'task2b', 'finish', 'estop',
                                             'reset-begin', 'reset-complete', 'reset-abort',
-                                            'recover-targets', 'export'))
+                                            'recover-targets', 'recover-map', 'export'))
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--runs-root', type=Path, default=Path('runs'))
     parser.add_argument('--reason', default='operator command')
     parser.add_argument('--approved-by',
-                        help='reset-* and recover-targets: the organizer who approved it')
+                        help='reset-*, recover-targets and recover-map: the organizer '
+                        'who approved it')
     parser.add_argument('--robots', default='',
                         help='reset-*: robot_1,robot_2 (default: every robot of the run)')
     parser.add_argument('--table', type=Path,
                         help="recover-targets: the organizers' target table (CSV), unchanged")
+    parser.add_argument('--map', type=Path,
+                        help="recover-map: the organizers' reference map YAML (its image "
+                        'next to it), unchanged')
     parser.add_argument('--stage', type=int, choices=(1, 2, 3),
                         help='export: the stage whose submission package to collect')
     parser.add_argument('--no-call', action='store_true',
@@ -60,11 +66,13 @@ def main():
     options = parser.parse_args()
     if options.command == 'export' and options.stage is None:
         parser.error('export needs --stage 1|2|3')
-    if options.command.startswith('reset-') or options.command == 'recover-targets':
+    if options.command.startswith('reset-') or options.command.startswith('recover-'):
         if not options.approved_by:
             parser.error(f'{options.command} needs --approved-by')
     if options.command == 'recover-targets' and not (options.table and options.table.is_file()):
         parser.error('recover-targets needs --table <csv file>')
+    if options.command == 'recover-map' and not (options.map and options.map.is_file()):
+        parser.error('recover-map needs --map <map YAML file>')
 
     from edgeai_common.config import load_runtime_contract
     from edgeai_common.qos import qos_from_contract
@@ -200,6 +208,26 @@ def main():
                 'approved_by': options.approved_by, 'reason': options.reason,
                 'source': options.table.name}))
             response = call(Trigger, '/edge/apply_recovery_targets', Trigger.Request())
+            if not response.success:
+                raise RuntimeError(response.message)
+            result = {'message': response.message,
+                      'targets': str(recovery / 'targets.json')}
+        elif options.command == 'recover-map':
+            # YAML and image go in unchanged; system_manager serves them as a new map revision.
+            recovery = options.runs_root / options.run_id / 'recovery'
+            incoming = recovery / 'incoming_map'
+            if incoming.exists():
+                shutil.rmtree(incoming)
+            incoming.mkdir(parents=True)
+            image = yaml.safe_load(options.map.read_text())['image']
+            if Path(image).name != image:
+                raise RuntimeError(f'map image {image!r} must sit next to the YAML')
+            shutil.copyfile(options.map, incoming / options.map.name)
+            shutil.copyfile(options.map.parent / image, incoming / image)
+            (recovery / 'incoming_map.json').write_text(json.dumps({
+                'approved_by': options.approved_by, 'reason': options.reason,
+                'yaml': options.map.name, 'source': str(options.map)}))
+            response = call(Trigger, '/edge/apply_recovery_map', Trigger.Request())
             if not response.success:
                 raise RuntimeError(response.message)
             result = {'message': response.message,

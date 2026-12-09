@@ -223,6 +223,36 @@ def test_recovery_table_corrects_and_adds_targets(schemas):
             'target_id,marker_id,type,x_m,y_m\nTY,41,normal,1,1\n'), geometry, 'now')
 
 
+def test_reference_map_reads_like_map_server(tmp_path):
+    from edgeai_system_manager.recovery import read_organizer_map
+    # Top-down image: row 0 is the top. 254 free, 0 occupied, 205 unknown, 128 in between.
+    (tmp_path / 'ref.pgm').write_bytes(b'P5\n# organizer map\n3 2\n255\n'
+                                       + bytes([254, 0, 205, 128, 254, 0]))
+    (tmp_path / 'ref.yaml').write_text(
+        'image: ref.pgm\nresolution: 0.05\norigin: [-1.0, 2.0, 0.0]\nnegate: 0\n'
+        'occupied_thresh: 0.65\nfree_thresh: 0.196\n')
+    grid = read_organizer_map(tmp_path / 'ref.yaml')
+    assert (grid['width'], grid['height'], grid['resolution']) == (3, 2, 0.05)
+    assert (grid['origin_x'], grid['origin_y']) == (-1.0, 2.0)
+    assert grid['data'] == [-1, 0, 100,                  # bottom row first, as ROS has it
+                            0, 100, -1]
+    (tmp_path / 'ref.yaml').write_text(
+        'image: ref.pgm\nresolution: 0.05\norigin: [0, 0, 0]\nmode: scale\n'
+        'occupied_thresh: 0.65\nfree_thresh: 0.196\n')
+    assert 1 <= read_organizer_map(tmp_path / 'ref.yaml')['data'][0] <= 99
+    (tmp_path / 'ascii.pgm').write_text('P2\n2 1\n255\n0 254\n')
+    (tmp_path / 'ascii.yaml').write_text(
+        'image: ascii.pgm\nresolution: 0.1\norigin: [0, 0, 0]\nnegate: 1\n')
+    assert read_organizer_map(tmp_path / 'ascii.yaml')['data'] == [0, 100]     # negated
+    for bad in ('image: ref.pgm\nresolution: 0\norigin: [0, 0, 0]\n',
+                'image: ref.pgm\nresolution: 0.05\norigin: [0, 0]\n',
+                'image: ref.pgm\nresolution: 0.05\norigin: [0, 0, 0]\nmode: raw\n',
+                'resolution: 0.05\norigin: [0, 0, 0]\n'):
+        (tmp_path / 'bad.yaml').write_text(bad)
+        with pytest.raises(ValueError):
+            read_organizer_map(tmp_path / 'bad.yaml')
+
+
 def test_rescue_zones_match_the_target_fusion(tmp_path):
     from edgeai_system_manager.recovery import rescue_zones
     from edgeai_target_perception.geometry import RigidTransform

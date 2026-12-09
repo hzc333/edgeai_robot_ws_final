@@ -84,6 +84,7 @@ python tools/competition_operator.py status --run-id "$run_id"
 | `estop` | 急停（锁存） |
 | `reset-begin`、`reset-complete`、`reset-abort` | 组织方批准的机器人重置（`/competition/request_reset`）：先急停，放回机器人后重定位，从 FROZEN 继续；要带 `--approved-by`，`--robots robot_1,robot_2` 限定机器人 |
 | `recover-targets` | 组织方批准的目标恢复（决赛规则书第 9 节）：`--table <csv> --approved-by <名字>`，只在 `finalize` 之后、`task2a` 之前 |
+| `recover-map` | 组织方批准的地图恢复（决赛规则书第 9 节，地图缺失或不能用时）：`--map <map.yaml> --approved-by <名字>`，图像放在 YAML 旁边；时间窗口同上 |
 | `export` | `--stage N`（1、2、3）：收集该阶段的提交包到 `runs/<run_id>/submission/stage<N>/`（和 `.zip`）：Stage 1 取 `task1/` 的地图和两个 CSV（`finalize` 之后），Stage 2 先调 `/edge/export_rescue_results`（FROZEN，Task 2A 之后），Stage 3 再加解释器的 `/edge/export_interpreter_records`（FINISHED 之后）；文件原样复制，`submission.json` 记来源和 sha256（`edgeai_system_manager/submission.py`） |
 
 常规顺序是 `start`、等系统进入 HANDOVER、`finalize`、`task2a`、`freeze`、`task2b`、
@@ -97,7 +98,18 @@ python tools/competition_operator.py status --run-id "$run_id"
 `input-r<版本>.csv`），`CompetitionState.target_revision` 随之更新，并记一条
 `target/recovery_import` 事件。Stage 1 评分用的 `task1/` 不变；Stage 2、3 的协调器、
 解释器和验证器改读新版本（`edgeai_common.config.current_target_list`）。救援区按开发
-规则的几何计算，官方几何公布前比赛模式下拒绝。Stage 2 开始后不能再做目标恢复。中期场地的救援协调会自己请求 FROZEN，此时从 `task2b` 继续。权限和阶段检查
+规则的几何计算，官方几何公布前比赛模式下拒绝。Stage 2 开始后不能再做目标恢复。
+
+地图恢复：组织方提供参考地图时，`recover-map` 把 map_server 格式的 YAML 和图像（PGM，或 OpenCV
+能读的其他格式）原样复制到 `runs/<run_id>/recovery/incoming_map/`，再调用
+`/edge/apply_recovery_map`。system_manager 按 map_server 的规则（`negate`、`occupied_thresh`、
+`free_thresh`、`mode` 为 trinary 或 scale）把图像转成占用栅格，交给 map_manager
+（`/edge/map_manager/replace`）作为新的地图版本发布在 `/map` 上，Nav2、AMCL 和救援协调器
+从那里取用；正在使用的目标表原样转到这个地图版本（新的 `recovery/targets.json`），所以 Stage 2、3
+的节点接受这一对版本。实际使用的地图另存为 `recovery/map-r<地图版本>.yaml/.pgm`，原文件在
+`input-map-r<地图版本>/`，并记一条 `map/recovery_import` 事件；命令等所有机器人确认新的地图
+版本后才返回，进入 TASK2A 时机器人在新地图上重定位。参考地图必须和目标表在同一个全局坐标系里
+（本系统的 map 坐标系就是场地坐标系）。`task1/` 的地图不变。地图和目标都要恢复时先恢复地图。中期场地的救援协调会自己请求 FROZEN，此时从 `task2b` 继续。权限和阶段检查
 仍由 system_manager 执行。成功时输出一行 JSON，失败时退出码为 1。不要让演练脚本和
 手动命令同时控制同一个运行。
 

@@ -14,8 +14,10 @@
 
 """Authoritative competition state, safe handover, reset and Task 1 finalization."""
 
+from dataclasses import asdict
 import json
 import math
+import shutil
 import threading
 import time
 import uuid
@@ -40,9 +42,10 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from .bootstrap import initialize_artifacts, targets_to_document
-from .freeze import Task1Transaction, validate_targets
+from .freeze import encode_map, Task1Transaction, validate_targets
 from .phases import all_safe, MOTION_PHASES, PhasePolicy, PHASES, PhaseState
-from .recovery import read_organizer_targets, recovered_targets
+from .recovery import carried_targets, read_organizer_map, read_organizer_targets
+from .recovery import recovered_targets
 from .storage import atomic_bytes, atomic_json, RunStore, sha256, utc_now
 
 
@@ -134,11 +137,14 @@ class SystemManager(Node):
             Trigger, '/edge/event_logger/seal', callback_group=self.group)
         self.freeze_client = self.create_client(
             Trigger, '/edge/map_manager/freeze', callback_group=self.group)
+        self.replace_map_client = self.create_client(
+            Trigger, '/edge/map_manager/replace', callback_group=self.group)
         for srv, name, callback in [
                 (SetCompetitionPhase, '/competition/set_phase', self.set_phase),
                 (FinalizeTask1, '/edge/finalize_task1', self.finalize),
                 (RequestReset, '/competition/request_reset', self.reset),
-                (Trigger, '/edge/apply_recovery_targets', self.apply_recovery_targets)]:
+                (Trigger, '/edge/apply_recovery_targets', self.apply_recovery_targets),
+                (Trigger, '/edge/apply_recovery_map', self.apply_recovery_map)]:
             self.create_service(srv, name, callback, callback_group=self.group)
         if saved and self.policy.state.phase in MOTION_PHASES | {2}:
             self.policy.transition(7, 'system')
@@ -596,6 +602,87 @@ class SystemManager(Node):
             response.message = (f'target revision {revision}: added {added or "none"}, '
                                 f'corrected {corrected or "none"}')
         except (ValueError, KeyError, ValidationError, OSError) as error:
+            response.message = str(error)
+        finally:
+            self.operation.release()
+        return response
+
+    def apply_recovery_map(self, _request, response):
+        """
+        Serve the organizers' reference map (recovery/incoming_map/) as a new map revision.
+
+        The same window as apply_recovery_targets: the frozen HANDOVER after finalize_task1.
+        The operator tool copies the map YAML and image there unchanged, with
+        recovery/incoming_map.json naming who approved it. map_manager publishes the map on
+        /map (Nav2, AMCL and the rescue coordinator take it from there) and the target list
+        in force moves to the new map revision in recovery/targets.json. The robots
+        relocalize on the new map when Task 2A starts; task1/ is not touched.
+        """
+        if not self.operation.acquire(blocking=False):
+            response.message = 'another control operation is active'
+            return response
+        try:
+            manifest = self.store.read('manifest.json')
+            if self.policy.state.phase != 2 or not manifest or manifest['task1'] is None:
+                raise ValueError('map recovery needs the frozen HANDOVER after finalize_task1')
+            incoming = self.store.path('recovery/incoming_map')
+            note = self.store.read('recovery/incoming_map.json')
+            if (not note or not note.get('approved_by')
+                    or not (incoming / note.get('yaml', '')).is_file()):
+                raise ValueError('no approved reference map in recovery/incoming_map/')
+            grid = Grid(**read_organizer_map(incoming / note['yaml']))
+            atomic_json(self.store.path('system/map_replacement.json'), asdict(grid))
+            result = self.call(self.replace_map_client, Trigger.Request(), 20.0)
+            if not result.success:
+                raise ValueError('map_manager: ' + result.message)
+            meta = json.loads(result.message)
+            map_revision = meta['revision']
+            # From here the map is in force; keep the inputs and the map as served.
+            shutil.copytree(incoming, self.store.path(f'recovery/input-map-r{map_revision}'))
+            atomic_json(self.store.path(f'recovery/input-map-r{map_revision}.json'), note)
+            name = f'map-r{map_revision}'
+            image, metadata = encode_map(grid, name + '.pgm')
+            atomic_bytes(self.store.path(f'recovery/{name}.pgm'), image)
+            atomic_bytes(self.store.path(f'recovery/{name}.yaml'), metadata)
+            current = json.loads(current_target_list(
+                self.store.path('task1/targets.json')).read_text())
+            document = carried_targets(current, {
+                'map_id': meta['map_id'], 'revision': map_revision, 'frame_id': 'map',
+                'yaml': f'recovery/{name}.yaml',
+                'yaml_sha256': sha256(self.store.path(f'recovery/{name}.yaml')),
+                'image': f'recovery/{name}.pgm',
+                'image_sha256': sha256(self.store.path(f'recovery/{name}.pgm')),
+                'resolution_m': grid.resolution,
+                'origin': {'x': grid.origin_x, 'y': grid.origin_y, 'yaw': grid.origin_yaw},
+                'width_cells': grid.width, 'height_cells': grid.height}, utc_now())
+            self.schemas.check('target_list', document)
+            validate_targets(document)
+            revision = document['revision']
+            atomic_json(self.store.path(f'recovery/targets-r{revision}.json'), document)
+            # Written last: from here on the Stage 2 and 3 nodes use the new revision.
+            atomic_json(self.store.path('recovery/targets.json'), document)
+            shutil.rmtree(incoming)
+            self.store.path('recovery/incoming_map.json').unlink()
+            self.recovered_revision = revision
+            self.control_event('map', 'recovery_import', {
+                'map_id': meta['map_id'], 'map_revision': map_revision,
+                'target_revision': revision, 'approved_by': note['approved_by'],
+                'reason': note.get('reason', ''),
+                'yaml_sha256': document['map']['yaml_sha256'],
+                'image_sha256': document['map']['image_sha256']})
+            self.save()
+            response.success = True
+            response.message = (f'map revision {map_revision} ({grid.width}x{grid.height} '
+                                f'cells at {grid.resolution} m), target revision {revision}')
+            # As after the freeze: Task 2A relocalizes only once every robot acknowledged the
+            # new map identity. The import itself stands either way.
+            try:
+                self.wait(lambda: self.map_metadata()['revision'] == map_revision, 3,
+                          'recovered map not confirmed')
+                self.wait(self.safe, 3, 'recovered map identity not acknowledged')
+            except (ValueError, TimeoutError) as error:
+                response.message += f'; {error}'
+        except (ValueError, KeyError, ValidationError, OSError, TimeoutError) as error:
             response.message = str(error)
         finally:
             self.operation.release()

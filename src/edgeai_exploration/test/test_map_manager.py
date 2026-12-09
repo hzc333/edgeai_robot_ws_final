@@ -131,6 +131,31 @@ def test_failed_snapshot_does_not_acknowledge_freeze():
     assert response.success and node.revision == 2
 
 
+def test_reference_map_replaces_the_frozen_map_as_a_new_revision(tmp_path):
+    (tmp_path / 'system').mkdir()
+    replacement = {'width': 3, 'height': 1, 'resolution': 0.05, 'origin_x': 0.0,
+                   'origin_y': 0.0, 'origin_yaw': 0.0, 'data': [0, 100, -1]}
+    node = SimpleNamespace(
+        state=SimpleNamespace(phase=CompetitionState.PHASE_TASK1), directory=tmp_path,
+        grid=Grid(2, 2, 0.1, 0.0, 0.0, 0.0, [0] * 4), frozen=False, frozen_published=True,
+        revision=2, persist=Mock(), publish=Mock(), metadata=lambda: {'revision': node.revision})
+    assert not MapManager.replace(node, Trigger.Request(), Trigger.Response()).success
+    node.state.phase = CompetitionState.PHASE_HANDOVER
+    assert not MapManager.replace(node, Trigger.Request(), Trigger.Response()).success
+    node.frozen = True
+    assert not MapManager.replace(node, Trigger.Request(), Trigger.Response()).success  # no file
+    (tmp_path / 'system/map_replacement.json').write_text(json.dumps(replacement))
+    node.persist.side_effect = OSError('disk full')
+    assert not MapManager.replace(node, Trigger.Request(), Trigger.Response()).success
+    assert node.revision == 2 and node.grid.width == 2
+    node.persist.side_effect = None
+    response = MapManager.replace(node, Trigger.Request(), Trigger.Response())
+    assert response.success, response.message
+    assert node.revision == 3 and list(node.grid.data) == [0, 100, -1]
+    assert not node.frozen_published        # the new map goes out on /map once more
+    node.publish.assert_called_once()
+
+
 def test_reloaded_frozen_map_reaches_late_subscriber(tmp_path):
     system = tmp_path / 'system'
     system.mkdir()

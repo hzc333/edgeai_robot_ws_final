@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import time
@@ -95,6 +96,7 @@ class Rehearsal:
         self.phase_client = self.node.create_client(SetCompetitionPhase, '/competition/set_phase')
         self.finalize = self.node.create_client(FinalizeTask1, '/edge/finalize_task1')
         self.recover = self.node.create_client(Trigger, '/edge/apply_recovery_targets')
+        self.recover_map = self.node.create_client(Trigger, '/edge/apply_recovery_map')
         self.export_rescue = self.node.create_client(Trigger, '/edge/export_rescue_results')
         self.submit = self.node.create_client(SubmitMission, '/edge/submit_mission')
 
@@ -180,12 +182,34 @@ class Rehearsal:
         self.missing_targets = sorted(expected - target_ids)
         if not target_ids or target_ids - expected:
             raise RuntimeError(f'no valid frozen targets or unexpected IDs: {sorted(target_ids)}')
+        if self.options.recover_map_from_truth:
+            self.recover_map_from_truth()
         if self.options.recover_from_truth:
             target_ids = self.recover_from_truth(truth)
         elif self.missing_targets:
             self.say('Task 1 missed targets; continuing with the frozen list',
                      missing=self.missing_targets)
         return target_ids
+
+    def recover_map_from_truth(self):
+        """Stand in for the organizers: supply the arena's true map (rulebook 9)."""
+        recovery = self.directory / 'recovery'
+        incoming = recovery / 'incoming_map'
+        incoming.mkdir(parents=True, exist_ok=True)
+        for name in ('truth_map.yaml', 'truth_map.pgm'):
+            shutil.copyfile(self.options.arena / name, incoming / name)
+        (recovery / 'incoming_map.json').write_text(json.dumps(
+            {'approved_by': 'rehearsal (ground truth)', 'reason': 'recovery rehearsal',
+             'yaml': 'truth_map.yaml'}))
+        response = self.call(self.recover_map, Trigger.Request())
+        if not response.success:
+            raise RuntimeError(f'apply_recovery_map: {response.message}')
+        recovered = json.loads((recovery / 'targets.json').read_text())
+        self.wait(lambda: self.samples['phase'].map_revision == recovered['map']['revision']
+                  and self.samples['phase'].target_revision == recovered['revision'],
+                  10, 'competition state did not take the recovered map revision')
+        self.say('map recovered', message=response.message,
+                 map_revision=recovered['map']['revision'])
 
     def recover_from_truth(self, truth):
         """Stand in for the organizers: supply every target at its true pose (rulebook 9)."""
@@ -356,6 +380,9 @@ def main():
     parser.add_argument('--recover-from-truth', action='store_true',
                         help='after the Task 1 freeze, apply the arena ground truth as an '
                              'organizer target recovery (tests the recovery path)')
+    parser.add_argument('--recover-map-from-truth', action='store_true',
+                        help="after the Task 1 freeze, serve the arena's truth map as an "
+                             'organizer reference map (tests the map recovery path)')
     parser.add_argument('--intake-timeout', type=float, default=90,
                         help='seconds to wait for the intake result (a model call on a CPU '
                              'takes up to the interpreter timeout of 60 s)')
