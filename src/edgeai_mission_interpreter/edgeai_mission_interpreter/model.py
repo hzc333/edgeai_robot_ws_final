@@ -115,6 +115,8 @@ class ModelSpec:
     name: str
     files: tuple[str, ...]
     sha256: tuple[str, ...]
+    # Extra llama-server arguments for this model only (model D: chat template, no thinking).
+    server_args: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -204,6 +206,7 @@ def load_config(path: Path | str | None = None, **overrides: Any) -> ModelConfig
     data.update(overrides)
     try:
         models = {k: ModelSpec(name=v['name'], files=tuple(v['files']),
+                               server_args=tuple(str(a) for a in v.get('server_args', ())),
                                sha256=tuple(v['sha256']))
                   for k, v in data.pop('models').items()}
         config = ModelConfig(
