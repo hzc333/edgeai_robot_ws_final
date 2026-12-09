@@ -454,7 +454,8 @@ pixi run bash -c 'source install/setup.bash &&
 ```
 
 Task 2B 默认提交 `Rescue all targets.`；`--instruction` 换成别的指令，原样交给 `/edge/submit_mission`，
-验收按通过验证的计划：计划里的目标都完成，每一步在它的前置步骤都完成后才分配。规则书 6.8 的例句要用
+验收按通过验证的计划：计划里的目标都完成，每一步在它的前置步骤都完成后才分配。脚本默认设
+`EDGEAI_OUTPUT=mission_plan`（`task1.launch.py` 默认让解释器发 Stage 3 救援更新），环境里已有的值不改。规则书 6.8 的例句要用
 带 T1、T2、T3、TC1 的练习场：
 
 ```bash

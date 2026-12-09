@@ -66,6 +66,9 @@ class Rehearsal:
         os.environ['GZ_PARTITION'] = 'edgeai-' + self.run_id
         os.environ['ROS_DOMAIN_ID'] = str(options.domain)
         os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
+        # Task 2B here checks a validated MissionPlan; task1.launch.py starts the interpreter
+        # for Stage 3 rescue updates unless the environment names another output.
+        os.environ.setdefault('EDGEAI_OUTPUT', 'mission_plan')
         os.environ.setdefault('ROS_LOG_DIR', str(self.directory.parent / 'ros'))
         os.environ.setdefault('CYCLONEDDS_URI', '<CycloneDDS><Domain><Discovery>'
                               '<MaxAutoParticipantIndex>200</MaxAutoParticipantIndex>'
