@@ -107,7 +107,7 @@ Zenoh 和组播只用于发现的 CycloneDDS 在模拟的 5G 类链路（单向 
 - 本系统所有进程（笔记本或边缘节点上的边缘侧、每台车上的本仓库节点）用同一个**团队域**（例如 42，不能是任何一台车的域）和 CycloneDDS。
 - CycloneDDS 用 `config/real_robot/cyclonedds_team.xml`：组播只用于发现（`AllowMulticast spdp`），数据走单播。这就是上面“测量”里 `cyclone-spdp` 那一行，在模拟的 5G 类链路上跑通过中期全流程，跨链路约 1.3 MiB/s。热点不转发组播时，在文件里加静态 `Peers`（现场地址，不提交）。
 - 每台车上 `real_robot.launch.py hardware:=organizer`（默认）启动 `organizer_bridge`，它加入该车的域（`config/real_robot/robots.yaml`）和团队域；团队域与车的域相同时拒绝启动。决定 1 的节点放置不变，只是“底盘驱动、传感器”由组织方的硬件栈提供，本仓库在车上多一个桥。
-- Zenoh 只留给本机分开部署的模拟和容器测试（`tools/edge_link.sh --rmw zenoh`、`docs/edge_node_test_plan.md`）。
+- Zenoh 只留给本机分开部署的模拟（`tools/edge_link.sh --rmw zenoh`）。
 
 **代价和待验证。**
 
@@ -124,7 +124,7 @@ Zenoh 和组播只用于发现的 CycloneDDS 在模拟的 5G 类链路（单向 
 5. 链路较差时 Task 2A 的表现（本机模拟中被仿真专用的数据流掩盖，见“测量”）。
 6. 共用实机（修订）：热点上 CycloneDDS 团队域的发现是否正常，断网后的停车和恢复。
 
-步骤见 [`docs/edge_node_test_plan.md`](../edge_node_test_plan.md)。
+共用实机上的步骤见 [`docs/real_robot_test_days.md`](../real_robot_test_days.md)。
 
 ## 本地复现
 

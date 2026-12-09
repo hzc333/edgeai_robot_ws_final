@@ -98,6 +98,8 @@
 
 ## 7. 第一次上机的顺序
 
+12 月 12、13 日两个测试时段按时间排好的命令和通过标准见 `real_robot_test_days.md`。
+
 每一步通过后再做下一步；单台机器人做完前不要上多台。
 
 1. `uname -m` 确认架构，装好本仓库（`real_robot_deploy.md` 第 2 节）。组织方的硬件栈运行、车上 `/odom` 有数据后，按第 4 节启动 `real_robot.launch.py`：桥对 `/odom`、`/lidar/scan`、图像都打出 `receiving`，`tools/robot_preflight.py --robot robot_1` 全部通过（机器人静止）。把桥日志里组织方的静态 TF 和 URDF 对一下（LiDAR、相机位置，`base_link` 是否在轴中点）。

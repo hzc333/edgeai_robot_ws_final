@@ -1,10 +1,10 @@
 # EdgeAI 多机器人自主探索与救援
 
-面向 KTH EdgeAI Robotics Challenge 的 ROS 2 Jazzy 工作空间。仓库包含多机器人仿真、导航、SLAM 地图管理、ArUco 目标感知、比赛阶段管理和救援协调，并保留中期检查场地作为示例场景。两台差速驱动机器人在 Gazebo Harmonic 中走完整条流程：
+面向 KTH EdgeAI Robotics Challenge 的 ROS 2 Jazzy 工作空间：多机器人仿真、导航、SLAM 地图管理、ArUco 目标感知、比赛阶段管理、救援协调和自然语言指令解释（本地 LLM），以及接入组织方共用实机的桥。决赛（2026-12-04 规则书草稿）分三个阶段：
 
-> 自主探索建图 → 视觉检测目标 → robot_1 回起点 → 冻结地图和 Task 1 结果 → 两台机器人重新定位 → 双机自动救援 → 冻结 → 结束并审计
+> Stage 1 自主探索建图并找到目标 → Stage 2 按冻结的地图和目标表多机救援 → Stage 3 按组织方的自然语言指令动态改派、增加虚拟目标
 
-整个流程无需人工驾驶。操作员只负责切换比赛阶段，这一步也可以交给演练脚本自动完成。本仓库是面向最终任务继续开发的起点，当前状态和缺口见 1.3 节。
+整个流程无需人工驾驶，操作员只切换比赛阶段、提交指令和收集提交包。Gazebo 里用中期检查场地和随机练习场地做示例场景；当前状态和缺口见 1.3 节，实机测试见 [docs/real_robot_test_days.md](docs/real_robot_test_days.md)。
 
 ```bash
 pixi install --locked && pixi run build   # 安装依赖并构建
@@ -29,45 +29,51 @@ pixi run midterm-demo                     # 中期检查现场演示：按回车
 11. [已知限制](#11-已知限制)
 12. [仓库结构](#12-仓库结构)
 13. [文档索引](#13-文档索引)
-14. [更新记录](#14-更新记录)
 
 ---
 
 ## 1. 项目简介
 
-### 1.1 中期检查任务
+### 1.1 比赛任务
 
-5 m × 5 m 场地里有两个 ArUco 目标：**S1**（ID 1，普通目标，单机救援）和 **C1**（ID 2，协同目标，双机救援）。要求在 13 分钟内完成：
+决赛规则书草稿（2026-12-04）：四台差速机器人都从场内起始区出发，阶段之间不重新摆放。
 
-- **Part 1**：robot_1 从起始区出发，自主探索并实时 SLAM 建图，检测到 S1 和 C1，并记录 ID、类型、相对位置和时间。这期间 robot_2 停在起始区。
-- **Part 2**：两台机器人在地图上定位，按目标类型自动分配机器人。判定条件：S1 有 1 台、C1 有 2 台机器人同时位于目标半径内（S1 0.5 m，C1 0.7 m），连续停留 10 秒（仿真时间）。全程不能碰撞。
+- **Stage 1（探索，6 分钟）**：最多两台机器人自主探索、实时 SLAM 建图，检测 ArUco 目标（S 为普通目标，C 为协作目标），提交地图、目标表和机器人位姿。
+- **Stage 2（边缘救援，8 分钟）**：按冻结的地图和目标表分配机器人。S 目标 1 台车停在标记 0.5 m 以内，C 目标 2 台车停在 0.7 m 以内，连续停留 10 s；全程不能碰撞。
+- **Stage 3（LLM 动态救援，8 分钟）**：组织方给出自然语言指令（增派、改派、排除某台车、按坐标或相对位置的新目标、无效指令），本地 LLM 理解后更新救援分配；不能绕过 LLM。
 
-完整比赛规则草案见 [docs/reference/](docs/reference/)。
+组织方批准时可以恢复地图或目标、重置机器人（规则书第 9 节）。规则冲突和未定的官方参数见 [docs/rule_assumptions_and_tbd.md](docs/rule_assumptions_and_tbd.md)。中期检查（5 m × 5 m 场地，S1 和 C1 两个目标）的流程仍保留为示例场景，见第 5、6 节。
 
 ### 1.2 主要功能
 
 | 模块 | 功能 | ROS 包 |
 |---|---|---|
-| 机器人平台 | 仿真模型（LiDAR、RGB-D 相机、IMU）、多机器人启动、`robot_agent`（状态、导航和救援动作）、速度安全看门狗 | `edgeai_robot_description`、`edgeai_robot_bringup` |
+| 机器人平台 | 仿真模型（LiDAR、RGB-D 相机、IMU）、多机器人启动、`robot_agent`（状态、导航和救援动作）、速度安全看门狗、接入组织方实机的 `organizer_bridge` | `edgeai_robot_description`、`edgeai_robot_bringup` |
 | 定位与导航 | 每台机器人的 Nav2（RPP 控制器、碰撞监视器）、AMCL 和重新定位服务、对方机器人足迹避让 | `edgeai_robot_navigation` |
 | 探索与比赛控制 | SLAM Toolbox 地图管理、前沿探索、摄像头覆盖补看、比赛阶段状态机、地图冻结、重新定位编排、事件日志、录包与审计 | `edgeai_exploration`、`edgeai_system_manager` |
 | 视觉感知 | ArUco 检测与 RGB-D 位姿估计、多机器人目标融合、Task 1 目标快照、检测证据（带标注截图） | `edgeai_target_perception` |
-| 救援协调 | 任务分配、双机协同、10 s 连续停留判定、Gazebo 物理接触检测插件、救援证据 | `edgeai_task_coordinator` |
+| 救援协调 | 任务分配、双机协同、10 s 连续停留判定、Gazebo 物理接触检测插件、救援证据和阶段导出 | `edgeai_task_coordinator` |
+| 指令解释（Stage 3） | 自然语言指令 → 本地 LLM（llama.cpp）加规则检查 → 救援更新；计划验证器和依赖调度 | `edgeai_mission_interpreter`、`edgeai_rescue_coordinator` |
 | 公共设施 | 共享 msg/srv/action、配置解析、QoS 工具、Mock 节点 | `edgeai_robot_interfaces`、`edgeai_common`、`edgeai_system_tests` |
 
 模块之间只通过 `edgeai_robot_interfaces` 中的话题、服务和动作通信。各包的详细说明写在各自的 `src/<包名>/README.md`。
 
-### 1.3 当前状态（仿真）
+### 1.3 当前状态
 
-已实现：多机器人仿真和命名空间、每台机器人的 Nav2/AMCL 与重新定位、SLAM 地图管理（含 SLAM Toolbox 半格偏移和边缘丢失的修正）、前沿探索、摄像头覆盖补看（探索后再去看摄像头没看过的墙面）与回起点、ArUco 检测与多机器人目标融合、比赛阶段状态机与冻结、事件日志与审计、中期 S1/C1 的双机救援协调、按 Task 1 冻结目标列表的通用救援协调（Task 2A 和 Task 2B，`rescue:=frozen`）、物理接触检测、碰撞监视器停车后的自动脱困、演练和查验工具、随机练习场地和 Task 1 打分。
+在 Gazebo 里跑通的：
 
-面向最终任务的主要缺口：
+- **Stage 1**：前沿探索、摄像头覆盖补看、SLAM 地图管理、ArUco 检测和多机器人目标融合；探索车结束后原地停，四台车都从场内出发（`parked_robots`）；定稿时写出 `map.pgm`、`targets.csv`、`robots.csv`。
+- **Stage 2**：通用救援协调（`task1.launch.py rescue:=frozen`）按冻结目标表生成救援区和停车位，以标记为中心判定（0.5/0.7 m，10 s），被挡住时脱困、让路和重试；导出 `task_allocation.csv`、`rescue_results.csv`。
+- **Stage 3**：解释器默认 `model_veto`（每条指令先交本地模型，默认 Qwen3-14B），把指令转成救援更新发给协调器（[docs/stage3_rescue_integration.md](docs/stage3_rescue_integration.md)）；支持增派、改派、排除、取消和虚拟目标，导出 `instructions.json`、`llm_outputs.json`。
+- **操作员工具**：`tools/competition_operator.py` 推进阶段、急停、组织方批准的目标恢复和机器人重置，按阶段收集提交包（`export --stage N`）。
+- **实机接入**：`organizer_bridge` 把组织方硬件栈（每台车在自己的 ROS 域）接到本系统的 CycloneDDS 团队域；整套启动分边缘侧和机器人侧（`side:=edge|robots`），第一次运动可以限速。
 
-- **Task 1 用时**：在随机练习场地上不依赖已知标记位置也能找到标记，但用时接近开发用的 Task 1 时限，大部分时间花在摄像头覆盖补看阶段。改动后用随机练习场地（5.5 节）在多个种子上比较。
-- **多机救援**：通用救援协调从 Task 1 冻结的目标列表按几何规则生成救援区和停车位，支持多目标，和中期 S1/C1 一样由 `task1.launch.py` 启动（`rescue:=frozen`，见 7 节）；两台机器人的完整流程在随机练习场地上验证过，3～4 台机器人一起救援还没有完整演练。救援区几何、到位容差和停留时间仍是开发值，等组织方公布。
-- **Task 2B**：任务解释器、计划验证器和分配器随 `rescue:=frozen` 一起启动，Task 2A 冻结后按指令执行；解释器还是规则基线（[docs/task2b_local_ros2.md](docs/task2b_local_ros2.md)），本地 LLM 尚未接入。
-- **边缘节点和网络**：节点放置已定（[ADR-0004](docs/decisions/0004-edge-node-deployment.md)）。组织方的共用实机每台在自己的 ROS 域，本系统经 `organizer_bridge` 接入，跨机器用 CycloneDDS 团队域（组播只用于发现，ADR-0004 的 2026-12-08 修订）；Zenoh 方案在本机模拟的网络上跑通，在组织方的测试容器上（经 SSH 转发）跑通了两机 Task 1，现在只用于这类模拟和容器测试。真实热点和决赛网络上的通信、断网尚未验证。
-- **真实机器人和真实传感器**尚未验证；接入步骤和要重标的参数见 [docs/real_robot_checklist.md](docs/real_robot_checklist.md)。
+主要缺口：
+
+- **真实机器人和传感器尚未验证**：12 月 12、13 日的实机测试按 [docs/real_robot_test_days.md](docs/real_robot_test_days.md) 进行，要测量和重标的参数见 [docs/real_robot_checklist.md](docs/real_robot_checklist.md)。
+- **Task 1 用时**：随机练习场地上接近 6 分钟时限，大部分时间花在摄像头覆盖补看。
+- **官方参数**：`config/competition_parameters.yaml` 的 `official` 还是空的，比赛模式（`run_mode:=competition`）因此拒绝启动；提交文件的正式格式等组织方公布。
+- **决赛网络和边缘节点**：组织方事先配置，公布后要在那个网络上验证团队域的发现和断网恢复（[ADR-0004](docs/decisions/0004-edge-node-deployment.md)）。
 
 ---
 
@@ -403,7 +409,7 @@ pixi run validate         # 接口和配置契约检查
 2. **部分安全超时用墙钟时间**：导航目标超时（90 s）等按墙钟计算，仿真很慢时可能提前超时；救援协调在阶段心跳过期时报 `PHASE_OR_SAFETY_STOP`，会自动恢复并重试，但会多花时间。
 3. **余量较小的位置**：起点离南墙 0.45 m、S1 接近点离北墙 0.47 m，原地转身的余量只有 4～6 cm。
 4. **两台机器人在窄处对向行驶**时会互相等待（不会接触），目前靠任务调度避免。停在门口或窄通道里的机器人会把其他机器人堵住（规划器离障碍至少 0.265 m，其他机器人轮廓再外扩 0.08 m），救援区的分配要考虑这一点。
-5. **定位参数按无噪声的仿真激光雷达调过**：`nav2_sim.yaml` 里 AMCL 的激光模型和重定位的扫描匹配门槛（0.85）只适用于仿真，换到真机要重新标定。
+5. **定位参数按无噪声的仿真激光雷达调过**：`nav2_sim.yaml` 里 AMCL 的激光模型和重定位的扫描匹配门槛（0.85）只适用于仿真；实机用 `nav2_real.yaml` 里的起始值（`nav_profile:=real`），上机后重新标定。
 6. 以上全部是 Gazebo 仿真结论，**真实机器人和传感器尚未验证**。
 
 ---
@@ -421,6 +427,8 @@ config/                         共享配置（运行时直接读取）
   development_scenarios.yaml    开发用 Marker 和测试场景
   sim/robots.yaml               开发世界的出生位姿
   sim/robots_midterm.yaml       中期场地的出生位姿
+  arenas/test_arena.yaml        实机测试场地的标记表和起点（arena_file:=）
+  real_robot/                   共用实机：车号和 ROS 域、Stage 3 车名、CycloneDDS 团队域配置
 
 src/
   edgeai_robot_interfaces/      共享 msg/srv/action（唯一来源）
@@ -432,6 +440,8 @@ src/
   edgeai_system_manager/        阶段管理、冻结、事件日志、审计、系统入口 task1.launch.py
   edgeai_target_perception/     ArUco 检测、目标融合、检测证据
   edgeai_task_coordinator/      救援协调、中期场地与预建地图、物理接触检测插件
+  edgeai_mission_interpreter/   自然语言指令解释（规则和本地 LLM）、Stage 3 救援更新
+  edgeai_rescue_coordinator/    计划验证器、依赖调度
   edgeai_system_tests/          Mock 节点与系统测试
 
 tools/
@@ -443,6 +453,9 @@ tools/
   edge_link.sh                  机器人和边缘节点分开、经模拟网络运行（ADR-0004）
   edge_traffic.py               测量机器人和边缘节点之间每个话题的流量
   robot_preflight.py            检查一台机器人的驱动接口、TF、传感器和时钟（实机接入清单第 8 节）
+  competition_operator.py       操作员命令：推进阶段、急停、目标恢复和机器人重置、收集提交包
+  marker_probe.py               认出相机看到的标记字典和 ID，输出场地文件的 aruco 配置
+  base_calibration.py           底盘标定（只用于没有组织方硬件栈的车）
   probe_localized.py            失败时抓取 robot_2 定位现场（被演练脚本调用）
   check_environment.py          环境一致性检查（pixi run check-env）
   validate_project_contracts.py 契约检查（pixi run validate）
@@ -468,62 +481,7 @@ examples/interfaces/            Schema 的有效样例
 - [docs/rule_assumptions_and_tbd.md](docs/rule_assumptions_and_tbd.md)：比赛规则假设与 TBD 登记。
 - [docs/decisions/](docs/decisions/)：架构决策记录 ADR-0001～0004。
 - [docs/simulation_basics.md](docs/simulation_basics.md)：开发仿真、话题列表、手动驾驶、手动 SLAM、系统 ROS。
-- [docs/reference/](docs/reference/)：组织方的比赛规则草案和初始仿真指南。
+- [docs/real_robot_test_days.md](docs/real_robot_test_days.md)、[docs/real_robot_deploy.md](docs/real_robot_deploy.md)、[docs/real_robot_checklist.md](docs/real_robot_checklist.md)：实机测试日操作单、部署和接入清单。
+- [docs/stage3_rescue_integration.md](docs/stage3_rescue_integration.md)：Stage 3 救援更新接口。
+- [docs/reference/](docs/reference/)：组织方的比赛规则草案 V0（已被决赛规则书草稿取代）。
 - 各包 README：`src/<包名>/README.md`，记录每个文件、参数和接口。
-
----
-
-## 14. 更新记录
-
-只记功能和行为的变化；细节见对应章节和提交说明。
-
-### 2026-12-05
-
-- **四台机器人都从场内出发**（最终规则）：`task1.launch.py` 的 `waiting_robots`（场外等待、交接时摆进场）改为 `parked_robots`。robot_3/robot_4 在 robot_2 东边的起点 `start_robot_3/4` 停着，Task 1 期间像 robot_2 一样按已知起点发布位姿，探索机器人把它们当障碍绕开，冻结地图时清掉它们的车身，进入 TASK2A 时在原地重定位；演练脚本不再搬动机器人。robot_1 探索结束后原地停，只有中期救援才回起点。仿真里不运行目标检测的机器人不带相机（`midterm_sim.launch.py cameras:=`）。练习场地生成器给四个起点都留出原地转向的空间；已有的 t4-seed-7/14 场地在新起点附近没有障碍，可以直接用。
-
-### 2026-11-30
-
-- **完整比赛流程用一个启动文件**：`task1.launch.py` 的 `rescue` 参数可选 `midterm`（默认，中期 S1/C1）、`frozen`、`false`。`frozen` 同时启动通用救援协调、Task 2B 任务解释器和计划验证器；解释器和验证器在 Task 1 定稿写出目标列表后才加载它，之前收到的任务以“Task 1 目标尚未冻结”拒绝。通用救援演练脚本改用这个入口。
-- **救援动作被碰撞监视器停住时自动脱困**：和导航动作一样先直行开出去再重新规划；方向判断同时考虑队友的虚拟轮廓，直行距离选能让原地转向区域空出来的最短一档；Nav2 因目标贴近停着的队友而提前停下时，用直行补完最后一段。
-- **多台机器人停车更不容易互相挡住**：机器人到位后，若周围转身扫过的圆内没有障碍点，就转到救援区朝向（面向 Marker），长车尾不再对着同一目标的另一个救援区；直行入位被局部代价地图拒绝时先清一次地图再试，去掉开过的队友留下的标记。
-- **空闲机器人给受阻的队友让路**：救援车因队友挡路规划不出路线或被挡住时，分配器把停在它路线附近、没有动作的机器人（没分到任务，或在别的任务里等队友）挪到最近的不挡路空地；如果挡路的是同一协同任务里还没出发的队友，就让队友先走。
-- **导航超时按仿真时间计**：机器人代理的导航和救援动作时限改按 ROS 时钟计算，仿真里是仿真时间，真车上和墙钟一致。多台机器人同时仿真时电脑跑不满实时，原来按墙钟计的 60 秒实际只够车走二十多秒；仿真时钟停住时，墙钟超过时限 4 倍仍会结束动作。
-- **已停在救援区里的机器人原地保持**：机器人停稳且离救援区中心不超过判定半径减 5 cm（开发值 0.10 m）时，分配器把这台车的到位容差放宽到这个距离，机器人代理发现已经到位就直接保持，不再发 Nav2 目标。进入 Task 2B 时重定位可能让位姿估计刚好越过 0.08 m 的到位容差，原来车会贴着队友去挪这几厘米，被碰撞监视器停住。
-- **接触监测不再因协调器时钟滞后误报**：协调器单线程处理消息，某个回调稍长时，接触样本可能先于 `/clock` 被处理，样本时间戳看起来比节点时钟超前。原来超前 0.05 秒就判为“未知”并取消全部救援任务，现在允许超前 0.5 秒（和样本过旧的上限对称）；接收时间仍须在 1 秒墙钟以内，断流照样会停。
-
-### 2026-11-21
-
-- **组织方 GPU 容器上的跨机器测试**：边缘节点在容器里，机器人和 Gazebo 在本机，Zenoh 经 SSH 转发。两台机器人的 Task 1 通过（两个目标都找到，地图完整），链路往返约 24 ms，转发流量合计约 0.3 MB/s，两边时钟相差约 3 ms。结论写进 ADR-0004 的“待验证”。测试步骤改为两边路由器只监听本机地址、关闭组播寻找（容器网络里还有别的队），并说明怎样测链路的真实流量。
-
-### 2026-11-20
-
-- **AMCL 激光模型（仿真）**：`nav2_sim.yaml` 原来用 Nav2 默认的激光模型（`sigma_hit` 0.2、`z_hit` 0.5、`z_rand` 0.5）。对没有噪声的仿真激光雷达来说太宽松，AMCL 在离真实位置 10 cm 左右的地方就停住了。把 Task 1 的地图和场地真值对齐后确认，地图本身是准的。现在改为 `sigma_hit` 0.08、`z_hit` 0.9、`z_rand` 0.1，定位检查的上限保持 0.10 m。
-- **定位检查的诊断信息**：每个目标点多记录误差方向（地图坐标和机器人坐标）、AMCL 自报的标准差，以及原地更新 10 次后的误差（5.6 节）。
-- **Task 2B 重定位**：规则书第 4 章说 Task 2A 到 2B 之间不重新摆放机器人，6.5 节又说组织方会把机器人挪到预定义的 Task 2B 起点，所以两种情况都支持：
-  - `system_manager` 新参数 `task2b_start_pose_ids` 里列出的机器人，按 `localization.task2b_start_poses` 里的起点重定位；
-  - 其余机器人用自己当前的位姿估计重定位；
-  - 原来会把机器人重置回 Task 2A 的起点，robot_1 则改用全局定位。
-
-  官方 Task 2B 起点公布前，开发配置用起始区和交接位置占位（`task2b_robot_1..4`）。
-- **重定位的扫描匹配门槛（仿真）**：从 0.6 提高到 0.85。一台被搬走的机器人，在旧位置的位姿提示上也能匹配到 0.6 左右，原来的门槛会把这个错误位姿当成定位成功。
-- **机器人和边缘节点分开部署（[ADR-0004](docs/decisions/0004-edge-node-deployment.md)）**：
-  - `task1.launch.py` 新增 `side:=edge|robots`，演练脚本新增 `--split`，两侧分开启动；
-  - `tools/edge_link.sh` 不需要 root，在本机模拟机器人和边缘节点之间的网络（延迟、丢包、带宽）；`tools/edge_traffic.py` 测量跨两侧的流量；
-  - `detection_recorder` 改到机器人一侧运行（它用原始相机图像）；
-  - 分开部署时 SLAM 在 robot_1 上运行（新节点 `slam_runner`，由边缘节点上的 `map_manager` 启停）：Task 1 中 robot_1 的 `map -> odom` 不再经过网络；
-  - 加入 `rmw_zenoh_cpp`：跨机器部署用 Zenoh。CycloneDDS 的默认配置会把机器人本机的相机图像以组播发到网络上。（2026-12-08 起组织方的共用实机上改用 CycloneDDS 团队域，见 ADR-0004 修订。）
-- **Task 2B 指令链路**（PR #1）：新包 `edgeai_mission_interpreter`（规则基线解释器，`/edge/submit_mission`）和 `edgeai_rescue_coordinator`（计划验证器、依赖调度库），`tools/task2b/` 的 Mock 验收。
-- **断网和跨机器测试**：`tools/edge_link.sh --outage START:SECONDS` 在模拟链路上断网；演练脚本新增 `--robots-elsewhere`（只启动边缘一侧，打印另一台机器上启动机器人的命令）；`docs/edge_node_test_plan.md` 是在组织方 GPU 容器上的测试步骤。
-- **断网宽限期**（`config/interface_runtime.yaml` 的 `link_loss_grace_s`，20 s）：运动阶段机器人状态晚到时，`system_manager` 先只记警告，超过宽限期才急停；原来晚到 1 s 就锁存急停，实机上一次短暂断网就会结束整场比赛，而机器人自己 1 s 后已经停车。这些检查改用墙钟定时器。见 ADR-0004。
-- **HANDOVER 冻结重试**：进入 HANDOVER 时，`system_manager` 只等 3 s 让所有机器人确认已停下，再冻结地图。在 Task 1 时限处切换时，机器人可能还在刹车，等不到确认就跳过了冻结，而且不会再试，HANDOVER 就一直停着。现在等所有机器人确认后会自动重试冻结（至多每 5 s 一次）。
-- **实机接入清单**（`docs/real_robot_checklist.md`）和检查工具 `tools/robot_preflight.py`：列出驱动必须提供的话题和坐标系、要标定的硬件参数、按仿真调过要重标的参数、官方参数和第一次上机的顺序；工具在运行中的机器人上逐项检查。
-- **演练脚本**：
-  - 新增 `--task2b stay|reposition`，在 Task 2B 里再跑一遍定位检查（5.6 节）；
-  - 只用两台机器人时，不再传空的 `waiting_robots:=` 参数（`ros2 launch` 会拒绝这个参数）；
-  - 中途出错的运行不再报告通过。
-
-### 2026-11-19
-
-- **3–4 台机器人的交接**：演练脚本新增 `--robots 3|4`。robot_3、robot_4 在 Task 1 期间停在场外，交接时被摆到 `handover_robot_3/4`，进入 Task 2A 时所有机器人一起重定位。
-- **交接后的定位检查**：新增 `--check-localization N`，每台机器人开到 N 个随机目标点，用 Gazebo 真实位姿比较定位误差（`tools/localization_check.py`，5.6 节）。
-- **练习场地生成器**：在交接位置周围留出原地转向的空间（半径 0.41 m）。

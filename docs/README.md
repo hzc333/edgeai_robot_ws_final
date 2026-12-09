@@ -19,16 +19,16 @@
 ## 使用说明
 
 - [基础仿真与手动操作](simulation_basics.md)：开发仿真、话题、手动驾驶、手动SLAM、系统ROS。
-- [边缘节点测试步骤](edge_node_test_plan.md)：在组织方的 GPU 容器上验证环境、Zenoh 连接和跨机器 Task 1。
+- [实机测试日操作单](real_robot_test_days.md)：12 月 12、13 日两个时段按时间排好的步骤、命令和通过标准。
 - [实机接入清单](real_robot_checklist.md)：驱动接口、标定、仿真调过的参数、官方参数、第一次上机的顺序。
-- [实机部署与底盘标定](real_robot_deploy.md)：在机器人上安装、中间件、启动组织方驱动和本仓库、`tools/base_calibration.py` 标定步骤、不接机器人的演练。
-- [Task 2B 本地 ROS 2 链路](task2b_local_ros2.md)：规则解释器、验证器和 Mock 机器人的本地验收。
+- [实机部署与底盘标定](real_robot_deploy.md)：在机器人上安装、中间件、接入组织方的硬件栈、整套比赛启动、操作员命令和提交包。
+- [Stage 3 救援分配接口](stage3_rescue_integration.md)：解释器给协调器的救援更新（`/edge/submit_rescue_update`）、虚拟目标和阶段导出。
+- [Task 2B 本地 ROS 2 链路](task2b_local_ros2.md)：解释器、验证器和 Mock 机器人的本地验收（任务计划路径）。
 - 各包的文件、参数和接口见`src/<包名>/README.md`。
 
 ## 参考资料（组织方）
 
-- [比赛规则草案 V0](reference/Edge_AI_Robotics_Challenge_Rulebook_V0.md)
-- [初始机器人仿真与SLAM指南](reference/Initial_Robot_Simulation_and_SLAM_Guide.md)（部分数值已被ADR-0002修正）
+- [比赛规则草案 V0](reference/Edge_AI_Robotics_Challenge_Rulebook_V0.md)：已被 2026-12-04 的决赛规则书草稿取代（三个阶段，见 `rule_assumptions_and_tbd.md`）；中期场景、6.8 的例句和测试仍引用它。
 
 ## 机器可读文件
 
