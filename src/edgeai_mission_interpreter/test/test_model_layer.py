@@ -256,15 +256,27 @@ def test_prompt_is_english_and_carries_the_active_policy(policy):
     assert '{{' not in text
 
 
-def test_default_config_is_model_veto_with_c_and_keeps_a_and_b(monkeypatch):
+def test_default_config_is_model_veto_with_e_and_keeps_the_others(monkeypatch):
     for var in ('EDGEAI_MODEL_MODE', 'EDGEAI_MODEL', 'EDGEAI_N_GPU_LAYERS'):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
-    assert config.mode == 'model_veto' and config.model == 'C'
-    assert set(config.models) == {'A', 'B', 'C'}
+    assert config.mode == 'model_veto' and config.model == 'E'
+    assert config.spec.name == 'qwen3-14b-q4_k_m'
+    assert set(config.models) == {'A', 'B', 'C', 'D', 'E'}
     assert config.backend() == 'CPU'
     monkeypatch.setenv('EDGEAI_MODEL', 'B')
     assert M.load_config().spec.name.startswith('qwen2.5-7b')
+
+
+def test_only_qwen3_models_start_with_the_chat_template_and_no_thinking(monkeypatch):
+    for model, name in (('D', 'qwen3-8b-q4_k_m'), ('E', 'qwen3-14b-q4_k_m')):
+        monkeypatch.setenv('EDGEAI_MODEL', model)
+        command = model_server.server_command(M.load_config())
+        assert command[-3:] == ['--jinja', '--chat-template-kwargs', '{"enable_thinking": false}']
+        assert M.load_config().spec.name == name
+    for other in ('A', 'B', 'C'):
+        monkeypatch.setenv('EDGEAI_MODEL', other)
+        assert '--jinja' not in model_server.server_command(M.load_config())
 
 
 def test_environment_switches_backend_and_model(monkeypatch):
@@ -280,7 +292,7 @@ def test_environment_switches_backend_and_model(monkeypatch):
 
 
 @pytest.mark.parametrize('overrides', [
-    {'mode': 'cloud'}, {'model': 'D'}, {'endpoint': 'http://10.0.0.5:18085'},
+    {'mode': 'cloud'}, {'model': 'F'}, {'endpoint': 'http://10.0.0.5:18085'},
     {'endpoint': 'https://api.example.com'},
 ], ids=['mode', 'model', 'remote host', 'cloud url'])
 def test_bad_settings_are_refused(overrides):

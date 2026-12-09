@@ -57,7 +57,7 @@ def server_command(config: ModelConfig) -> list[str]:
     return [os.path.expanduser(config.llama_server), '-m', str(config.model_paths()[0]),
             '--host', '127.0.0.1', '--port', port, '-t', threads, '-tb', threads,
             '-c', str(config.context), '-ngl', str(config.n_gpu_layers), '-np', '1',
-            '--seed', str(config.seed), '--temp', '0', '--no-webui']
+            '--seed', str(config.seed), '--temp', '0', '--no-webui', *config.spec.server_args]
 
 
 def main(argv: list[str] | None = None) -> int:
