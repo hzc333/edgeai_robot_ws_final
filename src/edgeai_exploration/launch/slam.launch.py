@@ -18,7 +18,9 @@ SLAM Toolbox lifecycle with the map_manager-managed input map topic.
 robot_id:=robot_1 (default) maps on /edge/slam_map as node /slam_toolbox. Another
 mapping robot (two explorers in Task 1) gets its own node /<robot>/slam_toolbox, its
 frames and scan, and publishes on /edge/slam_map_<robot>; its parameters are read from the
-file here, because the file's slam_toolbox key names the node without a namespace.
+file here, because the file's slam_toolbox key names the node without a namespace. Its map
+topic is set as map_name: SLAM Toolbox publishes on the absolute /map by default, which a
+remapping of 'map' only reaches in the root namespace (robot_1's case).
 """
 
 from edgeai_exploration.slam_runner import slam_map_topic
@@ -46,7 +48,8 @@ def _launch_setup(context, *args, **kwargs):
         with open(path, encoding='utf-8') as stream:
             values = yaml.safe_load(stream)['slam_toolbox']['ros__parameters']
         parameters = [{**values, **common, 'base_frame': f'{robot_id}/base_footprint',
-                       'scan_topic': f'/{robot_id}/scan'}]
+                       'scan_topic': f'/{robot_id}/scan',
+                       'map_name': slam_map_topic(robot_id)}]
     topic = slam_map_topic(robot_id)
     slam = LifecycleNode(
         package='slam_toolbox', executable='async_slam_toolbox_node', name='slam_toolbox',
