@@ -207,6 +207,16 @@ ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots
   arena_file:=arenas/test_arena.yaml max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3
 ```
 
+robot_2：`scenario:=midterm` 总是带 robot_2（停在 `midterm_robot_2`），它没有状态时 `start` 会被拒绝（`robot_2 state missing/stale`）。有第二台车就照上面在它上面起 `robot:=robot_2`（不用限速，它不动）；只有一台车时，在笔记本上另开一个终端用假底盘代替，它不接任何车，只报告停在起点的状态：
+
+```bash
+ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots robot:=robot_2 hardware:=fake \
+  scenario:=midterm rescue:=frozen run_id:=$run_id run_mode:=development \
+  arena_file:=arenas/test_arena.yaml
+```
+
+假的 robot_2 在 robot_1 的代价地图里是 `midterm_robot_2` 处的一辆车，那块地方空着就行。12 月 10 日在本机用这个组合（robot_1 接模拟的组织方硬件栈）走通了 `start`、`handover`、`finalize` 和 `export --stage 1`。
+
 笔记本另一个终端推进阶段：
 
 ```bash
@@ -267,7 +277,7 @@ python tools/competition_operator.py export --stage 2 --run-id $run_id
 
 ### 3.3 Stage 3：接 L4 上的模型（2:00–3:00）
 
-L4 上由负责模型的队员启动 llama-server（`src/edgeai_mission_interpreter/README.md` 的「本地模型」，默认模型 E，日志 `sha256 ok for 1 file(s)`、`offloaded` 全部层）。笔记本开隧道，把本机 18085 端口（解释器固定连 `http://127.0.0.1:18085`）接到 L4 上的服务端口：
+L4 上由负责模型的队员启动 llama-server（`src/edgeai_mission_interpreter/README.md` 的「本地模型」）。12 月 10 日查过 L4：密钥能登录，模型 E 的权重（`Qwen3-14B-Q4_K_M.gguf`，sha256 和 `model.yaml` 一致）和 CUDA 版 llama-server 都在我们的目录里；但 L4 上的仓库副本还是 11 月的，模型目录里的快照默认是模型 C，所以起服务时显式设 `EDGEAI_MODEL=E`。日志要看到 `sha256 ok for 1 file(s)`（模型 C 是 3 个文件）和 `offloaded` 全部层。笔记本开隧道，把本机 18085 端口（解释器固定连 `http://127.0.0.1:18085`）接到 L4 上的服务端口：
 
 ```bash
 ssh -N -o ServerAliveInterval=15 -L 18085:127.0.0.1:<L4 上的端口> <L4 的登录>
@@ -309,7 +319,7 @@ python tools/competition_operator.py export --stage 3 --run-id $run_id
 
 ### 3.4 断网和急停（3:00–3:30）
 
-用新的 `run_id` 照 2.6 节再起一次（一台车、低速），`start` 让车开始探索。车端这次在车上的 `tmux` 里启动（`command -v tmux`；没有就 `nohup <命令> > robot.log 2>&1 &`，记下 PID，结束时 `kill -INT <PID>`）：SSH 在断网时会断开，直接在 SSH 终端里运行的进程会跟着结束（桥退出前发零速），就测不到看门狗了。
+用新的 `run_id` 照 2.6 节再起一次（一台实车、低速，robot_2 照 2.6 节用笔记本上的假底盘），`start` 让车开始探索。车端这次在车上的 `tmux` 里启动（`command -v tmux`；没有就 `nohup <命令> > robot.log 2>&1 &`，记下 PID，结束时 `kill -INT <PID>`）：SSH 在断网时会断开，直接在 SSH 终端里运行的进程会跟着结束（桥退出前发零速），就测不到看门狗了。
 
 - 车在动的时候把笔记本的 Wi-Fi 关掉约 5 s 再打开（只断边缘侧；不要关手机热点，所有设备重新连上要太久）：看门狗 1 s 收不到边缘心跳就停车。恢复后确认车的状态和日志；断开超过 20 s（`link_loss_grace_s`）系统会急停，这次运行到此结束。
 - 软件急停：`python tools/competition_operator.py estop --run-id $run_id`，所有车停，且不会自动恢复（急停是锁存的，这次运行到此结束，要继续测就换新的 `run_id` 重新启动）。
