@@ -130,6 +130,16 @@ def test_lidar_mount_and_scan_mask_come_from_the_robot_file(tmp_path):
             real_robot.lidar_settings(tmp_path, 'robot_1')
 
 
+def test_a_scan_mask_the_hardware_cannot_apply_is_reported():
+    spec = importlib.util.spec_from_file_location(
+        'real_robot_launch', ROOT / 'src/edgeai_robot_bringup/launch/real_robot.launch.py')
+    real_robot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real_robot)
+    assert real_robot.unused_mask_note('robot_1', 'organizer', [170.0, -170.0]) == ''
+    assert real_robot.unused_mask_note('robot_1', 'robp', []) == ''
+    assert 'not applied' in real_robot.unused_mask_note('robot_1', 'robp', [170.0, -170.0])
+
+
 def test_lidar_mount_is_given_from_base_footprint():
     # The defaults keep the modelled post: 0.044 m above the support's centre.
     xyz, rpy = lidar_joint({})

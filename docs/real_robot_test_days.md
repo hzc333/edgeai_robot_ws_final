@@ -275,7 +275,7 @@ python tools/competition_operator.py export --stage 2 --run-id $run_id
 - 车之间不相撞，被挡住的车会让路或重试；
 - Stage 1、Stage 2 提交包都生成。
 
-记下 Stage 2 的派车时间线，作为测试后阶段 2 分配优化的依据（第 5 节）：`runs/<run_id>/submission/stage2/task_allocation.csv` 是每次派车的时刻和车，`rescue_results.csv` 是每个目标的完成时刻。对照着看：有没有车闲着、C 目标从可以派到真正开始等了多久、最后一个目标完成用了多少秒。有 3、4 台车时，用同一份 `test_arena.yaml` 的目标再跑一次 Task 2A，比较两台车和四台车的完成时间。
+记下 Stage 2 的派车时间线，作为测试后阶段 2 分配优化的依据（第 5 节）：`runs/<run_id>/submission/stage2/task_allocation.csv` 是每次派车的时刻和车，`rescue_results.csv` 是每个目标的完成时刻。对照着看：有没有车闲着、C 目标从可以派到真正开始等了多久、最后一个目标完成用了多少秒。有 3、4 台车时，场地和标记不动，带 `parked_robots:=robot_3,robot_4` 和不带各完整跑一次（Task 1 加 Task 2A，每次新的 `run_id`），比较两次 Stage 2 的完成时间；目标由每次的 Task 1 检测得到，可能略有不同，比较时一起看。
 
 ### 3.3 Stage 3：接 L4 上的模型（2:00–3:00）
 

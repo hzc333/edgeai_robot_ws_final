@@ -14,6 +14,7 @@
 
 """The organizer bridge between a robot's own ROS domain and the team domain."""
 
+import contextlib
 import math
 import os
 import signal
@@ -203,15 +204,16 @@ def test_a_mask_without_pairs_is_refused():
         rclpy.try_shutdown(context=robot)
 
 
-def test_a_dropped_ssh_session_still_leaves_the_robot_stopped():
-    # SIGHUP (the terminal on the robot the bridge was started from went away) ends the
-    # bridge like Ctrl+C: its last command to the velocity adapter is zero.
+@contextlib.contextmanager
+def bridge_process(*prefix):
+    """Run the bridge as its own process (to signal it) with the organizer and team here."""
     env = dict(os.environ, ROS_DOMAIN_ID=str(TEAM_DOMAIN),
                ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST')
     bridge = subprocess.Popen(
-        [sys.executable, '-m', 'edgeai_robot_bringup.organizer_bridge', '--ros-args',
+        [*prefix, sys.executable, '-m', 'edgeai_robot_bringup.organizer_bridge', '--ros-args',
          '-p', 'robot_id:=robot_2', '-p', f'robot_domain:={ROBOT_DOMAIN}',
-         '-p', 'cmd_timeout_s:=30.0'], env=env, start_new_session=True)
+         '-p', 'cmd_timeout_s:=30.0'],
+        env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     team, robot = rclpy.Context(), rclpy.Context()
     rclpy.init(context=team, domain_id=TEAM_DOMAIN)
     rclpy.init(context=robot, domain_id=ROBOT_DOMAIN)
@@ -226,18 +228,7 @@ def test_a_dropped_ssh_session_still_leaves_the_robot_stopped():
             executors.append(executor)
         commands = []
         organizer.create_subscription(Twist, '/cmd_vel', commands.append, 10)
-        cmd_pub = system.create_publisher(Twist, '/robot_2/cmd_vel', 10)
-        move = Twist()
-        move.linear.x = 0.1
-
-        def publish():
-            cmd_pub.publish(move)
-            return any(c.linear.x == 0.1 for c in commands)
-
-        assert wait_for(publish, 20.0)
-        bridge.send_signal(signal.SIGHUP)
-        assert bridge.wait(timeout=10.0) == 0
-        assert wait_for(lambda: commands[-1].linear.x == 0.0, 2.0)
+        yield bridge, commands, system.create_publisher(Twist, '/robot_2/cmd_vel', 10)
     finally:
         if bridge.poll() is None:
             bridge.kill()
@@ -245,3 +236,39 @@ def test_a_dropped_ssh_session_still_leaves_the_robot_stopped():
             executor.shutdown()
         rclpy.try_shutdown(context=team)
         rclpy.try_shutdown(context=robot)
+
+
+def forwarded(cmd_pub, commands, speed):
+    """Publish speed as the watchdog until the velocity adapter receives it."""
+    move = Twist()
+    move.linear.x = speed
+
+    def publish():
+        cmd_pub.publish(move)
+        return any(c.linear.x == speed for c in commands)
+
+    return wait_for(publish, 20.0)
+
+
+def test_a_dropped_ssh_session_still_leaves_the_robot_stopped():
+    # SIGHUP (the terminal on the robot the bridge was started from went away) ends the
+    # bridge like Ctrl+C: its last command to the velocity adapter is zero.
+    with bridge_process() as (bridge, commands, cmd_pub):
+        assert forwarded(cmd_pub, commands, 0.1)
+        bridge.send_signal(signal.SIGHUP)
+        assert bridge.wait(timeout=10.0) == 0
+        assert wait_for(lambda: commands[-1].linear.x == 0.0, 2.0)
+
+
+def test_under_nohup_the_bridge_outlives_the_session():
+    # nohup leaves SIGHUP ignored: the bridge keeps forwarding after one, and still leaves the
+    # robot stopped when it is ended on purpose.
+    with bridge_process('nohup') as (bridge, commands, cmd_pub):
+        assert forwarded(cmd_pub, commands, 0.1)
+        bridge.send_signal(signal.SIGHUP)
+        time.sleep(1.0)
+        assert bridge.poll() is None
+        assert forwarded(cmd_pub, commands, 0.2)
+        bridge.send_signal(signal.SIGTERM)
+        assert bridge.wait(timeout=10.0) == 0
+        assert wait_for(lambda: commands[-1].linear.x == 0.0, 2.0)

@@ -262,7 +262,7 @@ pixi run test     # 或只测本包：colcon test --packages-select edgeai_robot
 | `/odom` | `/robot_N/odom` 和 TF `robot_N/odom`→`robot_N/base_footprint` | 位姿和速度原样，换坐标系名 |
 | `/lidar/scan` | `/robot_N/scan` | 坐标系改为`robot_N/lidar_link`；`scan_mask_deg`里的扇区（打到车身的光束）改为NaN，SLAM、AMCL、代价地图和碰撞监视器都跳过 |
 | `/realsense/color/image_raw`、`camera_info` | `/robot_N/camera/color/image_raw`、`camera_info` | 坐标系改为`camera_color_optical_frame`（检测节点的`image_frame_id`） |
-| `/cmd_vel` | `/robot_N/cmd_vel` | 反方向；看门狗停发`cmd_timeout_s`（0.5 s）后补发一次零速；退出时（Ctrl+C、SIGTERM，以及启动它的SSH会话断开时的SIGHUP）也发零速 |
+| `/cmd_vel` | `/robot_N/cmd_vel` | 反方向；看门狗停发`cmd_timeout_s`（0.5 s）后补发一次零速；退出时（Ctrl+C、SIGTERM，以及启动它的SSH会话断开时的SIGHUP）也发零速；用`nohup`启动时照常忽略SIGHUP |
 
 输入话题都可以用参数改（`odom_topic`、`scan_topic`、`image_topic`、`camera_info_topic`、`cmd_vel_topic`），默认值来自组织方的部署指南。`scan_mask_deg`（双精度数组，`[起, 止, 起, 止, ...]`，度，激光自己的坐标系，每段从起点逆时针到终点，可以跨过±180°）默认为空；`real_robot.launch.py`从`config/real_robot/<robot_id>_lidar.yaml`读出后传入。车的`/tf_static`在启动时逐条打到日志里，用来和本仓库的URDF对照。收到每个输入时打一行`receiving`，5 s内没有里程计、激光或图像时警告。
 
@@ -313,7 +313,7 @@ ros2 launch edgeai_robot_bringup real_robot.launch.py hardware:=fake
 | `lidar`、`lidar_port` | `true`、`/dev/rplidar` | 只用于`hardware:=robp` |
 | `camera`、`camera_depth` | `true`、`false` | RealSense和对齐到彩色的深度图（`hardware:=robp`时传给`robot_drivers.launch.py`）；`camera_depth`也决定检测用不用深度 |
 | `camera_x`、`camera_y`、`camera_z`、`camera_pitch` | 空 | URDF中`camera_link`相对`base_footprint`的位置（m）和上仰角（rad）；空的项取`config/real_robot/<robot_id>_camera.yaml`里实测的值，没有时取组织方的安装值（0.090、0.0175、0.105、0.0） |
-| — | — | 激光雷达：`config/real_robot/<robot_id>_lidar.yaml`（有的话）给出实测的安装位置`lidar_x`、`lidar_y`、`lidar_z`（m，相对`base_footprint`）和`lidar_yaw`（rad），没写的项用URDF里的模型值（0.0125、0.08、0.155、0）；`scan_mask_deg: [[起, 止], ...]`传给`organizer_bridge`。`tools/robot_preflight.py`的`self`检查给出要写的扇区 |
+| — | — | 激光雷达：`config/real_robot/<robot_id>_lidar.yaml`（有的话）给出实测的安装位置`lidar_x`、`lidar_y`、`lidar_z`（m，相对`base_footprint`）和`lidar_yaw`（rad），没写的项用URDF里的模型值（0.0125、0.08、0.155、0）；`scan_mask_deg: [[起, 止], ...]`传给`organizer_bridge`，其他`hardware`下不起作用，启动时打一行提示。`tools/robot_preflight.py`的`self`检查给出要写的扇区 |
 | `detector`、`run_mode` | `false`、`development` | 启动`target_detector`，订阅`camera/color/image_raw`、`camera/color/camera_info`（`image_frame_id:=camera_color_optical_frame`） |
 | `config_dir` | 搜索 | 仓库根目录`config/` |
 | `base_driver_params` | 空 | 标定参数文件；为空时用`config/real_robot/<robot_id>_base_driver.yaml`（存在的话） |

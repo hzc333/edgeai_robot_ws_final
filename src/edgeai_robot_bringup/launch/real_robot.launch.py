@@ -56,7 +56,7 @@ from edgeai_common.config import find_config_dir
 from edgeai_common.frames import validate_robot_id
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
-from launch.actions import OpaqueFunction
+from launch.actions import LogInfo, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, PushRosNamespace
@@ -112,6 +112,14 @@ def lidar_settings(config_dir, robot_id):
                                f'-180..180 degrees, got {sector!r}')
         mask.extend(float(a) for a in sector)
     return mount, mask
+
+
+def unused_mask_note(robot_id, hardware, scan_mask):
+    """Return why scan_mask_deg has no effect with this hardware, or '' when it applies."""
+    if scan_mask and hardware != 'organizer':
+        return (f'{robot_id}: scan_mask_deg in {robot_id}_lidar.yaml is not applied: only '
+                f'organizer_bridge (hardware:=organizer) drops scan beams, not {hardware}')
+    return ''
 
 
 def robot_domain(config_dir, robot_id, explicit=''):
@@ -177,6 +185,9 @@ def _launch_setup(context, *args, **kwargs):
                           name='fake_motor_board', output='screen',
                           parameters=[{'robot_id': robot_id, 'encoders_rate_hz': 50.0}]))
     actions = [GroupAction([PushRosNamespace(robot_id), *nodes])]
+    note = unused_mask_note(robot_id, hardware, scan_mask)
+    if note:
+        actions.append(LogInfo(msg=note))
     if hardware == 'robp':
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(share, 'launch',

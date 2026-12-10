@@ -60,10 +60,9 @@ import yaml
 
 # The organizers' odometry runs at about 20 Hz, a little under it on some robots.
 MIN_RATE_HZ = {'scan': 5.0, 'odom': 15.0, 'image': 10.0}
-# The collision monitor's largest stop polygon (nav2_sim.yaml) and how many points in it
-# make it stop.
-STOP_ZONE = ('collision_monitor', 'ros__parameters', 'StopZone', 'turning', 'points')
-STOP_ZONE_MIN_POINTS = 4
+# The collision monitor's stop zone in nav2_sim.yaml: its largest polygon (turning or
+# standing) and how many points in it make the monitor stop.
+STOP_ZONE = ('collision_monitor', 'ros__parameters', 'StopZone')
 # Image topic, camera_info topic (in the robot namespace) and image frame; {robot} is
 # replaced by the robot ID.
 CAMERAS = {
@@ -130,8 +129,21 @@ def scan_points(scan, pose):
     return points
 
 
+def stop_zone(document):
+    """Return the stop zone's largest polygon and its min_points from nav2_sim.yaml."""
+    zone = document
+    for key in STOP_ZONE:
+        zone = zone[key]
+    return [tuple(p) for p in yaml.safe_load(zone['turning']['points'])], int(zone['min_points'])
+
+
 def sectors(scan, beams, margin_deg=2.0):
-    """Group beam indices into [start, end] sectors in degrees in the scan's own frame."""
+    """
+    Group beam indices into [start, end] sectors in degrees in the scan's own frame.
+
+    Each sector runs counter-clockwise from start to end, as organizer_bridge reads
+    scan_mask_deg, widened by margin_deg on both sides and wrapped into -180..180.
+    """
     if not beams:
         return []
     count = len(scan.ranges)
@@ -146,26 +158,29 @@ def sectors(scan, beams, margin_deg=2.0):
         runs[0][0] = runs.pop()[0]
     step = math.degrees(scan.angle_increment)
 
-    def degrees(i):
-        return (math.degrees(scan.angle_min) + i * step + 180.0) % 360.0 - 180.0
+    def degrees(i, offset):
+        return round((math.degrees(scan.angle_min) + i * step + offset + 180.0) % 360.0 - 180.0)
 
-    low, high = (-margin_deg, margin_deg) if step > 0 else (margin_deg, -margin_deg)
-    return [[round(degrees(a) + low), round(degrees(b) + high)] for a, b in runs]
+    # With decreasing angles a run's last beam is where it starts counter-clockwise.
+    return [[degrees(a, -margin_deg), degrees(b, margin_deg)] if step > 0
+            else [degrees(b, -margin_deg), degrees(a, margin_deg)] for a, b in runs]
 
 
-def check_scan_footprint(report, robot, scan, pose, polygon):
-    points = scan_points(scan, pose)
-    hits = [i for i, x, y in points if inside((x, y), polygon)]
+def check_scan_footprint(report, robot, scan, pose, polygon, min_points):
+    hits, others = [], []
+    for i, x, y in scan_points(scan, pose):
+        if inside((x, y), polygon):
+            hits.append(i)
+        else:
+            others.append((math.hypot(x, y), math.degrees(math.atan2(y, x))))
     if hits:
-        level = 'FAIL' if len(hits) >= STOP_ZONE_MIN_POINTS else 'WARN'
+        level = 'FAIL' if len(hits) >= min_points else 'WARN'
         report.add(level, 'self', f'{len(hits)} returns inside the stop zone, scan angles '
                    f'{sectors(scan, hits)} deg: with nothing near the robot these are the robot '
                    'itself and the collision monitor holds it; write them as scan_mask_deg in '
                    f'config/real_robot/{robot}_lidar.yaml')
     else:
         report.add('PASS', 'self', 'no returns inside the stop zone')
-    others = [(math.hypot(x, y), math.degrees(math.atan2(y, x)))
-              for i, x, y in points if not inside((x, y), polygon)]
     if others:
         distance, bearing = min(others)
         report.add('INFO', 'self', f'nearest return {distance:.2f} m at {bearing:+.0f} deg '
@@ -225,6 +240,7 @@ def main():
                           '</Discovery></Domain></CycloneDDS>')
 
     from ament_index_python.packages import get_package_share_directory
+    from edgeai_exploration.ros_grid import yaw_of
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
     from rclpy.time import Time
@@ -290,7 +306,7 @@ def main():
             p, q = t.transform.translation, t.transform.rotation
             detail = f'{base} -> {child} at ({p.x:.3f}, {p.y:.3f}, {p.z:.3f})'
             if child.endswith('lidar_link'):
-                yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
+                yaw = yaw_of(q)
                 lidar_pose = (p.x, p.y, yaw)
                 detail += f', yaw {math.degrees(yaw):+.0f} deg'
             report.add('PASS', 'tf', detail)
@@ -299,11 +315,9 @@ def main():
     if lidar_pose and received['scan']:
         nav2 = Path(get_package_share_directory('edgeai_robot_navigation'), 'config',
                     'nav2_sim.yaml')
-        polygon = yaml.safe_load(nav2.read_text())
-        for key in STOP_ZONE:
-            polygon = polygon[key]
-        check_scan_footprint(report, robot, received['scan'][-1], lidar_pose,
-                             [tuple(p) for p in yaml.safe_load(polygon)])
+        polygon, min_points = stop_zone(yaml.safe_load(nav2.read_text()))
+        check_scan_footprint(report, robot, received['scan'][-1], lidar_pose, polygon,
+                             min_points)
     try:
         t = tf_buffer.lookup_transform(f'{robot}/odom', base, Time())
         age = node.get_clock().now().nanoseconds * 1e-9 - stamp_s(t.header)

@@ -236,10 +236,12 @@ class OrganizerBridge:
 def main(args=None):
     # rclpy's signal handler would shut down both contexts on Ctrl+C, before the final zero
     # command could go out: Ctrl+C, SIGTERM and SIGHUP (the SSH session it was started from
-    # dropped, which ends every process of that terminal) end the spin here instead.
+    # dropped, which ends every process of that terminal) end the spin here instead. Started
+    # under nohup, SIGHUP stays ignored so the bridge outlives the session as asked.
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    signal.signal(signal.SIGHUP, signal.default_int_handler)
+    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, signal.default_int_handler)
     robot_context = rclpy.Context()
 
     def robot_context_for(domain):
