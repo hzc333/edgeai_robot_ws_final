@@ -65,7 +65,7 @@ class SystemManager(Node):
         for name, value in [('run_id', ''), ('runs_root', 'runs'), ('config_dir', ''),
                             ('run_mode', 'development'), ('robot_ids', ['robot_1']),
                             ('heartbeat_hz', 5.0), ('start_pose_ids', ''),
-                            ('task2b_start_pose_ids', '')]:
+                            ('task2b_start_pose_ids', ''), ('slam_robot_ids', 'robot_1')]:
             self.declare_parameter(name, value)
         # 'robot_2:midterm_robot_2,...': relocalize these robots at a known start pose
         # (a parked robot in the start area) instead of global localization.
@@ -75,6 +75,10 @@ class SystemManager(Node):
         # other robot stays where Task 2A left it (rulebook 4: no repositioning between
         # Task 2A and 2B unless required for safety) and relocalizes from its own estimate.
         self.task2b_start_pose_ids = pose_ids(self.get_parameter('task2b_start_pose_ids').value)
+        # The robots that mapped with SLAM in Task 1 (robot_1; with two explorers robot_2
+        # too): each one's SLAM pose at the freeze seeds its AMCL on the frozen map.
+        self.slam_robots = [r for r in self.get_parameter('slam_robot_ids').value.split(',')
+                            if r]
         self.config = find_config_dir(self.get_parameter('config_dir').value)
         self.contract = load_runtime_contract(self.config)
         self.mode = self.get_parameter('run_mode').value
@@ -108,7 +112,7 @@ class SystemManager(Node):
         self.metadata, self.targets, self.grid = None, None, None
         self.logger_status = None
         self.handover_ready = False
-        self.handover_pose = None
+        self.handover_poses = {}
         self.group = ReentrantCallbackGroup()
         control = qos_from_contract(self.contract, 'control_state')
         snapshot = qos_from_contract(self.contract, 'snapshot')
@@ -397,11 +401,13 @@ class SystemManager(Node):
                 self.wait(self.safe, self.contract['timeouts_s']['phase_ack'],
                           'safe phase acknowledgements missing')
             if destination == 2:
-                # robot_1's SLAM pose, the hint for its AMCL start on the frozen map. Taken
-                # once the robots acknowledged standstill: at the Task 1 time limit robot_1
-                # may be turning towards a viewpoint, and a pose from before it stopped is
-                # off by degrees (far walls then miss the map in the scan match).
-                self.handover_pose = self.robot_states.get('robot_1', (None,))[0]
+                # Each mapping robot's SLAM pose, the hint for its AMCL start on the frozen
+                # map. Taken once the robots acknowledged standstill: at the Task 1 time
+                # limit an explorer may be turning towards a viewpoint, and a pose from
+                # before it stopped is off by degrees (far walls then miss the map in the
+                # scan match).
+                self.handover_poses = {r: self.robot_states.get(r, (None,))[0]
+                                       for r in self.slam_robots}
                 result = self.call(self.freeze_client, Trigger.Request(), 20.0)
                 if not result.success:
                     raise ValueError(result.message)
@@ -462,8 +468,8 @@ class SystemManager(Node):
             elif robot in self.start_pose_ids:
                 request.mode = Relocalize.Request.MODE_KNOWN_START_POSE
                 request.start_pose_id = self.start_pose_ids[robot]
-            if handover and robot == 'robot_1' and self.handover_pose is not None:
-                hint = self.handover_pose
+            if handover and self.handover_poses.get(robot) is not None:
+                hint = self.handover_poses[robot]
             if hint is not None:
                 request.mode = Relocalize.Request.MODE_POSE_HINT
                 request.pose_hint.header.frame_id = 'map'

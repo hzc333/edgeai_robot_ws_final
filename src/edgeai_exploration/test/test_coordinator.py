@@ -14,10 +14,13 @@
 
 """Post-exploration goals: coverage rounds, time reserve and the way home."""
 
+import math
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from edgeai_exploration.coordinator import ExplorationCoordinator
+from edgeai_robot_interfaces.msg import ExplorationStatus
 
 HOME = ('home', 'midterm_robot_1', 0.5, 0.5, None)
 
@@ -26,7 +29,7 @@ def _coordinator(goal, retries=3, cancelling=False):
     parameters = {'return_retries': retries, 'viewpoint_dwell_s': 2.0}
     return SimpleNamespace(
         extra_goal=goal, extra=[], home_retries=0, cancelling=cancelling, goal_handle=object(),
-        dwell_until=None, get_logger=Mock,
+        dwell_until=None, get_logger=Mock, publish_goal=Mock(),
         get_parameter=lambda name: SimpleNamespace(value=parameters[name]))
 
 
@@ -118,3 +121,54 @@ def test_coverage_is_replanned_after_each_batch_while_time_remains():
     coordinator.coverage_views.return_value = []
     ExplorationCoordinator.after_exploration(coordinator)
     assert coordinator.extra == [HOME] and coordinator.coverage_rounds == 3
+
+
+def test_a_partners_goal_and_position_are_avoided_only_while_fresh():
+    now = time.monotonic()
+    node = SimpleNamespace(partner_goals={'robot_2': (1.0, 2.0, now)},
+                           partner_poses={'robot_2': (0.5, 0.5, now - 10.0)},
+                           get_parameter=lambda name: SimpleNamespace(value=1.0))
+    assert ExplorationCoordinator.partner_discs(node) == [(1.0, 2.0, 1.0)]
+    node.partner_goals['robot_2'] = (math.nan, math.nan, now)      # no goal now
+    assert ExplorationCoordinator.partner_discs(node) == []
+
+
+def test_frontiers_near_the_partner_are_left_to_it_unless_nothing_else_remains():
+    searches = []
+
+    def candidates(avoid):
+        searches.append(list(avoid))
+        return [] if (0, 0, 1.0) in avoid else ['near the partner']
+    node = SimpleNamespace(partner_discs=lambda: [(0, 0, 1.0)], candidates=candidates)
+    assert ExplorationCoordinator.frontier_candidates(node, [(5, 5, 0.3)]) == [
+        'near the partner']
+    assert searches == [[(5, 5, 0.3), (0, 0, 1.0)], [(5, 5, 0.3)]]
+    node.candidates = lambda avoid: ['away from the partner']
+    assert ExplorationCoordinator.frontier_candidates(node, []) == ['away from the partner']
+
+
+def test_only_robot_1_ends_task1_and_only_once_its_partner_is_done():
+    requests = []
+
+    def coordinator(robot_id, partner_busy):
+        return SimpleNamespace(
+            robot_id=robot_id, cancel=Mock(), pending=False, goal_handle=None,
+            end_future=None, partners_exploring=lambda: partner_busy,
+            state=SimpleNamespace(run_id='run'), reason='no_frontiers',
+            phase_client=SimpleNamespace(service_is_ready=lambda: True,
+                                         call_async=lambda r: requests.append(r) or Mock()))
+    ExplorationCoordinator.finish(coordinator('robot_2', False))
+    ExplorationCoordinator.finish(coordinator('robot_1', True))
+    assert not requests
+    ExplorationCoordinator.finish(coordinator('robot_1', False))
+    assert [r.requested_phase for r in requests] == [2]
+
+
+def test_a_partner_counts_as_exploring_while_its_fresh_status_says_so():
+    now = time.monotonic()
+    node = SimpleNamespace(partner_states={'robot_2': (ExplorationStatus.STATE_RUNNING, now)})
+    assert ExplorationCoordinator.partners_exploring(node)
+    node.partner_states['robot_2'] = (ExplorationStatus.STATE_COMPLETED, now)
+    assert not ExplorationCoordinator.partners_exploring(node)
+    node.partner_states['robot_2'] = (ExplorationStatus.STATE_RUNNING, now - 10.0)
+    assert not ExplorationCoordinator.partners_exploring(node)      # silent: not waited for

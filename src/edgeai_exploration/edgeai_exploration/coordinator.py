@@ -12,7 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ROS action client driving deterministic single-robot Frontier exploration."""
+"""
+ROS action client driving deterministic Frontier exploration of one robot.
+
+With two explorers each robot has its own coordinator (partner_robot_ids names the
+other): each publishes its goal on /edge/exploration_goal/<robot> and keeps its frontier
+choice away from the partner's goal and position while it can. robot_1's coordinator
+publishes /edge/exploration_status and ends Task 1 once its partners are done; another
+robot's publishes /edge/exploration_status_<robot> and only stops.
+"""
 
 import math
 from pathlib import Path
@@ -25,15 +33,27 @@ from edgeai_robot_interfaces.action import ExecuteNavigationGoal
 from edgeai_robot_interfaces.msg import (CompetitionState, ExplorationStatus, RobotState,
                                          TargetObservation)
 from edgeai_robot_interfaces.srv import SetCompetitionPhase
+from geometry_msgs.msg import PointStamped
 from nav_msgs.msg import OccupancyGrid
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 import yaml
 
 from .coverage import CameraCoverage, plan_views
 from .frontier import ExplorationProgress, FrontierPlanner
-from .ros_grid import from_message
+from .ros_grid import from_message, yaw_of
+
+# Seconds after which a partner's goal, pose or status no longer counts (it may have
+# stopped or lost its link): this robot then explores and ends without it.
+PARTNER_STALE_S = 5.0
+
+
+def status_topic(robot_id):
+    """Return the exploration status topic of a robot's coordinator."""
+    return ('/edge/exploration_status' if robot_id == 'robot_1'
+            else f'/edge/exploration_status_{robot_id}')
 
 
 class ExplorationCoordinator(Node):
@@ -51,7 +71,8 @@ class ExplorationCoordinator(Node):
                             ('camera_coverage', True), ('coverage_fov_deg', 50.0),
                             ('coverage_range_m', 2.0), ('coverage_max_views', 10),
                             ('coverage_min_cells', 3), ('coverage_reserve_s', 90.0),
-                            ('coverage_rounds', 4), ('coverage_spacing_m', 0.15)]:
+                            ('coverage_rounds', 4), ('coverage_spacing_m', 0.15),
+                            ('partner_robot_ids', ''), ('partner_separation_m', 1.0)]:
             self.declare_parameter(name, value)
         # After the frontier search: optionally look at every marker not yet detected from
         # given viewpoints (viewpoints_file, empty by default), then drive back to the start
@@ -61,8 +82,10 @@ class ExplorationCoordinator(Node):
         self.viewpoints = (yaml.safe_load(Path(path).read_text())['markers']
                            if path else {})
         self.robot_id = self.get_parameter('robot_id').value
-        if self.robot_id != 'robot_1':
-            raise ValueError('ADR-0001 permits only robot_1 to explore the authoritative map')
+        self.partners = [r for r in self.get_parameter('partner_robot_ids').value.split(',')
+                         if r and r != self.robot_id]
+        if self.robot_id != 'robot_1' and 'robot_1' not in self.partners:
+            raise ValueError('another robot explores only beside robot_1 (partner_robot_ids)')
         config = find_config_dir(self.get_parameter('config_dir').value)
         self.contract = load_runtime_contract(config)
         self.resolved = resolve_parameters(self.get_parameter('run_mode').value, config)
@@ -102,8 +125,30 @@ class ExplorationCoordinator(Node):
         self.coverage_rounds = 0
         control = qos_from_contract(self.contract, 'control_state')
         self.status_pub = self.create_publisher(
-            ExplorationStatus, '/edge/exploration_status',
+            ExplorationStatus, status_topic(self.robot_id),
             qos_from_contract(self.contract, 'snapshot'))
+        # Two explorers: this robot's goal for its partners, and theirs (latest, received).
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.goal_pub = self.create_publisher(
+            PointStamped, f'/edge/exploration_goal/{self.robot_id}', latched)
+        self.partner_goals, self.partner_poses, self.partner_states = {}, {}, {}
+        for partner in self.partners:
+            self.create_subscription(
+                PointStamped, f'/edge/exploration_goal/{partner}',
+                lambda m, r=partner: self.partner_goals.__setitem__(
+                    r, (m.point.x, m.point.y, time.monotonic())), latched)
+            self.create_subscription(
+                RobotState, f'/{partner}/state',
+                lambda m, r=partner: self.partner_poses.__setitem__(
+                    r, (m.pose.pose.position.x, m.pose.pose.position.y, time.monotonic())),
+                qos_from_contract(self.contract, 'robot_state'))
+            if self.robot_id == 'robot_1':
+                self.create_subscription(
+                    ExplorationStatus, status_topic(partner),
+                    lambda m, r=partner: self.partner_states.__setitem__(
+                        r, (m.state, time.monotonic())),
+                    qos_from_contract(self.contract, 'snapshot'))
         self.create_subscription(CompetitionState, '/competition/state', self.on_state, control)
         self.create_subscription(RobotState, f'/{self.robot_id}/state', self.on_robot,
                                  qos_from_contract(self.contract, 'robot_state'))
@@ -185,9 +230,36 @@ class ExplorationCoordinator(Node):
         message.reason.detail = detail
         self.status_pub.publish(message)
 
+    def partner_discs(self):
+        """Return (x, y, radius) around each partner's fresh goal and position."""
+        now, radius = time.monotonic(), self.get_parameter('partner_separation_m').value
+        return [(x, y, radius) for x, y, received in (
+            *self.partner_goals.values(), *self.partner_poses.values())
+            if math.isfinite(x) and math.isfinite(y) and now - received <= PARTNER_STALE_S]
+
+    def partners_exploring(self):
+        """Return True while a partner's coordinator reports a running search."""
+        now = time.monotonic()
+        return any(state in (ExplorationStatus.STATE_RUNNING, ExplorationStatus.STATE_PAUSED)
+                   and now - received <= PARTNER_STALE_S
+                   for state, received in self.partner_states.values())
+
+    def candidates(self, avoid):
+        xy = self.robot.pose.pose.position
+        return (self.planner.candidates(self.grid, (xy.x, xy.y), avoid)
+                or self.fallback.candidates(self.grid, (xy.x, xy.y), avoid))
+
+    def frontier_candidates(self, avoid):
+        """Return candidates away from the partners, else any: a partner is no reason to stop."""
+        partner = self.partner_discs()
+        return (partner and self.candidates(avoid + partner)) or self.candidates(avoid)
+
     def finish(self):
         self.cancel()
         if self.pending or self.goal_handle is not None:
+            return
+        # Only robot_1's coordinator ends Task 1, once its partners have stopped too.
+        if self.robot_id != 'robot_1' or self.partners_exploring():
             return
         if self.end_future is not None:
             if not self.end_future.done():
@@ -238,10 +310,7 @@ class ExplorationCoordinator(Node):
         if self.pending or self.goal_handle:
             self.publish(1, 'navigating')
             return
-        xy = self.robot.pose.pose.position
-        avoid = self.progress.blacklist() + self.visited
-        candidates = (self.planner.candidates(self.grid, (xy.x, xy.y), avoid)
-                      or self.fallback.candidates(self.grid, (xy.x, xy.y), avoid))
+        candidates = self.frontier_candidates(self.progress.blacklist() + self.visited)
         self.count = len(candidates)
         self.reason = self.progress.update(elapsed, self.grid.metrics()['known_area_m2'],
                                            self.count)
@@ -271,7 +340,17 @@ class ExplorationCoordinator(Node):
         goal.xy_tolerance_m, goal.yaw_tolerance_rad = 0.10, 0.0
         goal.timeout.sec = int(self.get_parameter('goal_timeout_s').value)
         self.pending = True
+        self.publish_goal(x, y)
         self.action.send_goal_async(goal).add_done_callback(self.accepted)
+
+    def publish_goal(self, x=math.nan, y=math.nan):
+        """Tell the partners where this robot is heading (NaN: nowhere)."""
+        if self.partners:
+            message = PointStamped()
+            message.header.stamp = self.get_clock().now().to_msg()
+            message.header.frame_id = 'map'
+            message.point.x, message.point.y = float(x), float(y)
+            self.goal_pub.publish(message)
 
     def after_exploration(self):
         """Visit viewpoints of undetected markers, then return home; True while busy."""
@@ -348,9 +427,7 @@ class ExplorationCoordinator(Node):
                 or time.monotonic() - self.robot_received > stale):
             return
         p = self.robot.pose.pose
-        q = p.orientation
-        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
-        self.coverage.observe(self.grid, p.position.x, p.position.y, yaw)
+        self.coverage.observe(self.grid, p.position.x, p.position.y, yaw_of(p.orientation))
 
     def coverage_views(self):
         """Viewpoints for the surfaces the camera has not seen yet, nearest first."""
@@ -376,6 +453,7 @@ class ExplorationCoordinator(Node):
         try:
             handle = future.result()
             if not handle.accepted:
+                self.publish_goal()
                 if self.extra_goal is None:
                     self.progress.failed(self.current.x, self.current.y)
                 return
@@ -388,6 +466,7 @@ class ExplorationCoordinator(Node):
             self.progress.failed(self.current.x, self.current.y)
 
     def completed(self, future):
+        self.publish_goal()
         if self.extra_goal is not None:
             try:
                 success = future.result().result.success

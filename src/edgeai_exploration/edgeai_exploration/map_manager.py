@@ -18,6 +18,8 @@ Internal metadata uses std_msgs/String JSON, not a replacement public interface.
 SLAM's map topic is remapped; its TF is stopped before frozen metadata is emitted.
 SLAM runs as a subprocess here, or with slam_runner:=/robot_1/slam_runner on the
 mapping robot's computer (slam_runner.py, ADR-0004), started and stopped over services.
+With two explorers (extra_slam_robots) robot_2 maps with its own SLAM, in the same map
+frame from its start pose: its map fills in what robot_1's has not seen (merge_grids).
 """
 
 from dataclasses import asdict, replace
@@ -50,7 +52,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from .frontier import Grid
 from .ros_grid import from_message, to_message, yaw_of
-from .slam_runner import SlamProcess
+from .slam_runner import slam_map_topic, SlamProcess
 
 # A remote SLAM runner reports every second; status older than this plus the contract's
 # link_loss_grace_s counts as not running.
@@ -143,6 +145,137 @@ def complete_max_edges(grid, hits, lattice, min_hits):
     return replace(grid, width=width, height=height, data=tuple(data))
 
 
+def merge_grids(base, extra):
+    """
+    Return base with extra's knowledge where base is unknown, on base's cells.
+
+    Two explorers map with their own SLAM, both in the map frame from their start poses:
+    robot_1's map stays as it is and robot_2's fills in what robot_1 has not seen. The
+    grids share resolution and orientation (SLAM Toolbox's are axis-aligned); the result
+    covers both. Each output cell takes the extra cell under its centre.
+    """
+    if extra.resolution != base.resolution or extra.origin_yaw != base.origin_yaw:
+        raise ValueError('merged maps need the same resolution and orientation')
+    r = base.resolution
+    c, s = math.cos(base.origin_yaw), math.sin(base.origin_yaw)
+    ox, oy = extra.origin_x - base.origin_x, extra.origin_y - base.origin_y
+    # Extra's origin in base cells; rounded so that 0.2 / 0.1 is 2, not 2.0000000000000004.
+    dx, dy = round((c * ox + s * oy) / r, 6), round((-s * ox + c * oy) / r, 6)
+    x0, y0 = min(0, math.floor(dx)), min(0, math.floor(dy))
+    width = max(base.width, math.ceil(dx + extra.width)) - x0
+    height = max(base.height, math.ceil(dy + extra.height)) - y0
+
+    def cells(count, offset, size):
+        """For each output column (row): the source column (row) under it, or None."""
+        return [n if 0 <= n < size else None
+                for n in (math.floor(k + offset) for k in range(count))]
+
+    base_i, base_j = cells(width, x0, base.width), cells(height, y0, base.height)
+    extra_i = cells(width, x0 + 0.5 - dx, extra.width)
+    extra_j = cells(height, y0 + 0.5 - dy, extra.height)
+    data = []
+    for bj, ej in zip(base_j, extra_j):
+        for bi, ei in zip(base_i, extra_i):
+            value = -1 if bj is None or bi is None else base.data[bj * base.width + bi]
+            if value == -1 and ej is not None and ei is not None:
+                value = extra.data[ej * extra.width + ei]
+            data.append(value)
+    return Grid(width, height, r, base.origin_x + r * (c * x0 - s * y0),
+                base.origin_y + r * (s * x0 + c * y0), base.origin_yaw, tuple(data))
+
+
+class SlamSource:
+    """
+    Another mapping robot's SLAM (two explorers): a local process or its slam_runner.
+
+    The primary (robot_1) SLAM stays in MapManager itself; this mirrors it for the others.
+    """
+
+    def __init__(self, manager, robot_id, odom_frame, remote):
+        self.manager, self.robot_id = manager, robot_id
+        self.grid = None
+        self.status = None                  # (running, monotonic time received)
+        self.pending = False
+        self.process = None if remote else SlamProcess(
+            manager.get_parameter('slam_params').value, odom_frame,
+            manager.get_parameter('use_sim_time').value,
+            manager.directory / f'system/slam_{robot_id}.log', robot_id)
+        if remote:
+            runner = f'/{robot_id}/slam_runner'
+            group = ReentrantCallbackGroup()
+            self.start_client = manager.create_client(Trigger, runner + '/start',
+                                                      callback_group=group)
+            self.stop_client = manager.create_client(Trigger, runner + '/stop',
+                                                     callback_group=group)
+            manager.create_subscription(
+                String, runner + '/status', self.on_status,
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                           durability=DurabilityPolicy.TRANSIENT_LOCAL),
+                callback_group=group)
+        manager.create_subscription(OccupancyGrid, slam_map_topic(robot_id), self.on_map,
+                                    qos_from_contract(manager.contract, 'snapshot'))
+
+    def on_status(self, message):
+        self.status = (json.loads(message.data).get('running', False), time.monotonic())
+
+    def on_map(self, message):
+        manager = self.manager
+        if manager.frozen:
+            return
+        try:
+            grid = from_message(message)
+            if manager.get_parameter('center_slam_cells').value:
+                grid = center_karto_cells(grid)
+        except ValueError as error:
+            manager.get_logger().error(f'{self.robot_id}: {error}')
+            return
+        self.grid = grid
+        manager.merge()
+
+    def running(self):
+        if self.process is not None:
+            return self.process.running()
+        limit = (REMOTE_STATUS_STALE_S
+                 + self.manager.contract['timeouts_s'].get('link_loss_grace_s', 0.0))
+        return bool(self.status and self.status[0]
+                    and time.monotonic() - self.status[1] <= limit)
+
+    def start(self):
+        logger = self.manager.get_logger()
+        if self.process is not None:
+            try:
+                self.process.start()
+            except (OSError, subprocess.SubprocessError) as error:
+                logger.error(f'cannot start {self.robot_id} SLAM: {error}',
+                             throttle_duration_sec=5)
+        elif not self.pending and self.start_client.service_is_ready():
+            self.pending = True
+            self.start_client.call_async(Trigger.Request()).add_done_callback(self.started)
+
+    def started(self, future):
+        self.pending = False
+        result = future.result()
+        if result is None or not result.success:
+            self.manager.get_logger().error(
+                f'remote {self.robot_id} SLAM did not start: '
+                + (result.message if result else 'no response'))
+
+    def stop(self):
+        """Stop this SLAM; raise OSError when a remote one cannot confirm."""
+        if self.process is not None:
+            self.process.stop()
+            return
+        if not self.stop_client.wait_for_service(timeout_sec=2.0):
+            raise OSError(f'{self.robot_id} SLAM runner unavailable; it may still publish '
+                          'map -> odom')
+        done = threading.Event()
+        future = self.stop_client.call_async(Trigger.Request())
+        future.add_done_callback(lambda _: done.set())
+        if not done.wait(REMOTE_STOP_TIMEOUT_S) or not future.result().success:
+            raise OSError(f'remote {self.robot_id} SLAM did not confirm the stop')
+        self.status = (False, time.monotonic())
+
+
 class MapManager(Node):
     def __init__(self, **kwargs):
         super().__init__('map_manager', namespace='/edge', **kwargs)
@@ -154,11 +287,14 @@ class MapManager(Node):
         # edge_scan_topic: the mapping robot's scan; its end points put back the map edge
         # SLAM Toolbox can drop (complete_max_edges). Empty disables edge completion.
         # center_slam_cells: undo SLAM Toolbox's half-cell map offset (center_karto_cells).
+        # extra_slam_robots: 'robot_2:robot_2/arena_odom' for a second explorer with its own
+        # SLAM (robot:odom_frame pairs); with slam_runner set it runs on that robot too.
         for name, value in [('run_directory', ''), ('config_dir', ''), ('slam_params', ''),
                             ('start_slam', True), ('odom_frame', 'robot_1/odom'),
                             ('clear_robot_ids', ''), ('clear_robot_radius_m', 0.25),
                             ('edge_scan_topic', ''), ('edge_min_hits', 3),
-                            ('center_slam_cells', False), ('slam_runner', '')]:
+                            ('center_slam_cells', False), ('slam_runner', ''),
+                            ('extra_slam_robots', '')]:
             self.declare_parameter(name, value)
         self.directory = Path(self.get_parameter('run_directory').value).resolve()
         if not (self.directory / 'system/identity.json').is_file():
@@ -170,6 +306,7 @@ class MapManager(Node):
         self.contract = load_runtime_contract(self.config)
         self.state = None
         self.grid = None
+        self.primary_grid = None            # robot_1's corrected SLAM map, before merging
         self.map_received = None
         self.slam = SlamProcess(self.get_parameter('slam_params').value,
                                 self.get_parameter('odom_frame').value,
@@ -203,11 +340,11 @@ class MapManager(Node):
         self.create_subscription(CompetitionState, '/competition/state', self.on_state,
                                  qos_from_contract(self.contract, 'control_state'))
         self.robot_xy = {}
+        self.robot_start_xy = {}            # first localized position of each of them
         for robot in filter(None, self.get_parameter('clear_robot_ids').value.split(',')):
             self.create_subscription(
                 RobotState, f'/{robot}/state',
-                lambda m, r=robot: self.robot_xy.__setitem__(
-                    r, (m.pose.pose.position.x, m.pose.pose.position.y)),
+                lambda m, r=robot: self.on_robot_state(r, m),
                 qos_from_contract(self.contract, 'robot_state'))
         self.edge_hits = {}
         if self.get_parameter('edge_scan_topic').value:
@@ -228,6 +365,10 @@ class MapManager(Node):
                 QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                            durability=DurabilityPolicy.TRANSIENT_LOCAL),
                 callback_group=group)
+        self.extra_slams = [
+            SlamSource(self, robot, frame, bool(self.runner)) for robot, frame in (
+                pair.split(':', 1) for pair in
+                filter(None, self.get_parameter('extra_slam_robots').value.split(',')))]
         self.create_service(Trigger, '/edge/map_manager/freeze', self.freeze)
         self.create_service(Trigger, '/edge/map_manager/replace', self.replace)
         # system_manager checks this heartbeat against the wall clock (3 s): a sim-time
@@ -266,6 +407,8 @@ class MapManager(Node):
         elif not self.start_pending and self.start_client.service_is_ready():
             self.start_pending = True
             self.start_client.call_async(Trigger.Request()).add_done_callback(self.on_started)
+        for source in self.extra_slams:
+            source.start()
 
     def on_started(self, future):
         self.start_pending = False
@@ -274,10 +417,19 @@ class MapManager(Node):
             self.get_logger().error('remote SLAM did not start: '
                                     + (result.message if result else 'no response'))
 
+    def on_robot_state(self, robot, message):
+        xy = (message.pose.pose.position.x, message.pose.pose.position.y)
+        self.robot_xy[robot] = xy
+        if message.localized:
+            self.robot_start_xy.setdefault(robot, xy)
+
     def on_remote_status(self, message):
         self.remote_status = (json.loads(message.data).get('running', False), time.monotonic())
 
     def slam_running(self):
+        """Return True while every mapping robot's SLAM runs."""
+        if not all(source.running() for source in self.extra_slams):
+            return False
         if not self.runner:
             return self.slam.running()
         limit = REMOTE_STATUS_STALE_S + self.contract['timeouts_s'].get('link_loss_grace_s', 0.0)
@@ -305,12 +457,13 @@ class MapManager(Node):
         if self.frozen:
             return
         try:
-            self.grid = from_message(message)
+            grid = from_message(message)
             if self.get_parameter('center_slam_cells').value:
-                self.grid = center_karto_cells(self.grid)
+                grid = center_karto_cells(grid)
             if self.edge_hits:
-                self.grid = complete_max_edges(self.grid, self.edge_hits, EDGE_LATTICE_M,
-                                               self.get_parameter('edge_min_hits').value)
+                grid = complete_max_edges(grid, self.edge_hits, EDGE_LATTICE_M,
+                                          self.get_parameter('edge_min_hits').value)
+            self.primary_grid = grid
             self.map_received = time.monotonic()
         except ValueError as error:
             self.get_logger().error(str(error))
@@ -319,10 +472,40 @@ class MapManager(Node):
         if self.revision == 0:
             self.revision = 1
             self.persist()
+        self.merge()
+
+    def merge(self):
+        """
+        Publish robot_1's map with the other explorers' maps merged in.
+
+        Each explorer's LiDAR draws the other one (its LiDAR post) into its map, most
+        where it stood the longest, at its start, and an explorer's own cells are unknown
+        in its own map: robot_2's view of robot_1 fills them in, and either robot would
+        plan from inside a wall. Every explorer's start and current position are cleared
+        from the live map; the robots themselves reach Nav2 as peer footprints.
+        """
+        if self.frozen or self.primary_grid is None:
+            return
+        grid = self.primary_grid
+        for source in self.extra_slams:
+            if source.grid is not None:
+                try:
+                    grid = merge_grids(grid, source.grid)
+                except ValueError as error:
+                    self.get_logger().error(f'{source.robot_id} map not merged: {error}',
+                                            throttle_duration_sec=5)
+        explorers = ['robot_1'] + [s.robot_id for s in self.extra_slams] if self.extra_slams else []
+        spots = [xy for robot in explorers
+                 for xy in (self.robot_start_xy.get(robot), self.robot_xy.get(robot)) if xy]
+        if spots:
+            grid = clear_discs(grid, spots, self.get_parameter('clear_robot_radius_m').value)
+        self.grid = grid
         self.publish()
 
     def stop_slam(self):
         """Stop SLAM and its map -> odom; raise OSError when a remote SLAM cannot confirm."""
+        for source in self.extra_slams:
+            source.stop()
         if not self.runner:
             self.slam.stop()
             return
@@ -414,8 +597,14 @@ class MapManager(Node):
             self.frozen_published = self.frozen
 
     def destroy_node(self):
-        if not self.runner:
-            self.slam.stop()         # a remote runner stops SLAM when it shuts down itself
+        if not self.runner:          # a remote runner stops SLAM when it shuts down itself
+            # Interrupt every SLAM before waiting for any: launch ends this node a few
+            # seconds after asking, and a SLAM not yet told would outlive the run.
+            local = [self.slam] + [source.process for source in self.extra_slams]
+            for process in local:
+                process.interrupt()
+            for process in local:
+                process.stop()
         self.lease.close()
         return super().destroy_node()
 

@@ -110,6 +110,7 @@ scan_mask_deg: [[176, -176]]   # 度，激光自己的坐标系，每段从起�
 - robot_1：SLAM（`slam_runner`，由边缘节点的 `map_manager` 启停）、地图坐标系 `robot_1/arena_odom`。
 - 探索的两台（robot_1、robot_2）：目标检测（RealSense 话题）和检测记录，记录写在机器人本机的 `runs/<run_id>/detections`。
 - `parked_robots:=robot_3,robot_4` 时，这两台在起点停着等 Task 2A。
+- `explorers:=2`（边缘节点和每台车的命令都加）时 robot_2 也探索：它的车上也跑 `slam_runner`，地图坐标系 `robot_2/arena_odom`（起点 `midterm_robot_2`），不再停车。
 
 先生成一个 `run_id`，在每台机器上都用它：
 

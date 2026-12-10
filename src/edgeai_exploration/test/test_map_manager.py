@@ -25,7 +25,8 @@ from edgeai_common.config import load_runtime_contract
 from edgeai_common.qos import qos_from_contract
 from edgeai_exploration.frontier import Grid
 from edgeai_exploration.map_manager import (
-    add_scan_hits, center_karto_cells, clear_discs, complete_max_edges, MapManager)
+    add_scan_hits, center_karto_cells, clear_discs, complete_max_edges, MapManager,
+    merge_grids, SlamSource)
 from edgeai_robot_interfaces.msg import CompetitionState
 from nav_msgs.msg import OccupancyGrid
 import pytest
@@ -262,7 +263,7 @@ def test_freeze_fails_when_the_remote_slam_cannot_be_stopped(tmp_path):
     node = SimpleNamespace(
         state=SimpleNamespace(phase=CompetitionState.PHASE_HANDOVER), grid=object(),
         frozen=False, revision=1, persist=Mock(), publish=Mock(), metadata=lambda: {},
-        robot_xy={}, runner='/robot_1/slam_runner',
+        robot_xy={}, runner='/robot_1/slam_runner', extra_slams=[],
         stop_client=SimpleNamespace(wait_for_service=lambda timeout_sec: False))
     node.stop_slam = lambda: MapManager.stop_slam(node)
     response = MapManager.freeze(node, Trigger.Request(), Trigger.Response())
@@ -271,9 +272,122 @@ def test_freeze_fails_when_the_remote_slam_cannot_be_stopped(tmp_path):
 
 
 def test_remote_slam_status_survives_a_short_link_loss():
-    node = SimpleNamespace(runner='/robot_1/slam_runner',
+    node = SimpleNamespace(runner='/robot_1/slam_runner', extra_slams=[],
                            contract={'timeouts_s': {'link_loss_grace_s': 10.0}})
     node.remote_status = (True, time.monotonic() - 8.0)
     assert MapManager.slam_running(node)
     node.remote_status = (True, time.monotonic() - 14.0)
     assert not MapManager.slam_running(node)
+
+
+def test_merge_keeps_robot_1_and_fills_its_unknown_cells_from_robot_2():
+    base = Grid(3, 2, 0.1, 0.0, 0.0, 0.0, (0, 100, -1,
+                                           -1, 0, -1))
+    # Two cells to the right: overlaps base columns 2, adds two columns past it.
+    extra = Grid(3, 2, 0.1, 0.2, 0.0, 0.0, (100, 0, 0,
+                                            0, -1, 100))
+    merged = merge_grids(base, extra)
+    assert (merged.width, merged.height) == (5, 2)
+    assert (merged.origin_x, merged.origin_y) == pytest.approx((0.0, 0.0))
+    assert list(merged.data) == [0, 100, 100, 0, 0,
+                                 -1, 0, 0, -1, 100]
+
+
+def test_merge_grows_towards_a_map_below_and_left_of_robot_1s():
+    base = Grid(2, 1, 0.1, 0.0, 0.0, 0.0, (0, 0))
+    extra = Grid(1, 1, 0.1, -0.1, -0.1, 0.0, (100,))
+    merged = merge_grids(base, extra)
+    assert (merged.width, merged.height) == (3, 2)
+    assert (merged.origin_x, merged.origin_y) == pytest.approx((-0.1, -0.1))
+    assert list(merged.data) == [100, -1, -1,
+                                 -1, 0, 0]
+
+
+def test_merge_refuses_maps_of_another_resolution():
+    with pytest.raises(ValueError):
+        merge_grids(Grid(1, 1, 0.1, 0.0, 0.0, 0.0, (0,)),
+                    Grid(1, 1, 0.05, 0.0, 0.0, 0.0, (0,)))
+
+
+def test_the_merged_map_is_published_until_the_freeze():
+    published = []
+    node = SimpleNamespace(
+        frozen=False, grid=None, primary_grid=Grid(1, 1, 0.1, 0.0, 0.0, 0.0, (0,)),
+        extra_slams=[SimpleNamespace(robot_id='robot_2',
+                                     grid=Grid(1, 1, 0.1, 0.1, 0.0, 0.0, (100,)))],
+        robot_xy={}, robot_start_xy={}, get_logger=Mock,
+        get_parameter=lambda name: SimpleNamespace(value=0.05))
+    node.publish = lambda: published.append(node.grid)
+    MapManager.merge(node)
+    assert [list(g.data) for g in published] == [[0, 100]]
+    node.frozen = True
+    MapManager.merge(node)
+    assert len(published) == 1
+
+
+def test_slam_runs_only_while_every_explorer_maps_and_all_are_stopped():
+    extra = SimpleNamespace(running=lambda: False, stop=Mock())
+    node = SimpleNamespace(runner='', slam=SimpleNamespace(running=lambda: True, stop=Mock()),
+                           extra_slams=[extra])
+    assert not MapManager.slam_running(node)
+    extra.running = lambda: True
+    assert MapManager.slam_running(node)
+    MapManager.stop_slam(node)
+    extra.stop.assert_called_once()
+    node.slam.stop.assert_called_once()
+
+
+def test_a_remote_explorer_slam_status_survives_a_short_link_loss():
+    source = SimpleNamespace(process=None,
+                             manager=SimpleNamespace(
+                                 contract={'timeouts_s': {'link_loss_grace_s': 10.0}}))
+    source.status = (True, time.monotonic() - 8.0)
+    assert SlamSource.running(source)
+    source.status = (True, time.monotonic() - 14.0)
+    assert not SlamSource.running(source)
+
+
+def test_both_explorers_are_cleared_from_the_live_map_where_they_started_and_stand():
+    # robot_2's LiDAR post where it started (0.25, 0.05) and stands (0.45, 0.05), and
+    # robot_1's, seen by robot_2 at robot_1's start (0.05, 0.05), unknown in its own map.
+    published = []
+    node = SimpleNamespace(
+        frozen=False, grid=None,
+        primary_grid=Grid(7, 1, 0.1, 0.0, 0.0, 0.0, (-1, 0, 100, 0, 100, 100, 0)),
+        extra_slams=[SimpleNamespace(robot_id='robot_2',
+                                     grid=Grid(1, 1, 0.1, 0.0, 0.0, 0.0, (100,)))],
+        robot_xy={'robot_1': (0.65, 0.05), 'robot_2': (0.45, 0.05)},
+        robot_start_xy={'robot_1': (0.05, 0.05), 'robot_2': (0.25, 0.05)},
+        get_logger=Mock, get_parameter=lambda name: SimpleNamespace(value=0.05))
+    node.publish = lambda: published.append(node.grid)
+    MapManager.merge(node)
+    assert list(published[-1].data) == [0, 0, 0, 0, 0, 100, 0]
+
+
+def test_a_robot_state_sets_its_position_and_its_first_localized_one():
+    node = SimpleNamespace(robot_xy={}, robot_start_xy={})
+
+    def state(x, localized):
+        return SimpleNamespace(localized=localized, pose=SimpleNamespace(
+            pose=SimpleNamespace(position=SimpleNamespace(x=x, y=0.0))))
+    MapManager.on_robot_state(node, 'robot_2', state(9.0, False))
+    MapManager.on_robot_state(node, 'robot_2', state(1.2, True))
+    MapManager.on_robot_state(node, 'robot_2', state(2.0, True))
+    assert node.robot_xy == {'robot_2': (2.0, 0.0)}
+    assert node.robot_start_xy == {'robot_2': (1.2, 0.0)}
+
+
+def test_shutdown_interrupts_every_local_slam_before_waiting_for_any():
+    calls = []
+
+    def process(name):
+        return SimpleNamespace(interrupt=lambda: calls.append(('interrupt', name)),
+                               stop=lambda: calls.append(('stop', name)))
+    node = SimpleNamespace(runner='', slam=process('robot_1'), lease=Mock(),
+                           extra_slams=[SimpleNamespace(process=process('robot_2'))])
+    try:
+        MapManager.destroy_node(node)
+    except (AttributeError, TypeError):
+        pass                    # Node.destroy_node of the mock; the SLAM part ran first
+    assert calls[:4] == [('interrupt', 'robot_1'), ('interrupt', 'robot_2'),
+                         ('stop', 'robot_1'), ('stop', 'robot_2')]

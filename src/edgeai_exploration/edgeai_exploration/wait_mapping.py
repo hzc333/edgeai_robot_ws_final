@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gate Nav2 activation on an actual map and a connected TF tree."""
+"""
+Gate Nav2 activation on an actual map and a connected TF tree.
+
+tf_robots: the robots whose map -> base_footprint must exist (robot_1, the mapping robot,
+by default; with two explorers each one's own SLAM).
+"""
 
 import time
 
@@ -32,6 +37,8 @@ def main(args=None):
     node = Node('wait_mapping', namespace='/edge')
     node.declare_parameter('timeout_s', 90.0)
     node.declare_parameter('require_tf', True)
+    node.declare_parameter('tf_robots', 'robot_1')
+    robots = [r for r in node.get_parameter('tf_robots').value.split(',') if r]
     buffer = Buffer(node=node)
     listener = TransformListener(buffer, node)
     received = []
@@ -50,7 +57,8 @@ def main(args=None):
     try:
         while rclpy.ok() and time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=0.1)
-            tf_ready = buffer.can_transform('map', 'robot_1/base_footprint', Time())
+            tf_ready = all(buffer.can_transform('map', f'{r}/base_footprint', Time())
+                           for r in robots)
             if received and (tf_ready or not node.get_parameter('require_tf').value):
                 ready = True
                 break

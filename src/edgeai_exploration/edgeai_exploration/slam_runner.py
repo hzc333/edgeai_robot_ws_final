@@ -24,7 +24,8 @@ navigation (ADR-0004). This node runs on the robot and owns the SLAM process:
   ~/status  std_msgs/String   {"running": bool}, every second (wall clock) and on change
 
 map_manager (slam_runner:=/robot_1/slam_runner) keeps the map authority on the edge and
-receives the map on /edge/slam_map as before.
+receives the map on /edge/slam_map as before. With two explorers robot_2 runs one too
+(robot_id:=robot_2, its map on /edge/slam_map_robot_2).
 """
 
 import json
@@ -42,12 +43,19 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
+def slam_map_topic(robot_id):
+    """Return the topic a robot's SLAM publishes its map on (map_manager subscribes)."""
+    return '/edge/slam_map' if robot_id == 'robot_1' else f'/edge/slam_map_{robot_id}'
+
+
 class SlamProcess:
     """SLAM Toolbox (slam.launch.py) in its own process group."""
 
-    def __init__(self, slam_params, odom_frame, use_sim_time, log_path=None):
+    def __init__(self, slam_params, odom_frame, use_sim_time, log_path=None,
+                 robot_id='robot_1'):
         self.slam_params, self.odom_frame = slam_params, odom_frame
         self.use_sim_time, self.log_path = use_sim_time, log_path
+        self.robot_id = robot_id
         self.process = None
         self.log = None
 
@@ -64,9 +72,14 @@ class SlamProcess:
         self.process = subprocess.Popen(
             ['ros2', 'launch', 'edgeai_exploration', 'slam.launch.py',
              'slam_params_file:=' + self.slam_params, 'odom_frame:=' + self.odom_frame,
-             'use_sim_time:=' + str(self.use_sim_time).lower()],
+             'use_sim_time:=' + str(self.use_sim_time).lower(), 'robot_id:=' + self.robot_id],
             stdout=self.log, stderr=subprocess.STDOUT if self.log else None,
             start_new_session=True)
+
+    def interrupt(self):
+        """Ask SLAM to end (SIGINT to its process group) without waiting for it."""
+        if self.running():
+            os.killpg(self.process.pid, signal.SIGINT)
 
     def stop(self):
         if self.process is None:
@@ -90,12 +103,13 @@ class SlamRunner(Node):
     def __init__(self, **kwargs):
         super().__init__('slam_runner', **kwargs)
         for name, value in [('slam_params', ''), ('odom_frame', 'robot_1/odom'),
-                            ('log_file', '')]:
+                            ('log_file', ''), ('robot_id', 'robot_1')]:
             self.declare_parameter(name, value)
         self.slam = SlamProcess(self.get_parameter('slam_params').value,
                                 self.get_parameter('odom_frame').value,
                                 self.get_parameter('use_sim_time').value,
-                                self.get_parameter('log_file').value or None)
+                                self.get_parameter('log_file').value or None,
+                                self.get_parameter('robot_id').value)
         self.status_pub = self.create_publisher(
             String, '~/status', QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                                            durability=DurabilityPolicy.TRANSIENT_LOCAL))

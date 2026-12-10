@@ -19,6 +19,10 @@ With simulation:=false the system runs on real machines: side:=edge on the edge 
 side:=robots robot:=robot_N on each robot, all with the same run_id. A robot's side is
 its hardware (real_robot.launch.py), its stack with the real-robot Nav2 profile and, for
 the Task 1 robots, target detection; robot_1 also runs SLAM (slam_runner).
+
+explorers:=2 (scenario:=midterm rescue:=frozen) lets robot_2 explore too, with its own
+SLAM in the arena frame from midterm_robot_2: map_manager merges its map into robot_1's,
+each robot has an exploration coordinator, and both hand SLAM over to AMCL at the freeze.
 """
 
 import json
@@ -102,6 +106,11 @@ def setup(context):
         raise ValueError("rescue must be 'midterm', 'frozen' or 'false'")
     if not set(parked) <= {'robot_3', 'robot_4'} or len(set(parked)) != len(parked):
         raise ValueError('parked_robots must be robot_3 and/or robot_4, without duplicates')
+    if value('explorers') not in ('1', '2'):
+        raise ValueError('explorers must be 1 or 2')
+    explorers = ['robot_1', 'robot_2'][:int(value('explorers'))]
+    if len(explorers) == 2 and not (midterm and rescue == 'frozen'):
+        raise ValueError('explorers:=2 needs scenario:=midterm rescue:=frozen')
     task1_robots = ['robot_1', 'robot_2']
     if midterm:
         robots = task1_robots + parked
@@ -130,8 +139,8 @@ def setup(context):
     manager = {'run_id': run_id, 'runs_root': str(runs), 'robot_ids': robots,
                'task2b_start_pose_ids': value('task2b_start_pose_ids')}
     # SLAM Toolbox maps lie half a cell off and can drop their far edge; map_manager
-    # corrects both (center_karto_cells, complete_max_edges with robot_1's scans; robot_1
-    # is the only mapping robot, ADR-0001).
+    # corrects both (center_karto_cells, complete_max_edges with robot_1's scans). robot_1
+    # maps alone (ADR-0001) unless explorers:=2 adds robot_2's own SLAM.
     mapping = {'use_sim_time': sim, 'config_dir': str(config),
                'run_directory': str(runs / run_id),
                'slam_params': str(exploration / 'config/slam.yaml'),
@@ -144,9 +153,18 @@ def setup(context):
         mapping['slam_runner'] = '/robot_1/slam_runner'
     if midterm:
         manager['start_pose_ids'] = ','.join(
-            ['robot_2:midterm_robot_2'] + [f'{r}:start_{r}' for r in parked])
+            (['robot_2:midterm_robot_2'] if 'robot_2' not in explorers else [])
+            + [f'{r}:start_{r}' for r in parked])
+        manager['slam_robot_ids'] = ','.join(explorers)
         mapping['odom_frame'] = 'robot_1/arena_odom'
-        mapping['clear_robot_ids'] = ','.join(['robot_2'] + parked)
+        # Two explorers are both cleared from the live map (map_manager.merge), the
+        # others only at the freeze.
+        mapping['clear_robot_ids'] = ','.join(
+            (['robot_1'] if len(explorers) == 2 else []) + ['robot_2'] + parked)
+        if 'robot_2' in explorers:
+            mapping['extra_slam_robots'] = 'robot_2:robot_2/arena_odom'
+            explorer['partner_robot_ids'] = 'robot_2'
+
         # The final rules end exploration where robot_1 stands. It still drives back for
         # the midterm Part 2 (both robots start in the start area).
         if rescue == 'midterm':
@@ -162,6 +180,10 @@ def setup(context):
              parameters=[mapping]),
         Node(package='edgeai_exploration', executable='exploration_coordinator', output='screen',
              parameters=[shared, explorer]),
+        *(Node(package='edgeai_exploration', executable='exploration_coordinator',
+               name=f'exploration_coordinator_{r}', output='screen',
+               parameters=[shared, {**explorer, 'robot_id': r, 'partner_robot_ids': 'robot_1'}])
+          for r in explorers[1:]),
     ]
     if side != 'all' and 'robot_1' in local:
         robot_side.append(Node(
@@ -169,6 +191,13 @@ def setup(context):
             namespace='robot_1', output='screen',
             parameters=[{'use_sim_time': sim, 'slam_params': mapping['slam_params'],
                          'odom_frame': mapping.get('odom_frame', 'robot_1/odom')}]))
+    for r in explorers[1:]:
+        if side != 'all' and r in local:
+            robot_side.append(Node(
+                package='edgeai_exploration', executable='slam_runner', name='slam_runner',
+                namespace=r, output='screen',
+                parameters=[{'use_sim_time': sim, 'slam_params': mapping['slam_params'],
+                             'odom_frame': f'{r}/arena_odom', 'robot_id': r}]))
     detecting = [r for r in task1_robots if r in local] if midterm else []
     if midterm:
         perception = {'use_sim_time': sim, 'run_mode': mode, 'config_dir': str(config)}
@@ -269,22 +298,26 @@ def setup(context):
         # arena_odom and its TF tree broke).
         placement = ({'robot_1': {'odom_origin_pose_id': 'midterm_robot_1',
                                   'parked_start_pose_id': ''},
-                      'robot_2': {'odom_origin_pose_id': '',
-                                  'parked_start_pose_id': 'midterm_robot_2'},
+                      'robot_2': ({'odom_origin_pose_id': 'midterm_robot_2',
+                                   'parked_start_pose_id': ''} if 'robot_2' in explorers
+                                  else {'odom_origin_pose_id': '',
+                                        'parked_start_pose_id': 'midterm_robot_2'}),
                       **{r: {'odom_origin_pose_id': '', 'parked_start_pose_id': f'start_{r}'}
                          for r in parked}}
                      if midterm else {})
-        if midterm and 'robot_1' in local:
-            # SLAM needs robot_1/arena_odom before the stacks (and their identical copy of
+        for r in (explorers if midterm else []):
+            if r not in local:
+                continue
+            # SLAM needs <robot>/arena_odom before the stacks (and their identical copy of
             # this static transform) start after the map/TF gate below.
             start = resolve_parameters(mode, config).require(
-                'localization.start_poses')['midterm_robot_1']
+                'localization.start_poses')[f'midterm_{r}']
             robot_side.append(Node(
                 package='tf2_ros', executable='static_transform_publisher',
-                name='robot_1_arena_odom', output='screen', parameters=[{'use_sim_time': sim}],
+                name=f'{r}_arena_odom', output='screen', parameters=[{'use_sim_time': sim}],
                 arguments=['--x', str(start['x']), '--y', str(start['y']),
-                           '--yaw', str(start['yaw']), '--frame-id', 'robot_1/arena_odom',
-                           '--child-frame-id', 'robot_1/odom']))
+                           '--yaw', str(start['yaw']), '--frame-id', f'{r}/arena_odom',
+                           '--child-frame-id', f'{r}/odom']))
         # Start only after observed map and TF readiness, independent of machine speed.
         stacks = [IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(bringup / 'launch/robot_stack.launch.py')),
@@ -293,14 +326,18 @@ def setup(context):
                               'nav_profile': 'sim' if sim else 'real',
                               'config_dir': str(config), 'require_competition_state': 'true',
                               **{name: value(name) for name in SPEED_CAPS},
-                              'nav_mode': ('slam' if r == 'robot_1' and not frozen_map
+                              'nav_mode': ('slam' if r in explorers and not frozen_map
                                            else 'amcl'),
                               **placement.get(r, {})}.items())
                   for r in local]
         # A real robot may start before the edge node and robot_1's SLAM: it waits longer.
+        # The mapping robots' own SLAM transforms: here, the local explorers (another
+        # robot waits for robot_1's).
+        mapped = [r for r in explorers if r in local] or ['robot_1']
         gate = Node(package='edgeai_exploration', executable='wait_mapping', output='screen',
                     name=f'wait_mapping_{robot}' if robot else 'wait_mapping',
                     parameters=[{'use_sim_time': sim, 'require_tf': not frozen_map,
+                                 'tf_robots': ','.join(mapped),
                                  'timeout_s': 90.0 if sim else REAL_GATE_TIMEOUT_S}])
 
         def mapping_ready(event, context):
@@ -329,6 +366,9 @@ def generate_launch_description():
         DeclareLaunchArgument('scenario', default_value='',
                               description="'midterm': midterm arena, two robots, "
                                           'detection and rescue'),
+        DeclareLaunchArgument('explorers', default_value='1',
+                              description='2: robot_2 explores too, with its own SLAM '
+                                          '(scenario:=midterm rescue:=frozen)'),
         DeclareLaunchArgument('parked_robots', default_value='',
                               description='scenario:=midterm: robot_3,robot_4 stay parked at '
                                           'start_robot_N in the arena during Task 1'),

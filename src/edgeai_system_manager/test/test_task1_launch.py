@@ -161,6 +161,8 @@ def test_real_edge_side_runs_the_coordinator_on_the_system_clock(tmp_path):
     {'simulation': 'false', 'side': 'robots'},                   # no robot:=
     {'simulation': 'true', 'side': 'robots', 'robot': 'robot_1'},
     {'simulation': 'false', 'side': 'robots', 'robot': 'robot_3'},  # not a robot of the run
+    {'explorers': '3'},
+    {'explorers': '2', 'rescue': 'midterm'},                     # the midterm Part 2 returns
 ])
 def test_invalid_real_robot_arguments(tmp_path, arguments):
     with pytest.raises(ValueError):
@@ -174,3 +176,45 @@ def test_simulation_still_starts_every_stack(tmp_path):
     assert [s['robot_id'] for s in stacks] == ['robot_1', 'robot_2', 'robot_3']
     assert all(s['use_sim_time'] == 'true' and s['nav_profile'] == 'sim' for s in stacks)
     assert _executables(actions).count('target_detector') == 2
+
+
+def test_two_explorers_on_the_edge_merge_maps_and_coordinate(tmp_path):
+    context, actions = _actions(tmp_path, simulation='false', side='edge', explorers='2')
+    coordinators = [_parameters(n) for n in _nodes(actions)
+                    if n.node_executable == 'exploration_coordinator']
+    assert [(c.get('robot_id', 'robot_1'), c['partner_robot_ids']) for c in coordinators] == [
+        ('robot_1', 'robot_2'), ('robot_2', 'robot_1')]
+    mapping = _parameters(next(n for n in _nodes(actions) if n.node_executable == 'map_manager'))
+    assert mapping['extra_slam_robots'] == 'robot_2:robot_2/arena_odom'
+    assert mapping['slam_runner'] == '/robot_1/slam_runner'
+    manager = _parameters(next(n for n in _nodes(actions)
+                               if n.node_executable == 'system_manager'))
+    assert manager['slam_robot_ids'] == 'robot_1,robot_2'
+    assert 'robot_2' not in manager['start_pose_ids']
+
+
+def test_real_robot_2_maps_itself_only_as_an_explorer(tmp_path):
+    context, actions = _actions(tmp_path, simulation='false', side='robots', robot='robot_2',
+                                explorers='2')
+    runner = _parameters(next(n for n in _nodes(actions) if n.node_executable == 'slam_runner'))
+    assert runner['robot_id'] == 'robot_2' and runner['odom_frame'] == 'robot_2/arena_odom'
+    assert 'static_transform_publisher' in _executables(actions)
+    gate = next(n for n in _nodes(actions) if n.node_executable == 'wait_mapping')
+    assert _parameters(gate)['tf_robots'] == 'robot_2'
+    [stack] = _stacks(context, actions)
+    assert stack['nav_mode'] == 'slam' and stack['odom_origin_pose_id'] == 'midterm_robot_2'
+    assert stack['parked_start_pose_id'] == ''
+    # One explorer (the default): robot_2 waits parked for robot_1's map as before.
+    context, actions = _actions(tmp_path, simulation='false', side='robots', robot='robot_2')
+    assert 'slam_runner' not in _executables(actions)
+    [stack] = _stacks(context, actions)
+    assert stack['nav_mode'] == 'amcl' and stack['parked_start_pose_id'] == 'midterm_robot_2'
+
+
+def test_simulated_two_explorers_both_map_before_their_stacks_start(tmp_path):
+    context, actions = _actions(tmp_path, side='robots', explorers='2')
+    gate = next(n for n in _nodes(actions) if n.node_executable == 'wait_mapping')
+    assert _parameters(gate)['tf_robots'] == 'robot_1,robot_2'
+    stacks = _stacks(context, actions)
+    assert [(s['robot_id'], s['nav_mode']) for s in stacks] == [
+        ('robot_1', 'slam'), ('robot_2', 'slam')]

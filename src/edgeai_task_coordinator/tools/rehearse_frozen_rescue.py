@@ -157,9 +157,12 @@ class Rehearsal:
         parked = self.robots[2:]
         if parked:
             args.append('parked_robots:=' + ','.join(parked))
+        explorers = self.robots[:options.explorers]
+        if options.explorers > 1:
+            args.append(f'explorers:={options.explorers}')
         self.start('system', args)
-        self.wait(lambda: 'phase' in self.samples and self.ready('robot_1'), 150,
-                  'SLAM and navigation did not become ready')
+        self.wait(lambda: 'phase' in self.samples and all(self.ready(r) for r in explorers),
+                  150, 'SLAM and navigation did not become ready')
         self.phase(CompetitionState.PHASE_TASK1)
         self.say('Task 1 started')
         self.wait(lambda: self.samples['phase'].phase == CompetitionState.PHASE_HANDOVER,
@@ -371,6 +374,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--arena', type=lambda p: Path(p).resolve(), required=True)
     parser.add_argument('--robots', type=int, choices=(2, 3, 4), default=2)
+    parser.add_argument('--explorers', type=int, choices=(1, 2), default=1,
+                        help='2: robot_2 explores in Task 1 too (task1.launch.py explorers:=2)')
     parser.add_argument('--output', type=Path, default=Path('runs/frozen-rehearsal'))
     parser.add_argument('--domain', type=int, default=77)
     parser.add_argument('--task1-timeout', type=float, default=780)

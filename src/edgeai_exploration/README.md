@@ -1,7 +1,8 @@
 # edgeai_exploration
 
-单机器人 SLAM 地图管理与 Frontier 自主探索。首版只允许 robot_1 建图；其他机器人
-可在线确认阶段、准备 Task 2，不向权威地图写入扫描。开发环境为 Ubuntu 22.04 + Pixi。
+SLAM 地图管理与 Frontier 自主探索。默认只有 robot_1 建图（ADR-0001）；其他机器人
+可在线确认阶段、准备 Task 2，不向权威地图写入扫描。`task1.launch.py explorers:=2` 时
+robot_2 也探索，用自己的 SLAM，地图并进 robot_1 的（见 ADR-0001 的补充）。开发环境为 Ubuntu 22.04 + Pixi。
 
 ## 文件与职责
 
@@ -12,11 +13,15 @@
 - `map_manager.py`：唯一 `/map` 发布方，拥有 map_id、revision、SLAM 子进程和冻结快照。
   SLAM 输出重映射到 `/edge/slam_map`；SLAM 仍独占发布建图期间的 map→robot_1/odom。
   `center_karto_cells` 修正 SLAM 地图半格的整体偏移，`complete_max_edges` 补回 SLAM
-  可能丢掉的地图右边一列和上边一行（见“参数”）。
+  可能丢掉的地图右边一列和上边一行（见“参数”）。`extra_slam_robots`（如
+  `robot_2:robot_2/arena_odom`）再管一套 robot_2 的 SLAM（`SlamSource`），`merge_grids`
+  以 robot_1 的地图为准、用 robot_2 的填未知格，并在实时地图里擦掉两台探索车的起点和当前位置（对方的雷达支架）。
 - `coordinator.py`：读取地图/机器人状态，通过机器人代理的 ExecuteNavigationGoal 发送目标，
-  处理结果、取消和阶段变化；不发布任何速度。
-- `slam_runner.py`：机器人和边缘节点分开部署时，在 robot_1 上启停 SLAM（服务 `~/start`、`~/stop`，状态心跳 `~/status`）。`map_manager` 设 `slam_runner:=/robot_1/slam_runner` 时不再自己启动 SLAM，冻结前等它确认 SLAM 已结束（ADR-0004）。
-- `launch/slam.launch.py`：SLAM Toolbox 配置/激活及地图话题重映射。
+  处理结果、取消和阶段变化；不发布任何速度。双车时每台车一个实例（`partner_robot_ids`），
+  目标发在 `/edge/exploration_goal/<robot>`，选前沿时避开对方的目标和位置；只有 robot_1 的
+  实例发 `/edge/exploration_status`、等对方结束后请求交接。
+- `slam_runner.py`：机器人和边缘节点分开部署时，在 robot_1（双车时 robot_2 也有一个，`robot_id:=robot_2`）上启停 SLAM（服务 `~/start`、`~/stop`，状态心跳 `~/status`）。`map_manager` 设 `slam_runner:=/robot_1/slam_runner` 时不再自己启动 SLAM，冻结前等它确认 SLAM 已结束（ADR-0004）。
+- `launch/slam.launch.py`：SLAM Toolbox 配置/激活及地图话题重映射；`robot_id:=robot_2` 时节点在 `/robot_2` 下、地图发到 `/edge/slam_map_robot_2`。
 - `config/slam.yaml`：SLAM 参数；1 秒地图刷新、0.1 米/弧度更新门限。
 - `test/test_frontier.py`：坐标、障碍与未知空间、断开区域、重试及结束条件。
 - `test/test_map_manager.py`：清除停放机器人、半格原点修正、补回被丢掉的地图边缘、冻结图只发布一次、
