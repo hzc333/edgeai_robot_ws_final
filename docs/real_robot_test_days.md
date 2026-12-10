@@ -66,7 +66,7 @@ command -v pixi || export PATH=$HOME/.pixi/bin:$PATH   # 组织方的 pixi 可�
 pixi --version
 ```
 
-**离线装（推荐，车不需要外网）**：仓库和 Pixi 包都从笔记本拷过去，再在车上装。12 月 10 日在断网环境里验证过：装环境 26 s，编译 37 s；拷包缓存约 6.2 GB、15 万个文件，走热点要几分钟。笔记本上（`<车>` 是 `<登录名>@<IP>`）：
+**离线装（推荐，车不需要外网）**：仓库和 Pixi 包都从笔记本拷过去，再在车上装；包缓存约 6.2 GB、15 万个文件，走热点要几分钟，之后在车上安装和编译都不用联网。笔记本上（`<车>` 是 `<登录名>@<IP>`）：
 
 ```bash
 git -C ~/edgeai_robot_ws archive HEAD | ssh <车> 'mkdir -p edgeai_robot_ws && tar -C edgeai_robot_ws -xf -'
@@ -215,7 +215,7 @@ ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots
   arena_file:=arenas/test_arena.yaml
 ```
 
-假的 robot_2 在 robot_1 的代价地图里是 `midterm_robot_2` 处的一辆车，那块地方空着就行。12 月 10 日在本机用这个组合（robot_1 接模拟的组织方硬件栈）走通了 `start`、`handover`、`finalize` 和 `export --stage 1`。
+假的 robot_2 在 robot_1 的代价地图里是 `midterm_robot_2` 处的一辆车，那块地方空着就行。
 
 笔记本另一个终端推进阶段：
 
@@ -275,9 +275,11 @@ python tools/competition_operator.py export --stage 2 --run-id $run_id
 - 车之间不相撞，被挡住的车会让路或重试；
 - Stage 1、Stage 2 提交包都生成。
 
+记下 Stage 2 的派车时间线，作为测试后阶段 2 分配优化的依据（第 5 节）：`runs/<run_id>/submission/stage2/task_allocation.csv` 是每次派车的时刻和车，`rescue_results.csv` 是每个目标的完成时刻。对照着看：有没有车闲着、C 目标从可以派到真正开始等了多久、最后一个目标完成用了多少秒。有 3、4 台车时，用同一份 `test_arena.yaml` 的目标再跑一次 Task 2A，比较两台车和四台车的完成时间。
+
 ### 3.3 Stage 3：接 L4 上的模型（2:00–3:00）
 
-L4 上由负责模型的队员启动 llama-server（`src/edgeai_mission_interpreter/README.md` 的「本地模型」）。12 月 10 日查过 L4：密钥能登录，模型 E 的权重（`Qwen3-14B-Q4_K_M.gguf`，sha256 和 `model.yaml` 一致）和 CUDA 版 llama-server 都在我们的目录里；但 L4 上的仓库副本还是 11 月的，模型目录里的快照默认是模型 C，所以起服务时显式设 `EDGEAI_MODEL=E`。日志要看到 `sha256 ok for 1 file(s)`（模型 C 是 3 个文件）和 `offloaded` 全部层。笔记本开隧道，把本机 18085 端口（解释器固定连 `http://127.0.0.1:18085`）接到 L4 上的服务端口：
+L4 上由负责模型的队员启动 llama-server（`src/edgeai_mission_interpreter/README.md` 的「本地模型」）。起服务时显式设 `EDGEAI_MODEL=E`：L4 上较早的副本默认是模型 C。日志要看到 `sha256 ok for 1 file(s)`（模型 C 是 3 个文件）和 `offloaded` 全部层。笔记本开隧道，把本机 18085 端口（解释器固定连 `http://127.0.0.1:18085`）接到 L4 上的服务端口：
 
 ```bash
 ssh -N -o ServerAliveInterval=15 -L 18085:127.0.0.1:<L4 上的端口> <L4 的登录>
@@ -346,3 +348,8 @@ python tools/competition_operator.py export --stage 3 --run-id $run_id
 | 热点很卡、笔记本上的话题时断时续 | 笔记本上别订阅相机图像（RViz 的图像显示、对图像话题 `ros2 topic hz`）：一路彩色图约 18 MB/s；笔记本上的 preflight 加 `--camera none` |
 | SSH 断开后车端进程都没了 | 正常（桥退出前已发零速）：断网测试时车端在 `tmux` 或 `nohup` 里启动（3.4 节） |
 | 桥一直收不到车上的话题，但组织方的 `ros2 topic list` 能看到 | 组织方环境的发现范围：在 `~/dd2419_ws` 里 `pixi run --frozen printenv \| grep -E 'ROS_\|CYCLONE'`，和第 1 节的设置对比，告诉组织方 |
+
+## 5. 测试后待办
+
+- **阶段 2 分配优化**：现在每一轮按目标编号顺序给目标分车，车不够时协同目标（C）排在后面：几个 S 目标各占一台车后，剩下的一台凑不够 C 目标要的两台，只能闲着等，C 目标就成了最后完成的那个。只有两台车时“C 先派”反而可能更慢，所以要按空闲车数决定先派哪类（`edgeai_task_coordinator` 的 `mission_execution._dispatch_ready`）。规则书按阶段 2 的完成时间给效率分。用 3.2 节记下的实机时间线决定做不做、怎么做，改完在四车仿真里对比完成时间。
+- **阶段 1 双车探索**（规则允许 1 或 2 台，不额外加分）：只在实测的单车 Task 1 在 6 分钟内覆盖不了场地时才考虑，先试提高限速和调探索参数。要改的有：第二台车也跑 SLAM、两张图合并成一张全局地图、两台车分到不同的前沿、robot_2 的 SLAM 到 AMCL 交接、把移动中的另一台车从地图里清掉；ADR-0001 列的升级条件还没有满足。

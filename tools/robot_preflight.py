@@ -58,7 +58,7 @@ import time
 
 import yaml
 
-# The organizers' odometry runs at about 20 Hz (18.2-20.1 Hz measured on 8 December).
+# The organizers' odometry runs at about 20 Hz, a little under it on some robots.
 MIN_RATE_HZ = {'scan': 5.0, 'odom': 15.0, 'image': 10.0}
 # The collision monitor's largest stop polygon (nav2_sim.yaml) and how many points in it
 # make it stop.

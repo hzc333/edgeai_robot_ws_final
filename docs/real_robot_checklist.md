@@ -11,7 +11,7 @@
 | 话题 | 类型 | 坐标系 | 仿真中的值 | 要求 |
 |---|---|---|---|---|
 | `/robot_N/scan` | `sensor_msgs/LaserScan` | `robot_N/lidar_link` | 10 Hz，360 点，0.15–12 m | 至少 5 Hz，覆盖 360° |
-| `/robot_N/odom` | `nav_msgs/Odometry` | `robot_N/odom` → `robot_N/base_footprint` | 50 Hz | 至少 15 Hz（组织方的里程计约 20 Hz，12 月 8 日实测 18.2–20.1 Hz）；同时发布同名 TF |
+| `/robot_N/odom` | `nav_msgs/Odometry` | `robot_N/odom` → `robot_N/base_footprint` | 50 Hz | 至少 15 Hz（组织方的里程计约 20 Hz，有的车略低于 20 Hz）；同时发布同名 TF |
 | `/robot_N/camera/image` | `sensor_msgs/Image` | `robot_N/camera_optical_frame` | 30 Hz，640×480 RGB | 至少 10 Hz；光学坐标系（x 右、y 下、z 前）。实机是 RealSense 的 `camera/color/image_raw`，见下文 |
 | `/robot_N/camera/camera_info` | `sensor_msgs/CameraInfo` | 同上 | 与图像同步 | 内参非零，尺寸与图像一致。实机是 `camera/color/camera_info` |
 | `/robot_N/cmd_vel` | `geometry_msgs/Twist` | — | 驱动订阅 | 只有 `safety_watchdog` 发布（ADR-0003） |

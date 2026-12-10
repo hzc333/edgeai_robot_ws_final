@@ -29,7 +29,7 @@ pixi run build
 
 装在 `~/edgeai_robot_ws`，和组织方的 `~/dd2419_ws`、`~/student_ws` 分开，不用 `deploy_student.sh`。Pixi 用车上组织方已有的 `~/.pixi/bin/pixi`（不在 `PATH` 里时用完整路径），不要用 pixi.sh 的安装脚本重装或升级它：那是共用配置。本仓库的 `pixi.lock` 是第 7 版格式（笔记本上 pixi 0.83.0 生成）；车上的 pixi 太旧、读不了它时，把笔记本的 pixi 拷到本仓库目录里单独用（车上 `mkdir -p ~/edgeai_robot_ws/.bin`，笔记本上 `scp ~/.pixi/bin/pixi <登录>@<车的 IP>:edgeai_robot_ws/.bin/pixi`，车上 `chmod +x` 一下；静态链接的 x86_64 程序，拷过去就能运行），之后车上的 `pixi` 命令都换成 `~/edgeai_robot_ws/.bin/pixi`。
 
-车不能上网时离线装：笔记本上 `git -C ~/edgeai_robot_ws archive HEAD | ssh <车> 'mkdir -p edgeai_robot_ws && tar -C edgeai_robot_ws -xf -'` 拷仓库（只有提交过的文件），`tar -C ~/.cache/rattler/cache -cf - pkgs | ssh <车> 'mkdir -p edgeai_robot_ws/.pixi-cache && tar -C edgeai_robot_ws/.pixi-cache -xf -'` 拷 Pixi 包缓存（约 6.2 GB），车上 `PIXI_CACHE_DIR=$PWD/.pixi-cache pixi install --frozen`。在断网的环境里验证过（`unshare -rn`），装好的环境能编译。环境下载量大：第一次上机要留出时间，或者先问组织方能不能在预约时段之间保留这个目录。组织方说 Happy 上**他们的** Pixi 环境要临时设 `CONDA_OVERRIDE_CUDA=12.4`；本仓库的环境不需要 CUDA，不要设，也不要写进任何启动文件。
+车不能上网时离线装：笔记本上 `git -C ~/edgeai_robot_ws archive HEAD | ssh <车> 'mkdir -p edgeai_robot_ws && tar -C edgeai_robot_ws -xf -'` 拷仓库（只有提交过的文件），`tar -C ~/.cache/rattler/cache -cf - pkgs | ssh <车> 'mkdir -p edgeai_robot_ws/.pixi-cache && tar -C edgeai_robot_ws/.pixi-cache -xf -'` 拷 Pixi 包缓存（约 6.2 GB），车上 `PIXI_CACHE_DIR=$PWD/.pixi-cache pixi install --frozen`，安装和之后的编译、运行都不用联网。环境下载量大：第一次上机要留出时间，或者先问组织方能不能在预约时段之间保留这个目录。组织方说 Happy 上**他们的** Pixi 环境要临时设 `CONDA_OVERRIDE_CUDA=12.4`；本仓库的环境不需要 CUDA，不要设，也不要写进任何启动文件。
 
 ## 3. 网络和中间件：团队域
 
