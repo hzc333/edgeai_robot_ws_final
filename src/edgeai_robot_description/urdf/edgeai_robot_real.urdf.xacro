@@ -16,6 +16,13 @@
   <xacro:arg name="camera_y" default="0.0"/>
   <xacro:arg name="camera_z" default="0.100"/>
   <xacro:arg name="camera_pitch" default="0.26"/>
+  <!-- LiDAR mount: lidar_link from base_footprint [m], yaw [rad]. The defaults are the
+       modelled post on the top plate; real_robot.launch.py passes a real robot's measured
+       mount from config/real_robot/<robot_id>_lidar.yaml. -->
+  <xacro:arg name="lidar_x" default="0.0125"/>
+  <xacro:arg name="lidar_y" default="0.08"/>
+  <xacro:arg name="lidar_z" default="0.155"/>
+  <xacro:arg name="lidar_yaw" default="0.0"/>
   <xacro:property name="robot_id" value="$(arg robot_id)"/>
   <xacro:property name="prefix" value="${robot_id}/"/>
 
@@ -746,8 +753,14 @@
 
       Relative offset:
       0.106 - 0.062 = 0.044 m
+
+      With the default mount arguments that is 0.044 m straight up. The arguments
+      are from base_footprint; the support stands 0.10 m ahead, 0.08 m left and
+      0.062 m above base_link, which lies wheel_x behind and wheel_radius above
+      base_footprint.
     -->
-    <origin xyz="0 0 0.044" rpy="0 0 0"/>
+    <origin xyz="${$(arg lidar_x) + wheel_x - 0.10} ${$(arg lidar_y) - 0.08} ${$(arg lidar_z) - wheel_radius - 0.062}"
+            rpy="0 0 $(arg lidar_yaw)"/>
   </joint>
 
   <!-- ====================================================== -->

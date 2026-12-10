@@ -23,3 +23,8 @@ frames_*.pdf
 runs/
 *.mcap
 *.db3
+
+# On a robot: a pixi binary copied there when its own cannot read pixi.lock, and the
+# package cache copied for an offline install (docs/real_robot_deploy.md section 2)
+/.bin/
+/.pixi-cache/

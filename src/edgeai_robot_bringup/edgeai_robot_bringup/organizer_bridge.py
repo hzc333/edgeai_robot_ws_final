@@ -31,6 +31,9 @@ process, which must differ) in one process:
   <robot_id>/camera/color/{image_raw,camera_info} in camera_color_optical_frame, as
   target_detector expects them (image_frame_id). The sensor mounts come from our URDF
   (robot_state_publisher); the organizers' static transforms are logged once to compare.
+  scan_mask_deg ([start, end, ...] in degrees in the scan's own frame, each sector
+  counter-clockwise from start to end) marks beams that hit the robot itself as NaN, an
+  invalid reading every consumer skips (SLAM, AMCL, costmaps, the collision monitor).
 * team domain -> robot domain: <robot_id>/cmd_vel, which only safety_watchdog publishes
   (ADR-0003), goes to /cmd_vel. When it stops for cmd_timeout_s (watchdog gone) a zero
   command is sent once, and again when this node exits.
@@ -48,6 +51,7 @@ import rclpy
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import CameraInfo, Image, LaserScan
@@ -85,6 +89,13 @@ def with_frame(message, frame_id):
     return message
 
 
+def masked_beams(count, angle_min, angle_increment, sectors):
+    """Return the beams inside any (start, end) sector, in degrees counter-clockwise."""
+    return [i for i in range(count)
+            if any((math.degrees(angle_min + i * angle_increment) - start) % 360.0
+                   <= (end - start) % 360.0 for start, end in sectors)]
+
+
 def is_zero(twist):
     return not any((twist.linear.x, twist.linear.y, twist.linear.z,
                     twist.angular.x, twist.angular.y, twist.angular.z))
@@ -100,6 +111,12 @@ class OrganizerBridge:
         self.robot_id = validate_robot_id(p('robot_id', 'robot_1').value)
         self.robot_domain = int(p('robot_domain', 0).value)
         self.cmd_timeout_s = float(p('cmd_timeout_s', 0.5).value)
+        mask = p('scan_mask_deg', Parameter.Type.DOUBLE_ARRAY).value or []
+        if len(mask) % 2:
+            raise ValueError(f'scan_mask_deg needs start, end pairs, got {list(mask)}')
+        self.scan_sectors = list(zip(mask[0::2], mask[1::2]))
+        self.mask_key = None        # (beams, angle_min, angle_increment) of mask_beams
+        self.mask_beams = []
         topics = {name: p(f'{name}_topic', default).value for name, default in (
             ('odom', '/odom'), ('scan', '/lidar/scan'),
             ('image', '/realsense/color/image_raw'),
@@ -128,8 +145,7 @@ class OrganizerBridge:
         sensor = qos_profile_sensor_data
         for name, kind, callback in (
                 ('odom', Odometry, self._on_odom),
-                ('scan', LaserScan, lambda m: self.scan_pub.publish(
-                    with_frame(m, f'{rid}/lidar_link'))),
+                ('scan', LaserScan, self._on_scan),
                 ('image', Image, lambda m: self.image_pub.publish(with_frame(m, CAMERA_FRAME))),
                 ('camera_info', CameraInfo, lambda m: self.info_pub.publish(
                     with_frame(m, CAMERA_FRAME)))):
@@ -145,6 +161,8 @@ class OrganizerBridge:
         self.team.get_logger().info(
             f'{rid}: organizer stack in ROS domain {self.robot_domain} -> this graph '
             f'({", ".join(sorted(topics.values()))})')
+        if self.scan_sectors:
+            self.team.get_logger().info(f'{rid}: scan beams dropped in {self.scan_sectors} deg')
 
     def _input(self, name, callback, message):
         if name not in self.received:
@@ -156,6 +174,15 @@ class OrganizerBridge:
         odom, transform = team_odometry(message, self.robot_id)
         self.odom_pub.publish(odom)
         self.tf.sendTransform(transform)
+
+    def _on_scan(self, message):
+        if self.scan_sectors:
+            key = (len(message.ranges), message.angle_min, message.angle_increment)
+            if key != self.mask_key:
+                self.mask_key, self.mask_beams = key, masked_beams(*key, self.scan_sectors)
+            for i in self.mask_beams:
+                message.ranges[i] = math.nan
+        self.scan_pub.publish(with_frame(message, f'{self.robot_id}/lidar_link'))
 
     def _on_static(self, message):
         for t in message.transforms:
@@ -208,9 +235,11 @@ class OrganizerBridge:
 
 def main(args=None):
     # rclpy's signal handler would shut down both contexts on Ctrl+C, before the final zero
-    # command could go out: Ctrl+C and SIGTERM end the spin here instead.
+    # command could go out: Ctrl+C, SIGTERM and SIGHUP (the SSH session it was started from
+    # dropped, which ends every process of that terminal) end the spin here instead.
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGHUP, signal.default_int_handler)
     robot_context = rclpy.Context()
 
     def robot_context_for(domain):

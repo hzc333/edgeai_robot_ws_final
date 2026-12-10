@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Robot model options: the simulated camera sensor, start poses and the camera mount."""
+"""Robot model options: the simulated camera sensor, start poses, camera and LiDAR mounts."""
 
 import importlib.util
 import math
@@ -102,6 +102,42 @@ def test_camera_mount_is_given_from_base_footprint():
                              'camera_pitch': '0.0'})
     assert xyz == pytest.approx([0.090 + 0.0875, 0.0175, 0.105 - 0.049])
     assert rpy == pytest.approx([0, 0, 0])
+
+
+def lidar_joint(mappings):
+    urdf = xacro.process_file(str(DESCRIPTION / 'urdf' / 'edgeai_robot_real.urdf.xacro'),
+                              mappings={'robot_id': 'robot_1', **mappings}).toxml()
+    match = re.search(r'<joint name="lidar_joint".*?<origin rpy="([^"]+)" xyz="([^"]+)"',
+                      urdf, re.S)
+    return [float(v) for v in match.group(2).split()], [float(v) for v in match.group(1).split()]
+
+
+def test_lidar_mount_and_scan_mask_come_from_the_robot_file(tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        'real_robot_launch', ROOT / 'src/edgeai_robot_bringup/launch/real_robot.launch.py')
+    real_robot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real_robot)
+    assert real_robot.lidar_settings(tmp_path, 'robot_1') == ({}, [])
+    lidar_file = tmp_path / 'real_robot' / 'robot_1_lidar.yaml'
+    lidar_file.parent.mkdir()
+    lidar_file.write_text('lidar_yaw: 3.1416\nscan_mask_deg: [[170, -170], [-20, -5]]\n')
+    assert real_robot.lidar_settings(tmp_path, 'robot_1') == (
+        {'lidar_yaw': '3.1416'}, [170.0, -170.0, -20.0, -5.0])
+    for wrong in ('lidar_roll: 0.1\n', 'scan_mask_deg: [[10, 20, 30]]\n',
+                  'scan_mask_deg: [[0, 200]]\n', 'scan_mask_deg: [10, 20]\n'):
+        lidar_file.write_text(wrong)
+        with pytest.raises(RuntimeError):
+            real_robot.lidar_settings(tmp_path, 'robot_1')
+
+
+def test_lidar_mount_is_given_from_base_footprint():
+    # The defaults keep the modelled post: 0.044 m above the support's centre.
+    xyz, rpy = lidar_joint({})
+    assert xyz == pytest.approx([0.0, 0.0, 0.044]) and rpy == pytest.approx([0, 0, 0])
+    xyz, rpy = lidar_joint({'lidar_x': '0.05', 'lidar_y': '0.0', 'lidar_z': '0.20',
+                            'lidar_yaw': '3.1416'})
+    assert xyz == pytest.approx([0.05 + 0.0875 - 0.10, -0.08, 0.20 - 0.049 - 0.062])
+    assert rpy == pytest.approx([0, 0, 3.1416])
 
 
 def test_robot_table_gives_the_organizer_domains_and_matches_the_aliases(tmp_path):

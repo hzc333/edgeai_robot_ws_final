@@ -11,7 +11,7 @@
 | 话题 | 类型 | 坐标系 | 仿真中的值 | 要求 |
 |---|---|---|---|---|
 | `/robot_N/scan` | `sensor_msgs/LaserScan` | `robot_N/lidar_link` | 10 Hz，360 点，0.15–12 m | 至少 5 Hz，覆盖 360° |
-| `/robot_N/odom` | `nav_msgs/Odometry` | `robot_N/odom` → `robot_N/base_footprint` | 50 Hz | 至少 20 Hz；同时发布同名 TF |
+| `/robot_N/odom` | `nav_msgs/Odometry` | `robot_N/odom` → `robot_N/base_footprint` | 50 Hz | 至少 15 Hz（组织方的里程计约 20 Hz，12 月 8 日实测 18.2–20.1 Hz）；同时发布同名 TF |
 | `/robot_N/camera/image` | `sensor_msgs/Image` | `robot_N/camera_optical_frame` | 30 Hz，640×480 RGB | 至少 10 Hz；光学坐标系（x 右、y 下、z 前）。实机是 RealSense 的 `camera/color/image_raw`，见下文 |
 | `/robot_N/camera/camera_info` | `sensor_msgs/CameraInfo` | 同上 | 与图像同步 | 内参非零，尺寸与图像一致。实机是 `camera/color/camera_info` |
 | `/robot_N/cmd_vel` | `geometry_msgs/Twist` | — | 驱动订阅 | 只有 `safety_watchdog` 发布（ADR-0003） |
@@ -31,7 +31,7 @@
 | 轮半径、轮距、每转计数（只用于 `hardware:=robp`；共用车由组织方的里程计和开环速度适配器决定） | URDF 0.049 m、0.300 m（`edgeai_robot_real.urdf.xacro`）；`base_driver` 0.04921 m、0.30 m、3072 | 直行 2 m 量实际距离修正轮半径；原地转 10 圈量角度修正轮距；先确认每转计数（3072 还是 3200）。用 `tools/base_calibration.py` 的 `ticks`、`straight`、`rotate` 三步（手推，`real_robot_deploy.md` 第 5 节），结果写进 `config/real_robot/<robot_id>_base_driver.yaml`；URDF 同步更新 |
 | 速度环（只用于 `hardware:=robp`；共用车由组织方的里程计和开环速度适配器决定） | `base_driver` 的 `feedforward_duty_per_radps` 0.048、`static_duty` 0.04、`kp` 0.02、`ki` 0.15 | 架空车轮跑 `tools/base_calibration.py duty`（占空比扫描，拟合 `static_duty` 和前馈）；再落地看 `odom` 速度跟随 `cmd_vel` 的误差和振荡调 `kp`、`ki` |
 | 车体轮廓 | 轴前 0.115 m、轴后 0.315 m、半宽 0.175 m | 实测外形（含线缆、凸出件）。轮廓在多个文件里各有一份，要一起改，见下表 |
-| LiDAR 安装 | `lidar_link` (0.0125, 0.080, 0.155)，朝前 | 量位置；放在长直墙前看扫描是否和墙平行，校正朝向。检查车体是否挡住部分扫描角度（需要时设角度范围或用激光滤波） |
+| LiDAR 安装 | `lidar_link` (0.0125, 0.080, 0.155)，朝前（URDF 的模型值，没在实车上核对过） | 量位置；车正前方 0.5 m 放一个东西，preflight 的 `nearest` 一行应在 0° 附近（在左边应为 +90°），不对就是朝向错了。实测值写进 `config/real_robot/<robot_id>_lidar.yaml`（`lidar_x/y/z`、`lidar_yaw`）。组织方驱动的 `range_min` 只有 0.05 m，车体挡住的角度都会变成近处的返回点、碰撞监视器会一直停车：preflight 的 `self` 检查报出这些扫描角度，写成同一文件的 `scan_mask_deg`，桥把这些光束标成无效 |
 | 相机安装 | 仿真 `camera_link` (0.0875, 0, 0.100)，上仰 15°；实机默认取组织方 `frames_launch.xml` 的 (0.090, 0.0175, 0.105)，水平（`real_robot.launch.py` 的 `camera_x/y/z/pitch`，从 `base_footprint` 量） | 量位置和俯仰角，写进 `config/real_robot/<robot_id>_camera.yaml`（`real_robot_deploy.md` 第 4 节）。组织方的 `base_link` 按它驱动的转动中心理解为轴中点，需确认。D435i 的彩色光心在 `camera_link` 侧面约 1.5 cm：在一台车上用 `camera_tf:=true` 启动，`ros2 run tf2_ros tf2_echo camera_link camera_color_optical_frame` 读出偏移，加到 `camera_y`。水平安装、离地 0.10 m 时，0.75 m 以内看不全中心高 0.35 m 的标记；最终比赛的标记高度公布后复核俯仰角（`edgeai_robot_description/README.md`） |
 | 相机内参 | 仿真的理想针孔 | 用 RealSense 出厂内参（`camera_info`，848×480）；`tools/robot_preflight.py` 检查分辨率和 `camera_info` 一致；必要时自己标定 |
 | 电机极限 | 0.30 m/s、1.00 rad/s，加速度 0.5、1.5（DiffDrive 插件，开发值） | 测实际最大速度和加速度；比赛限速由看门狗按 `motion.*` 执行 |
@@ -102,7 +102,7 @@
 
 每一步通过后再做下一步；单台机器人做完前不要上多台。
 
-1. `uname -m` 确认架构，装好本仓库（`real_robot_deploy.md` 第 2 节）。组织方的硬件栈运行、车上 `/odom` 有数据后，按第 4 节启动 `real_robot.launch.py`：桥对 `/odom`、`/lidar/scan`、图像都打出 `receiving`，`tools/robot_preflight.py --robot robot_1` 全部通过（机器人静止）。把桥日志里组织方的静态 TF 和 URDF 对一下（LiDAR、相机位置，`base_link` 是否在轴中点）。
+1. `uname -m` 确认架构，装好本仓库（`real_robot_deploy.md` 第 2 节）。组织方的硬件栈运行、车上 `/odom` 有数据后，按第 4 节启动 `real_robot.launch.py`：桥对 `/odom`、`/lidar/scan`、图像都打出 `receiving`，`tools/robot_preflight.py --robot robot_1` 全部通过（机器人静止、周围 0.5 m 内没有东西）。把桥日志里组织方的静态 TF 和 URDF 对一下（LiDAR、相机位置，`base_link` 是否在轴中点）；LiDAR 的朝向和车体遮挡按第 2 节的 LiDAR 安装一行先处理好，后面的建图、定位和碰撞监视都靠它。
 2. 架空车轮或在空地上，低速限速下（`max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3`，第 6 节）用开发模式手动控制，确认转向、方向和停车；停掉看门狗、再停掉桥，确认车都停住（速度适配器的超时）。
 3. 量相机安装位置写进 `config/real_robot/<robot_id>_camera.yaml`，重新运行 preflight，提交进仓库。共用车的轮径、轮距由组织方的里程计决定（名义值），开一段直线和原地转一圈，记下 `/odom` 的偏差（`tools/base_calibration.py` 只用于 `hardware:=robp`）。
 4. 检查 LiDAR 朝向和遮挡、相机内参和俯仰角；用 `tools/marker_probe.py` 认出场地标记的字典和 ID，写进场地文件；在 1–2 m 处识别一个标记，核对检测位置。
@@ -118,7 +118,7 @@
 pixi run bash -c 'source install/setup.bash && python tools/robot_preflight.py --robot robot_1'
 ```
 
-检查话题和类型、频率、坐标系名、`base_footprint` 到 LiDAR 和相机的 TF、里程计 TF 是否在更新、LiDAR 是否覆盖一周且大部分光束有返回、`camera_info` 内参和图像尺寸、`cmd_vel` 有驱动订阅且只有看门狗发布、消息时间戳和本机时钟的差（在边缘节点上运行时即时钟同步检查）。有失败项时退出码为 1；`--json` 另存报告，仿真里加 `--use-sim-time`。
+检查话题和类型、频率、坐标系名、`base_footprint` 到 LiDAR 和相机的 TF、里程计 TF 是否在更新、LiDAR 是否覆盖一周且大部分光束有返回、碰撞监视器的停车区里有没有返回点（`self`：车静止在空地上时就是车体遮挡，给出要写进 `scan_mask_deg` 的扫描角度；同时报出最近返回点在 `base_footprint` 里的方位，用来核对 LiDAR 朝向）、`camera_info` 内参和图像尺寸、`cmd_vel` 有驱动订阅且只有看门狗发布、消息时间戳和本机时钟的差（在边缘节点上运行时即时钟同步检查；经 Wi-Fi 运行时加 `--camera none`，不把相机图像拉过来）。有失败项时退出码为 1；`--json` 另存报告，仿真里加 `--use-sim-time`。
 
 其他现场工具：
 

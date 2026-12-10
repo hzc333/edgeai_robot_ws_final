@@ -39,6 +39,11 @@ An argument left empty comes from <config_dir>/real_robot/<robot_id>_camera.yaml
 (the robot's measured mount, same keys) when that file has it, else from the
 organizers' mount (robp_launch frames_launch.xml: level, 0.090 m ahead, 0.0175 m
 left, 0.105 m up).
+The LiDAR: <config_dir>/real_robot/<robot_id>_lidar.yaml, when present, gives the
+measured mount (lidar_x/y/z from base_footprint, lidar_yaw; the rest keep the URDF's
+modelled post) and scan_mask_deg, sectors of the scan that hit the robot itself:
+[[start, end], ...] in degrees in the scan's own frame, counter-clockwise from start to
+end. organizer_bridge drops those beams (hardware:=organizer only).
 detector:=true starts target_detector on the RealSense topics (only the exploring
 robots need it).
 """
@@ -69,6 +74,7 @@ REALSENSE = {
 ORGANIZER_MOUNT = {'camera_x': '0.090', 'camera_y': '0.0175', 'camera_z': '0.105',
                    'camera_pitch': '0.0'}
 CAMERA_MOUNT = tuple(ORGANIZER_MOUNT)
+LIDAR_MOUNT = ('lidar_x', 'lidar_y', 'lidar_z', 'lidar_yaw')
 
 
 def base_driver_params(config_dir, robot_id, explicit=''):
@@ -88,6 +94,24 @@ def camera_mount(config_dir, robot_id, given):
         raise RuntimeError(f'{path}: unknown keys {sorted(unknown)}')
     return {name: str(given.get(name) or measured.get(name, ORGANIZER_MOUNT[name]))
             for name in CAMERA_MOUNT}
+
+
+def lidar_settings(config_dir, robot_id):
+    """Return the LiDAR mount (xacro mappings) and flat scan_mask_deg from the robot's file."""
+    path = Path(config_dir) / 'real_robot' / f'{robot_id}_lidar.yaml'
+    settings = (yaml.safe_load(path.read_text()) or {}) if path.is_file() else {}
+    unknown = set(settings) - {*LIDAR_MOUNT, 'scan_mask_deg'}
+    if unknown:
+        raise RuntimeError(f'{path}: unknown keys {sorted(unknown)}')
+    mount = {name: str(float(settings[name])) for name in LIDAR_MOUNT if name in settings}
+    mask = []
+    for sector in settings.get('scan_mask_deg') or []:
+        if (not isinstance(sector, (list, tuple)) or len(sector) != 2
+                or not all(-180.0 <= float(a) <= 180.0 for a in sector)):
+            raise RuntimeError(f'{path}: scan_mask_deg takes [start, end] pairs in '
+                               f'-180..180 degrees, got {sector!r}')
+        mask.extend(float(a) for a in sector)
+    return mount, mask
 
 
 def robot_domain(config_dir, robot_id, explicit=''):
@@ -110,11 +134,12 @@ def _launch_setup(context, *args, **kwargs):
     params = base_driver_params(config_dir, robot_id,
                                 LaunchConfiguration('base_driver_params').perform(context))
     share = get_package_share_directory('edgeai_robot_bringup')
+    lidar_mount, scan_mask = lidar_settings(config_dir, robot_id)
 
     description = xacro.process_file(
         os.path.join(get_package_share_directory('edgeai_robot_description'), 'urdf',
                      'edgeai_robot_real.urdf.xacro'),
-        mappings={'robot_id': robot_id,
+        mappings={'robot_id': robot_id, **lidar_mount,
                   **camera_mount(config_dir, robot_id,
                                  {name: LaunchConfiguration(name).perform(context)
                                   for name in CAMERA_MOUNT})}).toxml()
@@ -129,7 +154,8 @@ def _launch_setup(context, *args, **kwargs):
             package='edgeai_robot_bringup', executable='organizer_bridge',
             name='organizer_bridge', output='screen',
             parameters=[{'robot_id': robot_id, 'robot_domain': robot_domain(
-                config_dir, robot_id, LaunchConfiguration('robot_domain').perform(context))}]))
+                config_dir, robot_id, LaunchConfiguration('robot_domain').perform(context)),
+                **({'scan_mask_deg': scan_mask} if scan_mask else {})}]))
     else:
         nodes.append(Node(
             package='edgeai_robot_bringup', executable='base_driver', name='base_driver',

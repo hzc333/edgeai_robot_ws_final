@@ -14,11 +14,15 @@
 
 """The organizer bridge between a robot's own ROS domain and the team domain."""
 
+import math
 import os
+import signal
+import subprocess
+import sys
 import threading
 import time
 
-from edgeai_robot_bringup.organizer_bridge import OrganizerBridge
+from edgeai_robot_bringup.organizer_bridge import masked_beams, OrganizerBridge
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 import pytest
@@ -147,4 +151,97 @@ def test_parameters_default_to_the_organizer_topics():
         assert bridge.team.get_parameter('robot_id').value == 'robot_1'
     finally:
         rclpy.try_shutdown(context=context)
+        rclpy.try_shutdown(context=robot)
+
+
+def test_mask_sectors_run_counter_clockwise_and_may_wrap_through_the_back():
+    # 8 beams at -180, -135, ..., 135 degrees.
+    beams = (8, -math.pi, math.pi / 4)
+    assert masked_beams(*beams, [(170.0, -170.0)]) == [0]
+    assert masked_beams(*beams, [(-50.0, 50.0)]) == [3, 4, 5]
+    assert masked_beams(*beams, [(80.0, 100.0), (130.0, 140.0)]) == [6, 7]
+    assert masked_beams(*beams, []) == []
+
+
+def test_masked_scan_beams_become_invalid_readings():
+    context = rclpy.Context()
+    rclpy.init(context=context, domain_id=TEAM_DOMAIN,
+               args=['--ros-args', '-p', f'robot_domain:={ROBOT_DOMAIN}',
+                     '-p', 'scan_mask_deg:=[170.0, -170.0, -50.0, 50.0]'])
+    robot = rclpy.Context()
+    rclpy.init(context=robot, domain_id=ROBOT_DOMAIN)
+    try:
+        bridge = OrganizerBridge(context, lambda domain: robot)
+        assert bridge.scan_sectors == [(170.0, -170.0), (-50.0, 50.0)]
+        published = []
+        bridge.scan_pub.publish = published.append
+        scan = LaserScan(header=Header(frame_id='lidar_link'), angle_min=-math.pi,
+                         angle_increment=math.pi / 4, range_min=0.05, range_max=12.0,
+                         ranges=[1.0] * 8)
+        bridge._on_scan(scan)
+        ranges = list(published[-1].ranges)
+        assert [i for i, r in enumerate(ranges) if math.isnan(r)] == [0, 3, 4, 5]
+        assert ranges[1] == 1.0
+        assert published[-1].header.frame_id == 'robot_1/lidar_link'
+    finally:
+        rclpy.try_shutdown(context=context)
+        rclpy.try_shutdown(context=robot)
+
+
+def test_a_mask_without_pairs_is_refused():
+    context = rclpy.Context()
+    rclpy.init(context=context, domain_id=TEAM_DOMAIN,
+               args=['--ros-args', '-p', f'robot_domain:={ROBOT_DOMAIN}',
+                     '-p', 'scan_mask_deg:=[170.0]'])
+    robot = rclpy.Context()
+    rclpy.init(context=robot, domain_id=ROBOT_DOMAIN)
+    try:
+        with pytest.raises(ValueError, match='pairs'):
+            OrganizerBridge(context, lambda domain: robot)
+    finally:
+        rclpy.try_shutdown(context=context)
+        rclpy.try_shutdown(context=robot)
+
+
+def test_a_dropped_ssh_session_still_leaves_the_robot_stopped():
+    # SIGHUP (the terminal on the robot the bridge was started from went away) ends the
+    # bridge like Ctrl+C: its last command to the velocity adapter is zero.
+    env = dict(os.environ, ROS_DOMAIN_ID=str(TEAM_DOMAIN),
+               ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST')
+    bridge = subprocess.Popen(
+        [sys.executable, '-m', 'edgeai_robot_bringup.organizer_bridge', '--ros-args',
+         '-p', 'robot_id:=robot_2', '-p', f'robot_domain:={ROBOT_DOMAIN}',
+         '-p', 'cmd_timeout_s:=30.0'], env=env, start_new_session=True)
+    team, robot = rclpy.Context(), rclpy.Context()
+    rclpy.init(context=team, domain_id=TEAM_DOMAIN)
+    rclpy.init(context=robot, domain_id=ROBOT_DOMAIN)
+    executors = []
+    try:
+        organizer = Node('organizer_stack', context=robot)
+        system = Node('team_side', context=team)
+        for context, node in ((team, system), (robot, organizer)):
+            executor = MultiThreadedExecutor(context=context)
+            executor.add_node(node)
+            threading.Thread(target=executor.spin, daemon=True).start()
+            executors.append(executor)
+        commands = []
+        organizer.create_subscription(Twist, '/cmd_vel', commands.append, 10)
+        cmd_pub = system.create_publisher(Twist, '/robot_2/cmd_vel', 10)
+        move = Twist()
+        move.linear.x = 0.1
+
+        def publish():
+            cmd_pub.publish(move)
+            return any(c.linear.x == 0.1 for c in commands)
+
+        assert wait_for(publish, 20.0)
+        bridge.send_signal(signal.SIGHUP)
+        assert bridge.wait(timeout=10.0) == 0
+        assert wait_for(lambda: commands[-1].linear.x == 0.0, 2.0)
+    finally:
+        if bridge.poll() is None:
+            bridge.kill()
+        for executor in executors:
+            executor.shutdown()
+        rclpy.try_shutdown(context=team)
         rclpy.try_shutdown(context=robot)

@@ -29,6 +29,10 @@ Checks (docs/real_robot_checklist.md lists where each expectation comes from):
   tf       base_footprint -> lidar_link and -> camera_optical_frame exist; odom ->
            base_footprint is current
   lidar    the scan covers the full circle and most beams return a range
+  self     no returns inside the collision monitor's stop zone (the robot standing in the
+           open, they are the robot itself and would hold it for good: the scan angles go
+           into scan_mask_deg of config/real_robot/<robot>_lidar.yaml); the nearest other
+           return is named so an object put ahead or to the left checks the LiDAR direction
   camera   camera_info has intrinsics and matches the image size
   cmd_vel  a driver subscribes; at most one publisher, the safety_watchdog (ADR-0003)
   clock    message stamps are within --max-clock-offset of this machine's clock
@@ -37,7 +41,9 @@ Checks (docs/real_robot_checklist.md lists where each expectation comes from):
 --camera realsense (the default on the real robot) expects the RealSense from
 robot_drivers.launch.py: camera/color/image_raw and camera_info in
 camera_color_optical_frame; --camera sim (default with --use-sim-time) the simulated
-camera: camera/image and camera_info in <robot>/camera_optical_frame.
+camera: camera/image and camera_info in <robot>/camera_optical_frame; --camera none
+leaves the images out (on the edge node over Wi-Fi, where one colour stream is about
+18 MB/s and would hold up everything else, the clock check included).
 
 Exit status 1 when any check fails; warnings do not fail.
 """
@@ -46,10 +52,18 @@ import argparse
 import json
 import math
 import os
+from pathlib import Path
 import statistics
 import time
 
-MIN_RATE_HZ = {'scan': 5.0, 'odom': 20.0, 'image': 10.0}
+import yaml
+
+# The organizers' odometry runs at about 20 Hz (18.2-20.1 Hz measured on 8 December).
+MIN_RATE_HZ = {'scan': 5.0, 'odom': 15.0, 'image': 10.0}
+# The collision monitor's largest stop polygon (nav2_sim.yaml) and how many points in it
+# make it stop.
+STOP_ZONE = ('collision_monitor', 'ros__parameters', 'StopZone', 'turning', 'points')
+STOP_ZONE_MIN_POINTS = 4
 # Image topic, camera_info topic (in the robot namespace) and image frame; {robot} is
 # replaced by the robot ID.
 CAMERAS = {
@@ -95,6 +109,69 @@ def check_scan(report, robot, scans):
                f'scan frame {scan.header.frame_id!r} (expected {expected!r})')
 
 
+def inside(point, polygon):
+    """Return True if the (x, y) point lies inside the polygon (even-odd rule)."""
+    x, y = point
+    result = False
+    for (x1, y1), (x2, y2) in zip(polygon, polygon[1:] + polygon[:1]):
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            result = not result
+    return result
+
+
+def scan_points(scan, pose):
+    """(beam, x, y) of every valid return in base_footprint; pose = LiDAR (x, y, yaw)."""
+    tx, ty, yaw = pose
+    points = []
+    for i, r in enumerate(scan.ranges):
+        if math.isfinite(r) and scan.range_min < r < scan.range_max:
+            a = scan.angle_min + i * scan.angle_increment
+            points.append((i, tx + r * math.cos(a + yaw), ty + r * math.sin(a + yaw)))
+    return points
+
+
+def sectors(scan, beams, margin_deg=2.0):
+    """Group beam indices into [start, end] sectors in degrees in the scan's own frame."""
+    if not beams:
+        return []
+    count = len(scan.ranges)
+    beams = sorted(beams)
+    runs = [[beams[0], beams[0]]]
+    for i in beams[1:]:
+        if i - runs[-1][1] <= 2:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    if len(runs) > 1 and runs[0][0] + count - runs[-1][1] <= 2:  # one run across the seam
+        runs[0][0] = runs.pop()[0]
+    step = math.degrees(scan.angle_increment)
+
+    def degrees(i):
+        return (math.degrees(scan.angle_min) + i * step + 180.0) % 360.0 - 180.0
+
+    low, high = (-margin_deg, margin_deg) if step > 0 else (margin_deg, -margin_deg)
+    return [[round(degrees(a) + low), round(degrees(b) + high)] for a, b in runs]
+
+
+def check_scan_footprint(report, robot, scan, pose, polygon):
+    points = scan_points(scan, pose)
+    hits = [i for i, x, y in points if inside((x, y), polygon)]
+    if hits:
+        level = 'FAIL' if len(hits) >= STOP_ZONE_MIN_POINTS else 'WARN'
+        report.add(level, 'self', f'{len(hits)} returns inside the stop zone, scan angles '
+                   f'{sectors(scan, hits)} deg: with nothing near the robot these are the robot '
+                   'itself and the collision monitor holds it; write them as scan_mask_deg in '
+                   f'config/real_robot/{robot}_lidar.yaml')
+    else:
+        report.add('PASS', 'self', 'no returns inside the stop zone')
+    others = [(math.hypot(x, y), math.degrees(math.atan2(y, x)))
+              for i, x, y in points if not inside((x, y), polygon)]
+    if others:
+        distance, bearing = min(others)
+        report.add('INFO', 'self', f'nearest return {distance:.2f} m at {bearing:+.0f} deg '
+                   '(base_footprint: 0 ahead, +90 left)')
+
+
 def check_camera(report, expected, images, infos):
     if images:
         frame = images[-1].header.frame_id
@@ -137,8 +214,9 @@ def main():
                         help='simulation: skip the clock check')
     parser.add_argument('--max-clock-offset', type=float, default=0.1,
                         help='largest accepted |local clock - message stamp| [s]')
-    parser.add_argument('--camera', choices=sorted(CAMERAS), default=None,
-                        help='camera driver (default: realsense, sim with --use-sim-time)')
+    parser.add_argument('--camera', choices=sorted(CAMERAS) + ['none'], default=None,
+                        help='camera driver (default: realsense, sim with --use-sim-time); '
+                             'none: skip the images')
     parser.add_argument('--json', default=None, help='also write the report as JSON')
     options = parser.parse_args()
     camera = options.camera or ('sim' if options.use_sim_time else 'realsense')
@@ -146,6 +224,7 @@ def main():
                           '<MaxAutoParticipantIndex>200</MaxAutoParticipantIndex>'
                           '</Discovery></Domain></CycloneDDS>')
 
+    from ament_index_python.packages import get_package_share_directory
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
     from rclpy.time import Time
@@ -156,10 +235,11 @@ def main():
     rclpy.init()
     node = rclpy.create_node('robot_preflight')
     robot = options.robot
-    image_topic, info_topic, image_frame = CAMERAS[camera]
-    topics = {'scan': (f'/{robot}/scan', LaserScan), 'odom': (f'/{robot}/odom', Odometry),
-              'image': (f'/{robot}/{image_topic}', Image),
-              'camera_info': (f'/{robot}/{info_topic}', CameraInfo)}
+    topics = {'scan': (f'/{robot}/scan', LaserScan), 'odom': (f'/{robot}/odom', Odometry)}
+    if camera != 'none':
+        image_topic, info_topic, image_frame = CAMERAS[camera]
+        topics.update(image=(f'/{robot}/{image_topic}', Image),
+                      camera_info=(f'/{robot}/{info_topic}', CameraInfo))
     received = {key: [] for key in topics}
     arrivals = {key: [] for key in topics}
     offsets = []
@@ -197,18 +277,33 @@ def main():
             report.add('PASS' if rate >= MIN_RATE_HZ[key] else 'FAIL', 'rates',
                        f'{topic} {rate:.1f} Hz (at least {MIN_RATE_HZ[key]:.0f})')
     check_scan(report, robot, received['scan'])
-    check_camera(report, image_frame.format(robot=robot), received['image'],
-                 received['camera_info'])
+    if camera != 'none':
+        check_camera(report, image_frame.format(robot=robot), received['image'],
+                     received['camera_info'])
     check_odom(report, robot, received['odom'])
 
     base = f'{robot}/base_footprint'
+    lidar_pose = None
     for child in (f'{robot}/lidar_link', f'{robot}/camera_optical_frame'):
         try:
             t = tf_buffer.lookup_transform(base, child, Time())
-            p = t.transform.translation
-            report.add('PASS', 'tf', f'{base} -> {child} at ({p.x:.3f}, {p.y:.3f}, {p.z:.3f})')
+            p, q = t.transform.translation, t.transform.rotation
+            detail = f'{base} -> {child} at ({p.x:.3f}, {p.y:.3f}, {p.z:.3f})'
+            if child.endswith('lidar_link'):
+                yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
+                lidar_pose = (p.x, p.y, yaw)
+                detail += f', yaw {math.degrees(yaw):+.0f} deg'
+            report.add('PASS', 'tf', detail)
         except TransformException as error:
             report.add('FAIL', 'tf', f'{base} -> {child}: {error}')
+    if lidar_pose and received['scan']:
+        nav2 = Path(get_package_share_directory('edgeai_robot_navigation'), 'config',
+                    'nav2_sim.yaml')
+        polygon = yaml.safe_load(nav2.read_text())
+        for key in STOP_ZONE:
+            polygon = polygon[key]
+        check_scan_footprint(report, robot, received['scan'][-1], lidar_pose,
+                             [tuple(p) for p in yaml.safe_load(polygon)])
     try:
         t = tf_buffer.lookup_transform(f'{robot}/odom', base, Time())
         age = node.get_clock().now().nanoseconds * 1e-9 - stamp_s(t.header)
