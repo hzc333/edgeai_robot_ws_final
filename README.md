@@ -151,7 +151,7 @@ pixi install --locked
 pixi run build
 ```
 
-这会执行 `colcon build --symlink-install`，构建全部 10 个包，包括 Gazebo 物理接触检测插件（C++，用 Pixi 自带的编译器）。
+这会执行 `colcon build --symlink-install --base-paths src`，构建 `src/` 下全部 13 个包，包括 Gazebo 物理接触检测插件（C++，用 Pixi 自带的编译器）。只找 `src/`：仓库根目录里放着的其他 ROS 包（例如组织方资料里的示例包）不参与构建和测试。
 
 ### 4.4 检查环境（推荐）
 

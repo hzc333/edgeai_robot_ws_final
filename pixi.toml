@@ -8,11 +8,12 @@ platforms = ["linux-64"]
 version = "0.1.0"
 
 [tasks]
-build = "colcon build --symlink-install"
+# 构建和测试都只找src/下的包：仓库根目录里放着的其他ROS包（例如组织方资料里的示例包）不参与。
+build = "colcon build --symlink-install --base-paths src"
 # 运行全部包的测试；任一测试失败时返回非零（由colcon test-result决定）。需先执行build。
 # 各包按顺序运行，并使用独立的DDS域（默认42，可用EDGEAI_TEST_DOMAIN_ID覆盖）且只在本机通信：
 # 测试会发布/competition/state、急停等全局话题，不能与其他测试、正在运行的仿真或网络中的真机互相干扰。
-test = "bash -c 'source install/setup.bash && export ROS_DOMAIN_ID=${EDGEAI_TEST_DOMAIN_ID:-42} ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST && colcon test --executor sequential --event-handlers console_cohesion+ ; colcon test-result --verbose'"
+test = "bash -c 'source install/setup.bash && export ROS_DOMAIN_ID=${EDGEAI_TEST_DOMAIN_ID:-42} ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST && colcon test --base-paths src --executor sequential --event-handlers console_cohesion+ ; colcon test-result --verbose'"
 validate = "python tools/validate_project_contracts.py"
 check-env = "bash -c 'source install/setup.bash && python tools/check_environment.py'"
 # 感知包是unittest结构，colcon汇总里不显示其用例数；用pytest单独运行（同样隔离DDS域）。
