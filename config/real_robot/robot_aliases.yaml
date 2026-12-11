@@ -4,3 +4,5 @@ aliases:
   Bashful: robot_2
   Dopey: robot_3
   Happy: robot_4
+  # The organizers' 2026-12-11 materials call Happy "Happy-wheels".
+  Happy-wheels: robot_4

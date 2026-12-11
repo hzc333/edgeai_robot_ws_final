@@ -11,11 +11,11 @@
 
 问组织方（邮件或现场群）：
 
-- 本仓库不走 `deploy_student.sh`（他们 12 月 8 日的指南只验收过单个 ament_python 包）：车上要有自己的克隆和 Pixi 环境（`~/edgeai_robot_ws`，约 6 GB，含 ROS 2 Jazzy），不改 `dd2419_ws`。先确认可以这样做；这个目录能不能在 12 日和 13 日之间保留；车上磁盘还剩多少。
-- 车的 CPU 架构（本仓库的环境只有 `linux-64`）；我们的时段能用几台车、哪几台。
+- 本仓库不用他们 12-11 发布的学生环境（`~/student_ws` 和 `deploy_student_v2.sh` 只部署一个 ament_python 包，不跑 colcon；本仓库 13 个包、含 ament_cmake 的接口包，是他们指南里要另外商定的“自定义 colcon 构建”）：车上要有自己的克隆和 Pixi 环境（`~/edgeai_robot_ws`，约 6 GB，含 ROS 2 Jazzy），不改 `dd2419_ws`、`student_ws`，用完整个删掉。先确认可以这样做；车上磁盘还剩多少。他们的邮件要求每次用完删掉本队的文件：问这个目录能不能在 12 日和 13 日之间保留（不能就 13 日开始时重装，见 3.1 节）。
+- 我们的时段能用几台车、哪几台；Dopey 能不能用（12-11 的发布版没有验收它）。
 - 组织方的速度适配器在 `/cmd_vel` 停发后会不会自己停车。
 - 他们的三个静态 TF 里有没有 `base_link → lidar_link`；雷达的安装位置和朝向（本仓库 URDF 里的雷达位置是模型值，没在实车上核对过）。
-- 他们 8 日测试用的热点名和密码：我们的手机热点设成一样，车开机就会自动连上。否则车第一次连我们的热点要在车上本地选 Wi-Fi（指南里是接显示器和键盘）：现场有没有显示器和键盘，或者组织方能不能帮忙连。
+- 他们 8 日、11 日测试用的热点名和密码：我们的手机热点设成一样，车开机就会自动连上。否则车第一次连我们的热点要在车上本地选 Wi-Fi（指南里是接显示器和键盘）：现场有没有显示器和键盘，或者组织方能不能帮忙连。
 - 他们的 STOP 只发一次零速，我们的看门狗每秒发 20 次命令，车在动时会马上盖过它；比赛时他们打算怎么停我们的车。
 
 笔记本（边缘侧）：
@@ -25,7 +25,7 @@
   - 允许的连接数至少 5（笔记本加 4 台车）；
   - 关掉“无设备连接时自动关闭热点”，手机一直插着充电；
   - 用 2.4 GHz 或兼容模式（iPhone 打开“最大兼容性”）：车的网卡可能看不到 5 GHz 的热点；
-  - 热点名和密码最好设成组织方 8 日测试用的那个（上面问组织方的第 5 条）。
+  - 热点名和密码最好设成组织方测试时用的那个（上面问组织方的第 5 条）。
   手机热点常常不转发组播：现场笔记本看不到车上的话题时，在 `cyclonedds_team.xml` 里按注释加 `Peers`（每台机器当前的 IP，不提交）。车上装环境走 2.1 节离线装：笔记本和车之间的拷贝只走本地 Wi-Fi，不耗手机流量。
 - [ ] 笔记本的 Pixi 包缓存完整（`du -sh ~/.cache/rattler/cache/pkgs` 约 6.2 GB），不要 `pixi clean cache`：2.1 节离线装要用它。
 - [ ] 用密钥能 SSH 到 L4 容器；和负责模型的队员约好 13 日时段内 L4 上的 Qwen3-14B 服务（第 3 节）。
@@ -36,20 +36,24 @@
 
 ## 1. 每个终端的环境（两天都一样）
 
-笔记本和每台车上，本仓库的每个终端先执行（团队域 42，不能是 0、2、3、5；车上 `pixi` 不在 `PATH` 里时先 `export PATH=$HOME/.pixi/bin:$PATH`，或者用 2.1 节拷过去的 `~/edgeai_robot_ws/.bin/pixi`）：
+笔记本和每台车上，本仓库的每个终端先执行（团队域 42，不能是 0、2、3、5）。车上用新开的 SSH 终端，不用组织方的 R1–R3，先执行 `export PATH=$HOME/.pixi/bin:$PATH; unset CONDA_OVERRIDE_CUDA`：Happy 上组织方的 `~/robot_startup/bin/pixi` 是给他们硬件栈用的旧版 pixi，还带 CUDA 设置。用 2.1 节拷过去的 pixi 时，把下面的 `pixi` 换成 `~/edgeai_robot_ws/.bin/pixi`。
 
 ```bash
-cd ~/edgeai_robot_ws && pixi shell
+cd ~/edgeai_robot_ws && pixi shell --frozen
 source install/setup.bash
 export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
 # CycloneDDS 固定用默认路由的网卡（热点那张）：不指定时它在几张网卡之间随便选，笔记本的 docker0 也在候选里
 iface=$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}'); echo "DDS: $iface"
 export CYCLONEDDS_URI="file://$HOME/edgeai_robot_ws/config/real_robot/cyclonedds_team.xml,<CycloneDDS><Domain><General><Interfaces><NetworkInterface name=\"$iface\"/></Interfaces></General></Domain></CycloneDDS>"
+# 车上再加：ROS 日志写进本仓库目录（默认在共用账号的 ~/.ros/log），收尾时和目录一起删掉
+export ROS_LOG_DIR=$HOME/edgeai_robot_ws/log/ros
 ```
 
-车号对照（`config/real_robot/robots.yaml`）：robot_1 Grumpy（域 5）、robot_2 Bashful（0）、robot_3 Dopey（3）、robot_4 Happy（2）。组织方的硬件栈（R1 终端）由组织方或按他们的指南启动，我们不改它。
+车上本仓库的命令都在 `~/edgeai_robot_ws` 里运行：运行记录写在当前目录下的 `runs/`，在别的目录启动会把文件留在那里，收尾时删不到。
 
-结束或重启前：各终端 Ctrl+C，`pgrep -af edgeai_robot_ws` 没有输出再继续；有残留就按 PID 停掉（特别是 `slam_runner`、`slam_toolbox`）。不用 `killall python`、`pkill ros2`，不碰组织方的 R1、R2 进程。
+车号对照（`config/real_robot/robots.yaml`）：robot_1 Grumpy（域 5）、robot_2 Bashful（0）、robot_3 Dopey（3）、robot_4 Happy（组织方 12-11 的材料里叫 Happy-wheels，2）。组织方的硬件栈（R1 终端）由组织方或按他们的指南启动，我们不改它。
+
+结束或重启前：各终端 Ctrl+C，`pgrep -af edgeai_robot_ws` 除了 `_ros2_daemon` 没有别的输出再继续；有残留就按 PID 停掉（特别是 `slam_runner`、`slam_toolbox`）。不用 `killall python`、`pkill ros2`，不碰组织方的 R1、R2 进程。收尾时还要停 `ros2 daemon`、删掉车上的目录（2.7 节）。
 
 ## 2. 第一天（12 日）：单车打通
 
@@ -60,39 +64,41 @@ export CYCLONEDDS_URI="file://$HOME/edgeai_robot_ws/config/real_robot/cyclonedds
 在每台要用的车上先看：
 
 ```bash
-uname -m                     # 必须是 x86_64
+uname -m                     # 必须是 x86_64（Grumpy、Bashful、Happy 已知是）
 df -h ~                      # 至少留 10 GB
-command -v pixi || export PATH=$HOME/.pixi/bin:$PATH   # 组织方的 pixi 可能不在 PATH 里
+export PATH=$HOME/.pixi/bin:$PATH; unset CONDA_OVERRIDE_CUDA   # 组织方的 ~/.pixi/bin/pixi；Happy 上不用 ~/robot_startup/bin/pixi
 pixi --version
 ```
 
-**离线装（推荐，车不需要外网）**：仓库和 Pixi 包都从笔记本拷过去，再在车上装；包缓存约 6.2 GB、15 万个文件，走热点要几分钟，之后在车上安装和编译都不用联网。笔记本上（`<车>` 是 `<登录名>@<IP>`）：
+**离线装（推荐，车不需要外网；组织方 12-11 测试时车上解析 prefix.dev 的 DNS 失败过）**：仓库和 Pixi 包都从笔记本拷过去，再在车上装；包缓存约 6.2 GB、15 万个文件，`ssh -C` 压缩后实际传约 1.9 GB（笔记本压缩要 2–3 分钟 CPU），用时取决于热点速度，几台车同时拷会分带宽。之后在车上安装和编译都不用联网。笔记本上（`<车>` 是 `<登录名>@<IP>`）：
 
 ```bash
 git -C ~/edgeai_robot_ws archive HEAD | ssh <车> 'mkdir -p edgeai_robot_ws && tar -C edgeai_robot_ws -xf -'
-tar -C ~/.cache/rattler/cache -cf - pkgs | ssh <车> 'mkdir -p edgeai_robot_ws/.pixi-cache && tar -C edgeai_robot_ws/.pixi-cache -xf -'
+tar -C ~/.cache/rattler/cache -cf - pkgs | ssh -C <车> 'mkdir -p edgeai_robot_ws/.pixi-cache && tar -C edgeai_robot_ws/.pixi-cache -xf -'
 ```
 
 `git archive` 只拷提交过的文件（未跟踪的文件，比如组织方带密码的资料，不会过去）；要带上现场改动，先在笔记本上提交（不用推送），再重拷一次。车上：
 
 ```bash
-cd ~/edgeai_robot_ws && PIXI_CACHE_DIR=$PWD/.pixi-cache pixi install --frozen && pixi run build
+cd ~/edgeai_robot_ws && PIXI_CACHE_DIR=$PWD/.pixi-cache pixi install --frozen && pixi run --frozen build
 ```
 
-**在线装（车能上网时）**：
+**在线装（车能上网时）**：下载约 1.4 GB，缓存同样放在本仓库目录里（不进车上共用的 `~/.cache/rattler`，删目录时一起删掉）：
 
 ```bash
 git clone https://github.com/hzc333/edgeai_robot_ws_final.git ~/edgeai_robot_ws
-cd ~/edgeai_robot_ws && pixi install && pixi run build
+cd ~/edgeai_robot_ws && PIXI_CACHE_DIR=$PWD/.pixi-cache pixi install --frozen && pixi run --frozen build
 ```
 
-`pixi install` 报 lock file 的版本不支持（本仓库的 `pixi.lock` 是第 7 版，笔记本上是 pixi 0.83.0）时，不要升级或重装车上组织方的 pixi，把笔记本的拷过去单独用：车上 `mkdir -p ~/edgeai_robot_ws/.bin`，笔记本上 `scp ~/.pixi/bin/pixi <登录名>@<IP>:edgeai_robot_ws/.bin/pixi`，车上 `chmod +x ~/edgeai_robot_ws/.bin/pixi`；之后车上所有的 `pixi` 都换成 `~/edgeai_robot_ws/.bin/pixi`（包括第 1 节的 `pixi shell`）。
+`pixi install` 报 lock file 的版本不支持（本仓库的 `pixi.lock` 是第 7 版，笔记本上是 pixi 0.83.0）时，先看 `command -v pixi` 是不是 `~/.pixi/bin/pixi`：组织方 12-11 的学生环境也是第 7 版，是用这个 pixi 装的。仍然不行，不要升级或重装车上组织方的 pixi，把笔记本的拷过去单独用：车上 `mkdir -p ~/edgeai_robot_ws/.bin`，笔记本上 `scp ~/.pixi/bin/pixi <登录名>@<IP>:edgeai_robot_ws/.bin/pixi`，车上 `chmod +x ~/edgeai_robot_ws/.bin/pixi`；之后车上所有的 `pixi` 都换成 `~/edgeai_robot_ws/.bin/pixi`（包括第 1 节的 `pixi shell --frozen`）。
 
 通过：`build` 13 个包都完成。装不上（架构不对、磁盘不够）时用 `real_robot_deploy.md` 第 4 节末尾的备用方案：桥和软件栈都在笔记本上跑，每台车一个终端，只适合一两台车、短时间测试。
 
 等拷贝和安装的时候，在笔记本上开好第 1 节的终端，确认笔记本 `ros2 topic list` 能用。
 
 ### 2.2 接入一台车（0:45–1:15，robot_1）
+
+起桥之前，组织方的硬件栈和通信都在运行时，请组织方（或按他们指南第 5 节在 R3）记下这台车的基线：节点列表，`/cmd_vel` 和 `/phidgets/motor/duty_cycles` 的发布者。收尾时（2.7 节）他们对照这份基线确认本队的节点都停了。
 
 车上终端 A：
 
@@ -239,22 +245,31 @@ python tools/competition_operator.py export --stage 1 --run-id $run_id
 
 ### 2.7 收尾（3:40–4:00）
 
+- 第 1 节的方法停掉所有进程，再在本仓库的一个车上终端 `ros2 daemon stop`，`pgrep -af edgeai_robot_ws` 没有任何输出；
 - 相机、雷达文件和 `test_arena.yaml` 的改动拷回笔记本提交（推送前确认）；
 - 把车上的 `runs/<run_id>/`（检测记录）拷回笔记本：`scp -r <车>:edgeai_robot_ws/runs/<run_id> runs/`；
 - 记下：odom 偏差、停车测试结果、TF 差异、检测距离、SLAM 问题，晚上据此改 `nav2_real.yaml` 和 SLAM 参数，并用录包离线验证；
-- 第 1 节的方法停掉所有进程，车停稳后交还。
+- 拷回的文件在笔记本上核对过之后，退出 `pixi shell`，在车上普通的 SSH 终端删掉本仓库的目录（组织方的邮件要求；他们同意保留到 13 日时跳过）：
+
+  ```bash
+  cd ~ && rm -rf ~/edgeai_robot_ws && test ! -e ~/edgeai_robot_ws && echo removed
+  ```
+
+- 车停稳后交还组织方，由他们按指南第 7 节核对：STOP 后零速、车不动，节点和 `/cmd_vel` 的发布者回到 2.2 节记下的基线。
 
 ## 3. 第二天（13 日）：多车联调和 Stage 3
 
-开始前（前一天晚上）：前一天的改动已推到 final/main；每台车更新代码后 `pixi run build`（在线装的车 `git pull`，离线装的车在笔记本上重跑 2.1 节的 `git archive` 那一行）；L4 上的 Qwen3-14B 服务时段已约好。
+开始前（前一天晚上）：前一天的改动已推到 final/main，笔记本上 `git pull`、`pixi run build`；L4 上的 Qwen3-14B 服务时段已约好。
 
-### 3.1 所有车接入（0:00–0:30）
+### 3.1 装环境、所有车接入（0:00–0:45）
 
-每台车照 2.2 节起桥和 preflight（`robot_id` 换成该车），没量过相机的车照 2.4 节量好写文件。照 2.3 节在低速下做一次停车测试。
+车上没有本仓库的目录时（12 日收尾时删了，或者这台车第一次用），照 2.1 节装（几台车同时拷，一台装完就开始接入）。组织方同意保留目录的车只更新代码：在笔记本上重跑 2.1 节的 `git archive` 那一行（在线装的车 `git pull`），车上再 `pixi run --frozen build`。
 
-### 3.2 双车 Task 1、交接、Task 2A（0:30–2:00）
+每台车照 2.2 节请组织方记基线、起桥和 preflight（`robot_id` 换成该车），没量过相机的车照 2.4 节量好写文件。照 2.3 节在低速下做一次停车测试。
 
-robot_1、robot_2 摆在 `midterm_robot_1`、`midterm_robot_2`；有第 3、4 台车时摆在 `start_robot_3`、`start_robot_4`（(1.9, 0.5)、(2.6, 0.5)），两条启动命令都加 `parked_robots:=robot_3,robot_4`。
+### 3.2 双车 Task 1、交接、Task 2A（0:45–2:00）
+
+robot_1、robot_2 摆在 `midterm_robot_1`、`midterm_robot_2`；有第 3、4 台车时摆在 `start_robot_3`、`start_robot_4`（(1.9, 0.5)、(2.6, 0.5)），两条启动命令都加 `parked_robots:=robot_3,robot_4`。Dopey（robot_3）不能用、只有 Happy 时只加 `parked_robots:=robot_4`。
 
 照 2.6 节启动边缘侧和每台车（每台车一个 `side:=robots robot:=robot_N`，都加同样的 `arena_file` 和 `run_id`；前一两次保留限速，正常后去掉或调到 0.2 m/s）。阶段命令依次：
 
@@ -336,7 +351,7 @@ python tools/competition_operator.py export --stage 3 --run-id $run_id
 
 ### 3.5 收尾（3:30–4:00）
 
-照 2.7 节：拷回每台车的 `runs/<run_id>/` 和笔记本上的 `runs/<run_id>/submission/`，记下问题，停掉所有进程，交还车辆。
+照 2.7 节：拷回每台车的 `runs/<run_id>/` 和笔记本上的 `runs/<run_id>/submission/`，记下问题，停掉所有进程和 `ros2 daemon`，删掉每台车上的 `~/edgeai_robot_ws`，交还车辆。
 
 ## 4. 现场问题对照
 
@@ -350,7 +365,9 @@ python tools/competition_operator.py export --stage 3 --run-id $run_id
 | 车不动 | 看门狗日志里关门的原因（`edge_connection_lost`、`phase_*`、`estop`）；限速是否太低让电机进了死区 |
 | 检测不到标记 | `marker_probe` 的字典和 ID；相机文件的位置和俯仰角；标记在 0.75 m 以内可能看不全 |
 | 解释器每条都失败 | 隧道和 `curl .../health`；不需要模型时设 `EDGEAI_MODEL_MODE=stacked` |
-| `pixi install` 报 lock file 版本不支持 | 车上的 pixi 太旧：用从笔记本拷过去的 `~/edgeai_robot_ws/.bin/pixi`（2.1 节），不升级组织方的 |
+| `pixi install` 报 lock file 版本不支持，或报 CUDA（`__cuda`） | `command -v pixi` 应是 `~/.pixi/bin/pixi`：Happy 上 `~/robot_startup/bin/pixi` 是组织方硬件栈用的旧版、带 CUDA 设置，新开 SSH 终端按第 1 节设 `PATH`、`unset CONDA_OVERRIDE_CUDA`。仍然不行才用从笔记本拷过去的 `~/edgeai_robot_ws/.bin/pixi`（2.1 节），不升级组织方的 |
+| `pixi install` 下载失败（解析不了 `prefix.dev`） | 车上的 DNS 或网络：改用 2.1 节的离线装，不改车上的网络设置 |
+| 删目录前 `pgrep -af edgeai_robot_ws` 还有输出 | 多半是 `_ros2_daemon`：在本仓库的车上终端 `ros2 daemon stop`；别的按 PID `kill -INT`，不用宽泛的 `pkill` |
 | 车原地不动，碰撞监视器一直停车 | preflight 的 `self` 行：雷达打到车身，把扫描角度写进 `robot_N_lidar.yaml` 的 `scan_mask_deg`（2.2 节） |
 | 地图转着长、墙有重影，障碍物出现在车的另一侧 | 雷达朝向：preflight 的 `nearest` 方位（2.2 节），改 `lidar_yaw` |
 | 热点很卡、笔记本上的话题时断时续 | 笔记本上别订阅相机图像（RViz 的图像显示、对图像话题 `ros2 topic hz`）：一路彩色图约 18 MB/s；笔记本上的 preflight 加 `--camera none` |

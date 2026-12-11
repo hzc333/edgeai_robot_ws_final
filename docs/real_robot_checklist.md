@@ -1,6 +1,6 @@
 # 实机接入清单
 
-本仓库目前只在 Gazebo 里运行过。这份清单列出仿真里默认成立、换到实机必须测量、标定或决定的事项，以及第一次上机的顺序。组织方的实机环境（2026-12-08 的 Robot Deployment Guide）见 `real_robot_deploy.md` 第 0 节：每台车上由组织方运行硬件栈（里程计、传感器、速度适配器），每台车在自己的 ROS 域，本系统经 `organizer_bridge` 接入。
+本仓库目前只在 Gazebo 里运行过。这份清单列出仿真里默认成立、换到实机必须测量、标定或决定的事项，以及第一次上机的顺序。组织方的实机环境（2026-12-08 的 Robot Deployment Guide 和 2026-12-11 的学生环境发布版）见 `real_robot_deploy.md` 第 0 节：每台车上由组织方运行硬件栈（里程计、传感器、速度适配器），每台车在自己的 ROS 域，本系统经 `organizer_bridge` 接入。
 
 硬件（规则书 2.1）：差速底盘，Phidgets 4A DC 电机控制器和 VINT Hub，Pololu 50:1 电机带 64 CPR 编码器（规则书注释为输出轴每转 3200 计数，去年的参考实现用 48×64=3072），BaneBots 3 7/8 英寸轮，Intel RealSense D435i，SLAMTEC RPLIDAR（A1），Phidgets IMU，Intel NUC11 加 GT 1030。
 

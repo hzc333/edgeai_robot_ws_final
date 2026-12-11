@@ -160,6 +160,8 @@ def test_robot_table_gives_the_organizer_domains_and_matches_the_aliases(tmp_pat
     assert {real_robot.robot_domain(config, rid) for rid in robots} == {0, 2, 3, 5}
     assert real_robot.robot_domain(config, 'robot_1', '7') == 7
     aliases = yaml.safe_load((config / 'real_robot/robot_aliases.yaml').read_text())['aliases']
-    assert aliases == {entry['name']: rid for rid, entry in robots.items()}
+    # Every robot's name is an alias of it; extra aliases (other spellings) name a known robot.
+    assert {entry['name']: rid for rid, entry in robots.items()}.items() <= aliases.items()
+    assert set(aliases.values()) <= set(robots)
     with pytest.raises(RuntimeError):
         real_robot.robot_domain(tmp_path, 'robot_1')
