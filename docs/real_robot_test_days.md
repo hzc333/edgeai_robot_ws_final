@@ -277,6 +277,14 @@ python tools/competition_operator.py export --stage 2 --run-id $run_id
 
 记下 Stage 2 的派车时间线，作为测试后阶段 2 分配优化的依据（第 5 节）：`runs/<run_id>/submission/stage2/task_allocation.csv` 是每次派车的时刻和车，`rescue_results.csv` 是每个目标的完成时刻。对照着看：有没有车闲着、C 目标从可以派到真正开始等了多久、最后一个目标完成用了多少秒。有 3、4 台车时，场地和标记不动，带 `parked_robots:=robot_3,robot_4` 和不带各完整跑一次（Task 1 加 Task 2A，每次新的 `run_id`），比较两次 Stage 2 的完成时间；目标由每次的 Task 1 检测得到，可能略有不同，比较时一起看。
 
+**可选：双车探索。** 上面一轮通过、时间也够时，用新的 `run_id` 再跑一轮 Task 1 和交接，边缘侧和两台车的启动命令都加 `explorers:=2`：robot_2 也探索，在自己车上跑一套 SLAM（起点 `midterm_robot_2`），不再停车。和单车那轮对比：
+
+- Stage 1 地图（`export --stage 1` 的 `map.pgm`）：有没有双层墙、两张图拼接处有没有错位；
+- 目标是否找全、第一次看到每个目标的时间（`runs/<run_id>/detections/` 里的记录）；
+- 交接后两台车是否都定位收敛（`task2a` 能进入）。
+
+这一轮决定决赛用单车还是双车；有问题就继续用单车，不加 `explorers:=2` 时双车的代码不起作用。
+
 ### 3.3 Stage 3：接 L4 上的模型（2:00–3:00）
 
 L4 上由负责模型的队员启动 llama-server（`src/edgeai_mission_interpreter/README.md` 的「本地模型」）。起服务时显式设 `EDGEAI_MODEL=E`：L4 上较早的副本默认是模型 C。日志要看到 `sha256 ok for 1 file(s)`（模型 C 是 3 个文件）和 `offloaded` 全部层。笔记本开隧道，把本机 18085 端口（解释器固定连 `http://127.0.0.1:18085`）接到 L4 上的服务端口：
@@ -352,4 +360,4 @@ python tools/competition_operator.py export --stage 3 --run-id $run_id
 ## 5. 测试后待办
 
 - **阶段 2 分配优化**：现在每一轮按目标编号顺序给目标分车，车不够时协同目标（C）排在后面：几个 S 目标各占一台车后，剩下的一台凑不够 C 目标要的两台，只能闲着等，C 目标就成了最后完成的那个。只有两台车时“C 先派”反而可能更慢，所以要按空闲车数决定先派哪类（`edgeai_task_coordinator` 的 `mission_execution._dispatch_ready`）。规则书按阶段 2 的完成时间给效率分。用 3.2 节记下的实机时间线决定做不做、怎么做，改完在四车仿真里对比完成时间。
-- **阶段 1 双车探索**（规则允许 1 或 2 台，不额外加分）：只在实测的单车 Task 1 在 6 分钟内覆盖不了场地时才考虑，先试提高限速和调探索参数。要改的有：第二台车也跑 SLAM、两张图合并成一张全局地图、两台车分到不同的前沿、robot_2 的 SLAM 到 AMCL 交接、把移动中的另一台车从地图里清掉；ADR-0001 列的升级条件还没有满足。
+- **阶段 1 双车探索**：已实现为可选模式（`task1.launch.py explorers:=2`，默认单车；ADR-0001 的补充），仿真里两个练习场的完整流程都通过，实车还没测。按 3.2 节 13 日的对比结果决定决赛用单车还是双车。
