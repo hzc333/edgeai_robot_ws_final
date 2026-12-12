@@ -17,9 +17,12 @@
 Frontier exploration completes the LiDAR map, not the camera's view: a marker on a wall
 that robot_1 only drove past sideways never enters the 60 degree camera image (practice
 arena seed 5). A surface cell (occupied, with a free neighbour) counts as seen once a
-camera ray reached it within max_range_m and hit it at most max_incidence_rad off its
-normal: a marker must be seen roughly face-on to be read. Cells are remembered by their
-map position, so they stay seen while SLAM grows or shifts the grid.
+camera ray reached it within max_range_m (and no closer than min_range_m) and hit it at
+most max_incidence_rad off its normal: a marker must be seen roughly face-on to be read.
+A level camera low on the robot sees only the lower part of a marker close by (the real
+robots' camera, 0.105 m up and level, sees all of a 0.35 m high marker from about 0.82 m):
+min_range_m keeps such views from counting. Cells are remembered by their map position,
+so they stay seen while SLAM grows or shifts the grid.
 
 After the frontier search, plan_views picks poses on reachable goal cells that see the
 most unseen surface, greedily, like next-best-view planners for visual search.
@@ -104,13 +107,15 @@ class CameraCoverage:
     def __init__(self, fov_rad=math.radians(50), max_range_m=2.0,
                  max_incidence_rad=math.radians(60), offset_m=0.0875,
                  ray_step_rad=math.radians(1.0), object_size_m=0.4,
-                 object_incidence_rad=math.radians(35)):
-        if not (0 < fov_rad < math.pi and max_range_m > 0 and 0 < max_incidence_rad
+                 object_incidence_rad=math.radians(35), min_range_m=0.0):
+        if not (0 < fov_rad < math.pi and 0 <= min_range_m < max_range_m
+                and 0 < max_incidence_rad
                 <= math.pi / 2 and ray_step_rad > 0 and object_size_m >= 0
                 and 0 < object_incidence_rad <= math.pi / 2):
             raise ValueError('invalid camera coverage parameters')
         self.fov = fov_rad
         self.range = max_range_m
+        self.min_range = min_range_m
         self.incidence = max_incidence_rad
         self.offset = offset_m
         self.ray_step = ray_step_rad
@@ -144,7 +149,8 @@ class CameraCoverage:
         for index in range(rays + 1):
             angle = yaw - self.fov / 2 + index * self.fov / rays
             cell = cast(grid, cx, cy, angle, self.range)
-            if cell is not None and self.readable(grid, cell, angle):
+            if (cell is not None and math.dist((cx, cy), grid.world(cell)) >= self.min_range
+                    and self.readable(grid, cell, angle)):
                 self.seen.add(cell_key(grid, cell))
 
     def unseen(self, grid):
@@ -185,7 +191,9 @@ def plan_views(grid, coverage, reachable, robot_xy, spacing_m=0.3, min_cells=3,
         for index in range(rays):
             angle = -math.pi + index * ray_step_rad
             hit = cast(grid, x, y, angle, coverage.range)
-            if hit in targets and coverage.readable(grid, hit, angle):
+            # The camera sits offset ahead of x, y, towards the surface it looks at.
+            if (hit in targets and math.dist((x, y), grid.world(hit)) - coverage.offset
+                    >= coverage.min_range and coverage.readable(grid, hit, angle)):
                 hits.append((angle, hit))
         if not hits:
             continue

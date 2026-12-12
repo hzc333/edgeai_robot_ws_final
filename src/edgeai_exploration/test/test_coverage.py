@@ -60,6 +60,27 @@ def test_camera_sees_only_the_wall_it_faces_within_range():
     assert seen_walls(grid, far) == set()
 
 
+def test_a_wall_too_close_for_a_level_camera_does_not_count():
+    grid = room()
+    coverage = CameraCoverage(max_range_m=2.0, min_range_m=0.85)
+    # East wall cells centre at x 1.975: the camera, 0.0875 m ahead, is 0.69 m from it
+    # straight ahead and at most 0.76 m along the edge rays of the 50 degree view.
+    coverage.observe(grid, 1.2, 1.0, 0.0)
+    assert seen_walls(grid, coverage) == set()
+    coverage.observe(grid, 0.6, 1.0, 0.0)               # backed off: 1.29 m
+    assert seen_walls(grid, coverage) == {'east'}
+    # Views keep the camera at least min_range_m from what they are meant to see.
+    reachable = {(x, y) for x in range(8, 32) for y in range(8, 32)}
+    for x, y, heading, _ in plan_views(grid, CameraCoverage(min_range_m=0.85), reachable,
+                                       (1.0, 1.0)):
+        camera = (x + 0.0875 * math.cos(heading), y + 0.0875 * math.sin(heading))
+        wall = min(camera[0], camera[1], 1.95 - camera[0], 1.95 - camera[1])
+        facing = [d for d, a in ((camera[0], 180), (1.95 - camera[0], 0),
+                                 (camera[1], -90), (1.95 - camera[1], 90))
+                  if abs((math.degrees(heading) - a + 180) % 360 - 180) <= 25]
+        assert wall >= 0 and all(d >= 0.8 for d in facing)
+
+
 def test_a_wall_seen_at_a_grazing_angle_does_not_count():
     grid = room(80, 12)
     coverage = CameraCoverage(fov_rad=math.radians(10), max_range_m=4.0,

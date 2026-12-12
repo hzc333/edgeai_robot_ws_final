@@ -180,8 +180,11 @@ def setup(context):
         # so the simulation's 0.30 m wall clearance and goal margins left no reachable
         # frontier at the start. At the organizers' 0.15 m/s and slow in-place turns a goal
         # across mapped floor takes 25-37 s, which the 20 s no-growth limit ended early.
+        # Their level camera, 0.105 m up, sees all of a 0.35 m high marker only from about
+        # 0.82 m (vertical field of view +-21.6 deg): closer views do not count as seen.
         explorer.update(clearance_m=0.22, unknown_clearance_m=0.10,
-                        fallback_goal_margin_m=0.10, no_progress_timeout_s=60.0)
+                        fallback_goal_margin_m=0.10, no_progress_timeout_s=60.0,
+                        coverage_min_range_m=0.85)
     edge = [
         Node(package='edgeai_system_manager', executable='system_manager', output='screen',
              parameters=[shared, manager]),

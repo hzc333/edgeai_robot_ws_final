@@ -69,7 +69,8 @@ class ExplorationCoordinator(Node):
                             ('viewpoints_file', ''), ('viewpoint_dwell_s', 2.0),
                             ('return_pose_id', ''), ('return_retries', 3),
                             ('camera_coverage', True), ('coverage_fov_deg', 50.0),
-                            ('coverage_range_m', 2.0), ('coverage_max_views', 10),
+                            ('coverage_range_m', 2.0), ('coverage_min_range_m', 0.0),
+                            ('coverage_max_views', 10),
                             ('coverage_min_cells', 3), ('coverage_reserve_s', 90.0),
                             ('coverage_rounds', 4), ('coverage_spacing_m', 0.15),
                             ('partner_robot_ids', ''), ('partner_separation_m', 1.0),
@@ -210,7 +211,8 @@ class ExplorationCoordinator(Node):
         self.coverage_rounds = 0
         self.coverage = CameraCoverage(
             math.radians(self.get_parameter('coverage_fov_deg').value),
-            self.get_parameter('coverage_range_m').value)
+            self.get_parameter('coverage_range_m').value,
+            min_range_m=self.get_parameter('coverage_min_range_m').value)
         self.start_ns = self.get_clock().now().nanoseconds
         self.last_ns = self.start_ns
         self.last_run = self.state.run_id
