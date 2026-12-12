@@ -59,7 +59,22 @@ export ROS_LOG_DIR=$HOME/edgeai_robot_ws/log/ros
 
 ### 2.1 装环境（0:00–0:45，两台车同时装）
 
-先把车连上手机热点：车上本地终端 `hostname -I` 记下 IP（每次重连后再查；手机热点每次可能分到不同的 IP），然后从笔记本 `ssh <登录名>@<IP>`（登录名和密码按组织方的表，自己输入）。
+先把车连上手机热点：车上本地终端 `hostname -I` 记下 IP（每次重连后再查；手机热点每次可能分到不同的 IP），然后从笔记本 `ssh <登录名>@<IP>`（登录名和密码按组织方的表，自己输入）。车是 Wi-Fi 客户端，自己不开热点：开机时它连组织方测试用过的热点，连不上就要接显示器在桌面上选（显示器接 NUC 下面独立显卡的 HDMI 口）。第一次连一台车时 SSH 问主机密钥，要完整输入 `yes`。
+
+每台车要开好几个终端，还要拷文件：笔记本的 `~/.ssh/config` 里给每台车写一段，登录一次后同一台车的连接复用、不再输密码（只在笔记本本地；不往车上放公钥，那是共用账号）：
+
+```
+Host grumpy
+    HostName <IP>
+    User grumpy
+    PreferredAuthentications password,keyboard-interactive
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 4h
+    ServerAliveInterval 15
+```
+
+之后 `ssh grumpy`、`scp ... grumpy:...`，下面的 `<车>` 也写成 `grumpy`。IP 变了改 `HostName`。
 
 在每台要用的车上先看：
 
@@ -97,6 +112,13 @@ cd ~/edgeai_robot_ws && PIXI_CACHE_DIR=$PWD/.pixi-cache pixi install --frozen &&
 等拷贝和安装的时候，在笔记本上开好第 1 节的终端，确认笔记本 `ros2 topic list` 能用。
 
 ### 2.2 接入一台车（0:45–1:15，robot_1）
+
+组织方的硬件栈没在运行时（`pgrep -af 'robot_start|odometry_node|velocity_adapter'` 没有输出），经组织方同意按他们的指南在车上一个单独的 `tmux` 窗口里启动，**不要接 `| tee`**：Ctrl+C 会连带停掉 `tee`，启动器来不及收尾，传感器、里程计、速度适配器的进程会留下来没人管（日志本来就写在 `~/robot_logs/`）：
+
+```bash
+tmux new-session -s r1 -c ~/robot_startup
+./robot_start.sh --all        # 在 r1 里；停止时在 r1 里 Ctrl+C，等它打出 All launched process groups exited
+```
 
 起桥之前，组织方的硬件栈和通信都在运行时，请组织方（或按他们指南第 5 节在 R3）记下这台车的基线：节点列表，`/cmd_vel` 和 `/phidgets/motor/duty_cycles` 的发布者。收尾时（2.7 节）他们对照这份基线确认本队的节点都停了。
 
@@ -189,7 +211,9 @@ ros2 bag record --storage mcap -o runs/robot1-slam-input-1212 \
 
 ### 2.6 单车整套 Task 1（2:45–3:40）
 
-摆车：robot_1 放在起点 `midterm_robot_1`（场地坐标 (0.5, 0.5)，原点在场地左下角，车头朝 +y）。场地的起始区不同时，先改 `config/arenas/test_arena.yaml` 里的 `localization.start_poses`，所有机器用同一份文件。
+摆车：robot_1 放在起点 `midterm_robot_1`（场地坐标 (0.5, 0.5)，原点在场地左下角；站在这个角上面朝场内，右手边的墙是 +x、左手边的墙是 +y；车头朝 +y，车的中心离两面墙各 0.5 m：车尾在轴后 0.315 m，导航还要 0.10 m 余量）。场地的起始区不同时，先改 `config/arenas/test_arena.yaml` 里的 `localization.start_poses`，所有机器用同一份文件。起点周围到场地中间要留至少 0.6 m 宽的通道。
+
+**每次运行前让里程计归零**：本系统把组织方 `/odom` 的原点当成车的起点，而组织方的里程计从硬件栈启动起一直累计（开车测试、搬车都算）。车摆好以后，在 r1 窗口 Ctrl+C 停掉硬件栈、再 `./robot_start.sh --all` 起来，确认 `/odom` 的位置是 0 再启动下面的命令；启动后 `/robot_1/state` 的位置应是 (0.5, 0.5)。不归零时整张地图会偏，探索一开始就报 `no_reachable_frontiers`。
 
 停掉第 2.2–2.5 节的终端（整套启动会自己起桥和软件栈）。所有机器用同一个 `run_id`：
 
@@ -210,8 +234,10 @@ robot_1（`run_id` 抄笔记本上的值）：
 ```bash
 ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots robot:=robot_1 \
   scenario:=midterm rescue:=frozen run_id:=$run_id run_mode:=development \
-  arena_file:=arenas/test_arena.yaml max_linear_cap_mps:=0.1 max_angular_cap_radps:=0.3
+  arena_file:=arenas/test_arena.yaml max_linear_cap_mps:=0.15 max_angular_cap_radps:=0.5
 ```
+
+限速取组织方速度适配器的上限（它把命令截在 0.15 m/s、0.5 rad/s，开环，低于约 0.055 m/s 车不动），再高也没用；`simulation:=false` 时导航和探索自动用实车的参数（`nav2_real.yaml`、`task1.launch.py` 的 `robot_profile`）。
 
 robot_2：`scenario:=midterm` 总是带 robot_2（停在 `midterm_robot_2`），它没有状态时 `start` 会被拒绝（`robot_2 state missing/stale`）。有第二台车就照上面在它上面起 `robot:=robot_2`（不用限速，它不动）；只有一台车时，在笔记本上另开一个终端用假底盘代替，它不接任何车，只报告停在起点的状态：
 
@@ -221,7 +247,7 @@ ros2 launch edgeai_system_manager task1.launch.py simulation:=false side:=robots
   arena_file:=arenas/test_arena.yaml
 ```
 
-假的 robot_2 在 robot_1 的代价地图里是 `midterm_robot_2` 处的一辆车，那块地方空着就行。
+假的 robot_2 在 robot_1 的代价地图里是 `midterm_robot_2` 处的一辆车，但 SLAM 看不到它：探索会在那块空地上选到 Nav2 规划不过去的目标。只有一台车时把 `test_arena.yaml` 里的 `midterm_robot_2` 改到场地外（例如 `{x: -1.00, y: 0.5, yaw: 1.5707963}`），用真车当 robot_2 时改回 `{x: 1.20, y: 0.5, yaw: 1.5707963}`。
 
 笔记本另一个终端推进阶段：
 
@@ -265,13 +291,15 @@ python tools/competition_operator.py export --stage 1 --run-id $run_id
 
 车上没有本仓库的目录时（12 日收尾时删了，或者这台车第一次用），照 2.1 节装（几台车同时拷，一台装完就开始接入）。组织方同意保留目录的车只更新代码：在笔记本上重跑 2.1 节的 `git archive` 那一行（在线装的车 `git pull`），车上再 `pixi run --frozen build`。
 
-每台车照 2.2 节请组织方记基线、起桥和 preflight（`robot_id` 换成该车），没量过相机的车照 2.4 节量好写文件。照 2.3 节在低速下做一次停车测试。
+每台车照 2.2 节请组织方记基线、起桥和 preflight（`robot_id` 换成该车），没量过相机的车照 2.4 节量好写文件。照 2.3 节在低速下做一次停车测试。每台车第一次接入时：桥日志里组织方的静态 TF（`base_link -> lidar_link`、`base_link -> realsense_camera_link`，彩色光心再加 `realsense_camera_link -> realsense_camera_color_frame` 的 y）写进 `robot_N_lidar.yaml`、`robot_N_camera.yaml`，纸箱测试核对雷达朝向（2.2 节）。车和车是手工装的，安装位置不一定一样；没有文件的车用 URDF 的模型值。
+
+测试场地（约 3 m × 3 m，有内墙和箱子）最多只能放两台车同时跑：用 robot_1 和 robot_2 两台，不加 `parked_robots`。三台、四台车的效果在四车仿真里看（`pixi run practice --robots 4 --launch-arg robot_profile:=real ...`，`robot_profile:=real` 让仿真也用实车的导航和探索参数）。
 
 ### 3.2 双车 Task 1、交接、Task 2A（0:45–2:00）
 
-robot_1、robot_2 摆在 `midterm_robot_1`、`midterm_robot_2`；有第 3、4 台车时摆在 `start_robot_3`、`start_robot_4`（(1.9, 0.5)、(2.6, 0.5)），两条启动命令都加 `parked_robots:=robot_3,robot_4`。Dopey（robot_3）不能用、只有 Happy 时只加 `parked_robots:=robot_4`。
+robot_1、robot_2 摆在 `midterm_robot_1`、`midterm_robot_2`（`test_arena.yaml` 里 robot_2 是 (1.20, 0.5)）。两台车都摆好后，逐台重启组织方的硬件栈让里程计归零（2.6 节），再启动系统。
 
-照 2.6 节启动边缘侧和每台车（每台车一个 `side:=robots robot:=robot_N`，都加同样的 `arena_file` 和 `run_id`；前一两次保留限速，正常后去掉或调到 0.2 m/s）。阶段命令依次：
+照 2.6 节启动边缘侧和每台车（每台车一个 `side:=robots robot:=robot_N`，都加同样的 `arena_file`、`run_id` 和 2.6 节的限速）。阶段命令依次：
 
 ```bash
 python tools/competition_operator.py start --run-id $run_id
@@ -290,7 +318,7 @@ python tools/competition_operator.py export --stage 2 --run-id $run_id
 - 车之间不相撞，被挡住的车会让路或重试；
 - Stage 1、Stage 2 提交包都生成。
 
-记下 Stage 2 的派车时间线，作为测试后阶段 2 分配优化的依据（第 5 节）：`runs/<run_id>/submission/stage2/task_allocation.csv` 是每次派车的时刻和车，`rescue_results.csv` 是每个目标的完成时刻。对照着看：有没有车闲着、C 目标从可以派到真正开始等了多久、最后一个目标完成用了多少秒。有 3、4 台车时，场地和标记不动，带 `parked_robots:=robot_3,robot_4` 和不带各完整跑一次（Task 1 加 Task 2A，每次新的 `run_id`），比较两次 Stage 2 的完成时间；目标由每次的 Task 1 检测得到，可能略有不同，比较时一起看。
+记下 Stage 2 的派车时间线，作为测试后阶段 2 分配优化的依据（第 5 节）：`runs/<run_id>/submission/stage2/task_allocation.csv` 是每次派车的时刻和车，`rescue_results.csv` 是每个目标的完成时刻。对照着看：有没有车闲着、C 目标从可以派到真正开始等了多久、最后一个目标完成用了多少秒。三、四台车时的完成时间在四车仿真里比较（测试场地放不下）。
 
 **可选：双车探索。** 上面一轮通过、时间也够时，用新的 `run_id` 再跑一轮 Task 1 和交接，边缘侧和两台车的启动命令都加 `explorers:=2`：robot_2 也探索，在自己车上跑一套 SLAM（起点 `midterm_robot_2`），不再停车。和单车那轮对比：
 
@@ -372,6 +400,11 @@ python tools/competition_operator.py export --stage 3 --run-id $run_id
 | 地图转着长、墙有重影，障碍物出现在车的另一侧 | 雷达朝向：preflight 的 `nearest` 方位（2.2 节），改 `lidar_yaw` |
 | 热点很卡、笔记本上的话题时断时续 | 笔记本上别订阅相机图像（RViz 的图像显示、对图像话题 `ros2 topic hz`）：一路彩色图约 18 MB/s；笔记本上的 preflight 加 `--camera none` |
 | SSH 断开后车端进程都没了 | 正常（桥退出前已发零速）：断网测试时车端在 `tmux` 或 `nohup` 里启动（3.4 节） |
+| 探索一开始就 `no_reachable_frontiers`，车不动 | `/robot_1/state` 的位置是不是起点：不是就是里程计没归零（2.6 节，重启硬件栈）；是的话看起点周围有没有至少 0.6 m 的通道；只有一台车时假 robot_2 是否停在场地外（2.6 节） |
+| 探索没走完就 `no_map_growth` | 开发值的 20 s 不长图就结束；实车（`simulation:=false`）用 60 s。车很慢时一个目标走 25–37 s，看是不是用了仿真的参数 |
+| 车原地转得很慢、一卡一卡，进度检查报 `Failed to make progress` | 组织方适配器把角速度截在 0.5 rad/s，地毯上实际约 0.2 rad/s：正常，Nav2 会重试；硬地面上会快 |
+| 组织方启动器报 `Existing robot process found` | 它按命令行里的名字找进程，我们自己某个终端或 SSH 命令里带着 `odometry_node` 之类的字也算：看它打印的 PID 是什么，确认不是残留的硬件栈再启动 |
+| Ctrl+C 停了启动器，传感器和里程计进程还在 | 启动时接了 `\| tee`（2.2 节）：按 PID 逐个 `kill -INT`，用 `ps -eo pid,args` 列，别用会匹配到自己命令行的 `pgrep -f` 模式 |
 | 桥一直收不到车上的话题，但组织方的 `ros2 topic list` 能看到 | 组织方环境的发现范围：在 `~/dd2419_ws` 里 `pixi run --frozen printenv \| grep -E 'ROS_\|CYCLONE'`，和第 1 节的设置对比，告诉组织方 |
 
 ## 5. 测试后待办

@@ -66,11 +66,14 @@ pixi run midterm-demo                     # 中期检查现场演示：按回车
 - **Stage 2**：通用救援协调（`task1.launch.py rescue:=frozen`）按冻结目标表生成救援区和停车位，以标记为中心判定（0.5/0.7 m，10 s），被挡住时脱困、让路和重试；导出 `task_allocation.csv`、`rescue_results.csv`。
 - **Stage 3**：解释器默认 `model_veto`（每条指令先交本地模型，默认 Qwen3-14B），把指令转成救援更新发给协调器（[docs/stage3_rescue_integration.md](docs/stage3_rescue_integration.md)）；支持增派、改派、排除、取消和虚拟目标，导出 `instructions.json`、`llm_outputs.json`。
 - **操作员工具**：`tools/competition_operator.py` 推进阶段、急停、组织方批准的目标恢复和机器人重置，按阶段收集提交包（`export --stage N`）。
-- **实机接入**：`organizer_bridge` 把组织方硬件栈（每台车在自己的 ROS 域）接到本系统的 CycloneDDS 团队域；整套启动分边缘侧和机器人侧（`side:=edge|robots`），第一次运动可以限速。
+- **实机接入**：`organizer_bridge` 把组织方硬件栈（每台车在自己的 ROS 域）接到本系统的 CycloneDDS 团队域；整套启动分边缘侧和机器人侧（`side:=edge|robots`），第一次运动可以限速。实车用自己的导航和探索参数（`nav2_real.yaml`，`task1.launch.py` 的 `robot_profile`：适配器死区和速度上限、稀疏的第一帧雷达扫描、低处水平相机的最近观察距离）；`robot_profile:=real` 让仿真也用这套参数。
+
+在组织方的共用车和测试场地（约 3 m × 3 m）上验证过的：单台车接入（桥、preflight、雷达和相机安装、停车测试）和单车整套 Task 1（自主探索建图、检测标记、`finalize`、Stage 1 导出）。步骤和要点见 [docs/real_robot_test_days.md](docs/real_robot_test_days.md)。
 
 主要缺口：
 
-- **真实机器人和传感器尚未验证**：12 月 12、13 日的实机测试按 [docs/real_robot_test_days.md](docs/real_robot_test_days.md) 进行，要测量和重标的参数见 [docs/real_robot_checklist.md](docs/real_robot_checklist.md)。
+- **实机上还没验证**：两台以上的车（交接后的 AMCL 定位、Task 2A 救援、让路）、Stage 3 接边缘节点上的模型、断网和急停；测试场地最多放两台车，三四台车的协调只能在仿真里看。要测量和重标的参数见 [docs/real_robot_checklist.md](docs/real_robot_checklist.md)。
+- **实车速度**：组织方的速度适配器把命令截在 0.15 m/s、0.5 rad/s（开环，低于约 0.055 m/s 车不动），地毯上原地转向很慢；决赛约 5 m × 5 m 的场地上 6 分钟能否探完，要看组织方能否放宽这些上限。
 - **Task 1 用时**：随机练习场地上接近 6 分钟时限，大部分时间花在摄像头覆盖补看。
 - **官方参数**：`config/competition_parameters.yaml` 的 `official` 还是空的，比赛模式（`run_mode:=competition`）因此拒绝启动；提交文件的正式格式等组织方公布。
 - **决赛网络和边缘节点**：组织方事先配置，公布后要在那个网络上验证团队域的发现和断网恢复（[ADR-0004](docs/decisions/0004-edge-node-deployment.md)）。
@@ -410,7 +413,7 @@ pixi run validate         # 接口和配置契约检查
 3. **余量较小的位置**：起点离南墙 0.45 m、S1 接近点离北墙 0.47 m，原地转身的余量只有 4～6 cm。
 4. **两台机器人在窄处对向行驶**时会互相等待（不会接触），目前靠任务调度避免。停在门口或窄通道里的机器人会把其他机器人堵住（规划器离障碍至少 0.265 m，其他机器人轮廓再外扩 0.08 m），救援区的分配要考虑这一点。
 5. **定位参数按无噪声的仿真激光雷达调过**：`nav2_sim.yaml` 里 AMCL 的激光模型和重定位的扫描匹配门槛（0.85）只适用于仿真；实机用 `nav2_real.yaml` 里的起始值（`nav_profile:=real`），上机后重新标定。
-6. 以上全部是 Gazebo 仿真结论，**真实机器人和传感器尚未验证**。
+6. 以上是 Gazebo 仿真结论；实车上目前只验证了单车 Task 1（1.3 节）。
 
 ---
 
