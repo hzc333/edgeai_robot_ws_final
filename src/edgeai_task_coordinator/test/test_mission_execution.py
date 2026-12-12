@@ -910,6 +910,10 @@ def test_blocked_robot_gets_idle_peers_moved_off_its_route(mission_harness):
                          indirect=True)
 def test_robot_parked_just_past_the_arrival_tolerance_holds_in_place(mission_harness):
     h = mission_harness
+    # T2's zone is beside robot_1's start: dispatch only once both robots' states are in,
+    # or a slow machine hands T2 to robot_2, the only robot the coordinator knows yet.
+    assert wait_for(lambda: all(m.get_parameter('robot_id').value in h.coordinator.raw_states
+                                for m in h.mocks))
     h.submit([('T2', [])])
     assert wait_for(lambda: h.holding('T2'))
     robot = h.mocks[0]
