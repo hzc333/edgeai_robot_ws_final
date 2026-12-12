@@ -47,10 +47,7 @@ localization:
   start_poses:            # arena frame, origin at the lower-left corner; the whole table
     task1_start: {x: -1.5, y: -1.5, yaw: 0.0}
     midterm_robot_1: {x: 0.50, y: 0.5, yaw: 1.5707963}
-    # Single-robot runs only: robot_2 is the laptop's fake base (hardware:=fake), which
-    # SLAM cannot see. Parked at 1.20 its footprint sat in robot_1's costmap on empty
-    # floor, where the exploration chose goals Nav2 could not plan to (2026-12-12). Back
-    # to {x: 1.20, y: 0.5} when a real robot_2 takes part.
-    midterm_robot_2: {x: -1.00, y: 0.5, yaw: 1.5707963}
+    # Real robot_2 (Bashful) is participating; set back to its real start pose in the arena.
+    midterm_robot_2: {x: 1.20, y: 0.5, yaw: 1.5707963}
     start_robot_3: {x: 1.90, y: 0.5, yaw: 1.5707963}
     start_robot_4: {x: 2.60, y: 0.5, yaw: 1.5707963}

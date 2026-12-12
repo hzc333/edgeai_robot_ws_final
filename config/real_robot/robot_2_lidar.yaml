@@ -1,0 +1,8 @@
+# robot_2 (Bashful): LiDAR mount from base_footprint [m, rad]. Initial values from the
+# organizers' static transform base_link -> lidar_link (robot_start.sh, 2026-12-12);
+# self-mask added from robot_preflight.py (2026-12-12): rear returns at 176..-171 deg.
+lidar_x: 0.0
+lidar_y: 0.09
+lidar_z: 0.12
+lidar_yaw: 0.0
+scan_mask_deg: [[175, -170]]

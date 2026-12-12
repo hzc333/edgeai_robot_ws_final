@@ -173,7 +173,7 @@ def setup(context):
         # Real robots (2026-12-12 test): the first maps come from one sparse RPLIDAR scan
         # and the start area is narrow, so the simulation's 0.30 m wall clearance and goal
         # margins left no reachable frontier, and the arena's 0.6 m passages were closed.
-        explorer.update(clearance_m=0.22, unknown_clearance_m=0.10,
+        explorer.update(clearance_m=0.18, unknown_clearance_m=0.05,
                         fallback_goal_margin_m=0.10)
     edge = [
         Node(package='edgeai_system_manager', executable='system_manager', output='screen',
