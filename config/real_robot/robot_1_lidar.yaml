@@ -1,0 +1,7 @@
+# robot_1 (Grumpy): LiDAR mount from base_footprint [m, rad]. Starting values from the
+# organizers' static transform base_link -> lidar_link (robot_start.sh, 2026-12-12);
+# check the heading with the box test (real_robot_test_days.md section 2.2).
+lidar_x: 0.0
+lidar_y: 0.09
+lidar_z: 0.12
+lidar_yaw: 0.0

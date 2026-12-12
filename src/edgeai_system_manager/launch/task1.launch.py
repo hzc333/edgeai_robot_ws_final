@@ -169,6 +169,12 @@ def setup(context):
         # the midterm Part 2 (both robots start in the start area).
         if rescue == 'midterm':
             explorer = {'return_pose_id': 'midterm_robot_1'}
+    if not sim:
+        # Real robots (2026-12-12 test): the first maps come from one sparse RPLIDAR scan
+        # and the start area is narrow, so the simulation's 0.30 m wall clearance and goal
+        # margins left no reachable frontier, and the arena's 0.6 m passages were closed.
+        explorer.update(clearance_m=0.22, unknown_clearance_m=0.10,
+                        fallback_goal_margin_m=0.10)
     edge = [
         Node(package='edgeai_system_manager', executable='system_manager', output='screen',
              parameters=[shared, manager]),

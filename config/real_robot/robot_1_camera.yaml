@@ -1,0 +1,7 @@
+# robot_1 (Grumpy): colour camera optical centre from base_footprint [m, rad]. The
+# organizers' static transforms (2026-12-12): base_link -> realsense_camera_link
+# (0.090, 0.0175, 0.105), realsense_camera_link -> color frame y +0.015; mounted level.
+camera_x: 0.090
+camera_y: 0.0325
+camera_z: 0.105
+camera_pitch: 0.0

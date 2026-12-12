@@ -12,6 +12,13 @@ arena:
   width_m: 3.0
   height_m: 3.0
 
+motion:
+  # The organizers' velocity adapter clamps every command to 0.5 rad/s (and 0.15 m/s, 0.10
+  # duty per wheel): 0.5 rad/s is about 0.078 duty, which turns the robot on the spot on
+  # the test arena's carpet at only about 0.2 rad/s (2026-12-12). Faster commands change
+  # nothing on the robot and would only mislead the planner.
+  max_angular_speed_radps: 0.5
+
 aruco:
   # The organizers' ArUco Marker Reference Guide (real-robot testing, December 2026): the
   # same as the development values; keep only what the arena's markers change.
@@ -30,9 +37,20 @@ aruco:
     9: {target_id: "S6", type: "normal"}
     10: {target_id: "C4", type: "cooperative"}
 
-# localization:
-#   start_poses:            # arena frame, origin at the lower-left corner; the whole table
-#     midterm_robot_1: {x: 0.50, y: 0.5, yaw: 1.5707963}
-#     midterm_robot_2: {x: 1.20, y: 0.5, yaw: 1.5707963}
-#     start_robot_3: {x: 1.90, y: 0.5, yaw: 1.5707963}
-#     start_robot_4: {x: 2.60, y: 0.5, yaw: 1.5707963}
+exploration:
+  # The frontier search ends when the map has not grown for this long, checked as each
+  # goal ends. At 0.1 m/s with slow turns a goal across mapped floor took 25-37 s, so 20 s
+  # ended the search with 8 reachable frontiers left (2026-12-12).
+  no_progress_timeout_s: 60.0
+
+localization:
+  start_poses:            # arena frame, origin at the lower-left corner; the whole table
+    task1_start: {x: -1.5, y: -1.5, yaw: 0.0}
+    midterm_robot_1: {x: 0.50, y: 0.5, yaw: 1.5707963}
+    # Single-robot runs only: robot_2 is the laptop's fake base (hardware:=fake), which
+    # SLAM cannot see. Parked at 1.20 its footprint sat in robot_1's costmap on empty
+    # floor, where the exploration chose goals Nav2 could not plan to (2026-12-12). Back
+    # to {x: 1.20, y: 0.5} when a real robot_2 takes part.
+    midterm_robot_2: {x: -1.00, y: 0.5, yaw: 1.5707963}
+    start_robot_3: {x: 1.90, y: 0.5, yaw: 1.5707963}
+    start_robot_4: {x: 2.60, y: 0.5, yaw: 1.5707963}

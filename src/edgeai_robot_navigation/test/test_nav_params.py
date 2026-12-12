@@ -47,7 +47,23 @@ def test_real_overlay_changes_only_the_real_robot_values():
     assert amcl_real['alpha1'] == 0.2 and amcl_real['scan_topic'] == '/robot_2/scan'
     assert real['localization']['ros__parameters']['scan_match_min_ratio'] == 0.7
     changed = {node for node in sim if sim[node] != real[node]}
-    assert changed == {'amcl', 'localization'}
+    assert changed == {'amcl', 'localization', 'controller_server', 'collision_monitor',
+                       'global_costmap'}
+    # The organizers' open-loop adapter: nothing that should move asks for less than its
+    # dead band, and an in-place turn is not held at its first acceleration step.
+    controller = real['controller_server']['ros__parameters']
+    assert controller['FollowPath']['min_approach_linear_velocity'] == 0.07
+    assert controller['FollowPath']['max_angular_accel'] == 20.0
+    assert controller['progress_checker']['movement_time_allowance'] == 20.0
+    slow = real['collision_monitor']['ros__parameters']['SlowZone']
+    assert (slow['linear_limit'], slow['type']) == (0.07, 'polygon')
+    planning = real['global_costmap']['global_costmap']['ros__parameters']
+    assert planning['footprint_padding'] == 0.05
+    assert planning['inflation_layer']['inflation_radius'] == 0.35
+    # The stop zone and the local costmap stay the simulation's.
+    assert (real['collision_monitor']['ros__parameters']['StopZone']
+            == sim['collision_monitor']['ros__parameters']['StopZone'])
+    assert real['local_costmap'] == sim['local_costmap']
     # Placeholders are filled in the overlay's base as well.
     assert real['controller_server']['ros__parameters']['FollowPath'][
         'desired_linear_vel'] == 0.3
