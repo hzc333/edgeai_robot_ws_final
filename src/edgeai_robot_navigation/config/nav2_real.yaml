@@ -61,13 +61,11 @@ collision_monitor:
       linear_limit: 0.07
       angular_limit: <MAX_ANGULAR>
 
-# Narrow test-arena passages (about 0.6 m, 2026-12-12): with 0.15 m padding the planner
-# needed 0.65 m. 0.05 m keeps a margin around the 0.35 m wide robot (0.45 m passes); a
-# steeper cost decay makes the planner use the gap instead of avoiding it. The collision
-# monitor zones stay as they are.
+# Planning padding: the simulation's 0.15 m needs 0.65 m wide passages, and the test
+# arena (2026-12-12) had 0.6 m gaps. 0.10 m passes 0.55 m and still keeps the open-loop
+# robot, which a caster swings off line when starting, clear of walls and of the other
+# three robots in the final arena. The collision monitor zones stay as they are.
 global_costmap:
   global_costmap:
     ros__parameters:
-      footprint_padding: 0.05
-      inflation_layer:
-        cost_scaling_factor: 5.0
+      footprint_padding: 0.10

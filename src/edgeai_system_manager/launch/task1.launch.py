@@ -81,6 +81,12 @@ def setup(context):
     if side != 'all' and not value('run_id').startswith('run-'):
         raise ValueError('side:=edge|robots needs an explicit run_id:=run-...')
     sim = value('simulation').lower() == 'true'
+    # robot_profile:=real runs the real robots' navigation and exploration values in the
+    # simulation too (to check them on a final-size arena); auto: real only on robots.
+    profile = value('robot_profile').lower()
+    if profile not in ('auto', 'sim', 'real'):
+        raise ValueError("robot_profile must be 'auto', 'sim' or 'real'")
+    real_profile = profile == 'real' or (profile == 'auto' and not sim)
     # Real robots each run their own side: robot:= names the robot of this machine.
     robot = value('robot')
     if not sim and side == 'all':
@@ -169,12 +175,13 @@ def setup(context):
         # the midterm Part 2 (both robots start in the start area).
         if rescue == 'midterm':
             explorer = {'return_pose_id': 'midterm_robot_1'}
-    if not sim:
-        # Real robots (2026-12-12 test): the first maps come from one sparse RPLIDAR scan
-        # and the start area is narrow, so the simulation's 0.30 m wall clearance and goal
-        # margins left no reachable frontier, and the arena's 0.6 m passages were closed.
+    if real_profile:
+        # Real robots (2026-12-12 test): the first maps come from one sparse RPLIDAR scan,
+        # so the simulation's 0.30 m wall clearance and goal margins left no reachable
+        # frontier at the start. At the organizers' 0.15 m/s and slow in-place turns a goal
+        # across mapped floor takes 25-37 s, which the 20 s no-growth limit ended early.
         explorer.update(clearance_m=0.22, unknown_clearance_m=0.10,
-                        fallback_goal_margin_m=0.10)
+                        fallback_goal_margin_m=0.10, no_progress_timeout_s=60.0)
     edge = [
         Node(package='edgeai_system_manager', executable='system_manager', output='screen',
              parameters=[shared, manager]),
@@ -329,7 +336,7 @@ def setup(context):
             PythonLaunchDescriptionSource(str(bringup / 'launch/robot_stack.launch.py')),
             launch_arguments={'robot_id': r, 'run_mode': mode,
                               'use_sim_time': str(sim).lower(),
-                              'nav_profile': 'sim' if sim else 'real',
+                              'nav_profile': 'real' if real_profile else 'sim',
                               'config_dir': str(config), 'require_competition_state': 'true',
                               **{name: value(name) for name in SPEED_CAPS},
                               'nav_mode': ('slam' if r in explorers and not frozen_map
@@ -365,6 +372,10 @@ def generate_launch_description():
         DeclareLaunchArgument('run_mode', default_value='development'),
         DeclareLaunchArgument('robots', default_value='robot_1'),
         DeclareLaunchArgument('simulation', default_value='true'),
+        DeclareLaunchArgument('robot_profile', default_value='auto',
+                              description="navigation and exploration values: 'sim', "
+                                          "'real' (also in the simulation) or 'auto' "
+                                          '(real with simulation:=false)'),
         DeclareLaunchArgument('headless', default_value='true'),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('record_bag', default_value='true'),

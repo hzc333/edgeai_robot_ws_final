@@ -58,8 +58,9 @@ def test_real_overlay_changes_only_the_real_robot_values():
     slow = real['collision_monitor']['ros__parameters']['SlowZone']
     assert (slow['linear_limit'], slow['type']) == (0.07, 'polygon')
     planning = real['global_costmap']['global_costmap']['ros__parameters']
-    assert planning['footprint_padding'] == 0.05
-    assert planning['inflation_layer']['inflation_radius'] == 0.35
+    assert planning['footprint_padding'] == 0.10
+    assert (planning['inflation_layer']
+            == sim['global_costmap']['global_costmap']['ros__parameters']['inflation_layer'])
     # The stop zone and the local costmap stay the simulation's.
     assert (real['collision_monitor']['ros__parameters']['StopZone']
             == sim['collision_monitor']['ros__parameters']['StopZone'])

@@ -72,7 +72,8 @@ class ExplorationCoordinator(Node):
                             ('coverage_range_m', 2.0), ('coverage_max_views', 10),
                             ('coverage_min_cells', 3), ('coverage_reserve_s', 90.0),
                             ('coverage_rounds', 4), ('coverage_spacing_m', 0.15),
-                            ('partner_robot_ids', ''), ('partner_separation_m', 1.0)]:
+                            ('partner_robot_ids', ''), ('partner_separation_m', 1.0),
+                            ('no_progress_timeout_s', 0.0)]:
             self.declare_parameter(name, value)
         # After the frontier search: optionally look at every marker not yet detected from
         # given viewpoints (viewpoints_file, empty by default), then drive back to the start
@@ -194,7 +195,9 @@ class ExplorationCoordinator(Node):
     def start_run(self):
         self.progress = ExplorationProgress(
             self.resolved.get('timing.task1_s', 600.0),
-            self.resolved.get('exploration.no_progress_timeout_s', 20.0),
+            # 0: exploration.no_progress_timeout_s of the competition parameters.
+            self.get_parameter('no_progress_timeout_s').value
+            or self.resolved.get('exploration.no_progress_timeout_s', 20.0),
             self.get_parameter('no_frontiers_s').value,
             self.resolved.get('exploration.frontier_blacklist_radius_m', 0.3))
         self.visited = []

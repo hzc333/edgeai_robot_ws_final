@@ -140,6 +140,9 @@ def main():
     parser.add_argument('--robots-elsewhere', action='store_true',
                         help='start only the edge node and print the command that starts '
                              'the robots (with Gazebo) on another machine with this run_id')
+    parser.add_argument('--launch-arg', action='append', default=[], metavar='NAME:=VALUE',
+                        help='extra task1.launch.py argument, e.g. robot_profile:=real '
+                             'max_linear_cap_mps:=0.15 (repeatable)')
     parser.add_argument('--task2b', choices=('stay', 'reposition'), default=None,
                         help='after TASK2A and FROZEN, enter TASK2B with the robots where they '
                              'stopped or moved to task2b_robot_N (and check localization again)')
@@ -208,7 +211,8 @@ def main():
         + (['parked_robots:=' + ','.join(parked)] if parked else [])
         + (['task2b_start_pose_ids:=' + ','.join(f'{r}:task2b_{r}' for r in robots)]
            if options.task2b == 'reposition' else [])
-        + (['world:=' + str(options.arena / 'arena.sdf')] if options.arena else []))
+        + (['world:=' + str(options.arena / 'arena.sdf')] if options.arena else [])
+        + options.launch_arg)
     if options.robots_elsewhere:
         processes = [subprocess.Popen(command + ['side:=edge'], stdout=log,
                                       stderr=subprocess.STDOUT, start_new_session=True)]
