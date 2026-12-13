@@ -44,7 +44,7 @@ from unique_identifier_msgs.msg import UUID
 from .evidence import Journal
 from .export import export_stage
 from .frozen_inputs import context, load_targets, Rules
-from .model import Target
+from .model import STAMP_AHEAD_S, Target
 from .scheduling import entry_conflict, footprint, polygon_gap
 from .stage3 import (
     MAX_STAGE3_ROBOTS, parse_update, plan_slots, PROVISIONAL_DWELL_DETAIL, PROVISIONAL_DWELL_S,
@@ -325,7 +325,7 @@ class MissionExecution:
             return response
         now = self.node._now()
         robots = {rid: self.node.robots.get(rid) for rid in self.node.config.robots}
-        robots = {rid: r if r and -0.02 <= now - r.stamp <=
+        robots = {rid: r if r and -STAMP_AHEAD_S <= now - r.stamp <=
                   self.node.config.settings.state_stale_s else None for rid, r in robots.items()}
         if any(r is not None and not r.stationary() for r in robots.values()):
             response.message = 'wait for the robots to stop before exporting'

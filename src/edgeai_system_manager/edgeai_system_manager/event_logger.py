@@ -187,6 +187,19 @@ class EventLogger(Node):
         if message.run_id == self.run_id:
             self.target_types = {target.target_id: target.target_type for target in message.targets}
 
+    def recovered_types(self):
+        """Target types of an organizer-approved recovery, which replaces the frozen Task 1 list.
+
+        /edge/targets keeps the Task 1 list; a target the recovery added (Task 1 may have found
+        none) is only in recovery/targets.json.
+        """
+        try:
+            targets = json.loads((self.directory / 'recovery/targets.json').read_text())['targets']
+        except (OSError, ValueError, KeyError):
+            return {}
+        kinds = {'normal': 1, 'cooperative': 2}
+        return {target['target_id']: kinds.get(target['target_type'], 0) for target in targets}
+
     def virtual_targets(self, message):
         # Stage 3 virtual targets come from the coordinator's accepted mission update.
         if message.run_id != self.run_id:
@@ -200,6 +213,8 @@ class EventLogger(Node):
         if message.run_id != self.run_id:
             return
         target_type = self.target_types.get(message.target_id)
+        if target_type is None and message.scoring_stage != RescueEvent.STAGE_TASK2B:
+            target_type = self.recovered_types().get(message.target_id)
         if target_type is None and message.scoring_stage == RescueEvent.STAGE_TASK2B:
             target_type = self.virtual_types.get(message.target_id)
             if target_type is None:

@@ -21,6 +21,12 @@ import re
 
 import yaml
 
+# How far a robot's state stamp may lie ahead of this node's clock [s]. The robots and the
+# edge node keep their own clocks: on the shared robots (2026-12-13) they ran 35-90 ms
+# ahead of the laptop, so every state looked "from the future" against the old 0.02 s and
+# the coordinator cancelled each assignment as a safety stop.
+STAMP_AHEAD_S = 0.25
+
 
 @dataclass(frozen=True)
 class Target:
@@ -143,7 +149,7 @@ class Robot:
     def pose_fresh(self, now, stale):
         """Check that the robot has a current localized map pose."""
         return (all(math.isfinite(v) for v in (self.stamp, self.x, self.y, self.yaw))
-                and -0.02 <= now - self.stamp <= stale and self.localized)
+                and -STAMP_AHEAD_S <= now - self.stamp <= stale and self.localized)
 
     def healthy(self, now, stale):
         """Unknown/future/non-finite poses and unsafe modes cannot verify dwell."""
