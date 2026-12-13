@@ -1,7 +1,7 @@
 # Robot names an instruction may use (Stage 3 interpreter), as in robots.yaml.
 aliases:
-  Grumpy: robot_1
-  Bashful: robot_2
+  Grumpy: robot_2
+  Bashful: robot_1
   Dopey: robot_3
   Happy: robot_4
   # The organizers' 2026-12-11 materials call Happy "Happy-wheels".
