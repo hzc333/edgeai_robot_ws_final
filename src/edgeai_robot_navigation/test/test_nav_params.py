@@ -43,22 +43,33 @@ def test_real_overlay_changes_only_the_real_robot_values():
     sim = render()
     real = render((PACKAGE / 'config' / 'nav2_real.yaml').read_text())
     amcl_sim, amcl_real = sim['amcl']['ros__parameters'], real['amcl']['ros__parameters']
-    assert (amcl_sim['sigma_hit'], amcl_real['sigma_hit']) == (0.08, 0.2)
-    assert amcl_real['alpha1'] == 0.2 and amcl_real['scan_topic'] == '/robot_2/scan'
+    assert (amcl_sim['sigma_hit'], amcl_real['sigma_hit']) == (0.08, 0.12)
+    assert amcl_real['alpha1'] == 0.10 and amcl_real['scan_topic'] == '/robot_2/scan'
+    assert (amcl_real['z_hit'], amcl_real['z_rand']) == (0.8, 0.2)
     assert real['localization']['ros__parameters']['scan_match_min_ratio'] == 0.7
     changed = {node for node in sim if sim[node] != real[node]}
-    assert changed == {'amcl', 'localization', 'controller_server', 'collision_monitor',
-                       'global_costmap'}
+    assert changed == {
+        'amcl',
+        'localization',
+        'controller_server',
+        'velocity_smoother',
+        'collision_monitor',
+        'global_costmap',
+    }
     # The organizers' open-loop adapter: nothing that should move asks for less than its
     # dead band, and an in-place turn is not held at its first acceleration step.
     controller = real['controller_server']['ros__parameters']
-    assert controller['FollowPath']['min_approach_linear_velocity'] == 0.07
+    assert controller['general_goal_checker']['yaw_goal_tolerance'] == 3.14
+    assert controller['FollowPath']['allow_reversing'] is False
+    assert controller['FollowPath']['use_rotate_to_heading'] is True
+    assert controller['FollowPath']['min_approach_linear_velocity'] == 0.09
     assert controller['FollowPath']['max_angular_accel'] == 20.0
     assert controller['progress_checker']['movement_time_allowance'] == 20.0
+    assert real['velocity_smoother']['ros__parameters']['min_velocity'] == [-0.3, 0.0, -0.8]
     slow = real['collision_monitor']['ros__parameters']['SlowZone']
-    assert (slow['linear_limit'], slow['type']) == (0.07, 'polygon')
+    assert (slow['linear_limit'], slow['type']) == (0.12, 'polygon')
     planning = real['global_costmap']['global_costmap']['ros__parameters']
-    assert planning['footprint_padding'] == 0.10
+    assert planning['footprint_padding'] == 0.05
     assert (planning['inflation_layer']
             == sim['global_costmap']['global_costmap']['ros__parameters']['inflation_layer'])
     # The stop zone and the local costmap stay the simulation's.

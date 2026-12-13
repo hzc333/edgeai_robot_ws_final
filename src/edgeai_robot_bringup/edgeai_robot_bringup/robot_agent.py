@@ -100,7 +100,7 @@ ESCAPE_M = 0.15
 # longer steps until the polygon is empty (a parked partner beside the robot, seen
 # through peer_footprints, needed 0.25 m in the midterm arena).
 TURN_ZONE_REAR_X, TURN_ZONE_FRONT_X, TURN_ZONE_HALF_WIDTH = -0.365, 0.165, 0.225
-ESCAPE_STEPS_M = (ESCAPE_M, 0.25, 0.35)
+ESCAPE_STEPS_M = (ESCAPE_M, 0.25, 0.35, 0.50)
 # The StopZone stops only for this many points in a polygon (nav2_sim.yaml min_points). The
 # scan gives many points per obstacle, but peer outlines come every 0.05 m: three of them
 # beside the body do not stop a straight move and must not rule it out here either.
@@ -299,9 +299,11 @@ def escape_move(points, steps=ESCAPE_STEPS_M):
     for move in moves:
         if turn_zone_clear(points, move) and spin_clear(points, move):
             return move
-    for move in moves:
-        if move * sign > 0 and turn_zone_clear(points, move):
-            return move
+    if moves:
+        return max(moves, key=lambda m: (
+            turn_zone_clear(points, m),
+            min(math.hypot(x - m, y) for x, y in points),
+        ))
     return sign * steps[0]
 
 
@@ -368,7 +370,7 @@ class RobotAgent(Node):
         self.straight_max_m = float(p('rescue_straight_max_m', 0.6).value)
         # Largest in-place turn that lines the robot up with the slot before that move.
         self.align_max_turn = float(p('rescue_align_max_turn_rad', 0.6).value)
-        self.straight_speed = float(p('rescue_straight_speed_mps', 0.08).value)
+        self.straight_speed = float(p('rescue_straight_speed_mps', 0.12).value)
         # A straight entry that ends outside the tolerance backs out along its own line
         # and is retried with the miss compensated, instead of letting Nav2 turn the
         # robot next to the slot, where a wall or a parked peer may leave no room to turn.
