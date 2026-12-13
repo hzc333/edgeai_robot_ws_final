@@ -1,0 +1,8 @@
+# robot_3 (Dopey): colour camera optical centre from base_footprint [m, rad]. The
+# organizers publish the same camera transform on every robot (checked on Grumpy and
+# Bashful, 2026-12-13), so this takes robot_1's values: base_link -> realsense_camera_link
+# (0.090, 0.0175, 0.105), colour frame y +0.015; mounted level.
+camera_x: 0.090
+camera_y: 0.0325
+camera_z: 0.105
+camera_pitch: 0.0

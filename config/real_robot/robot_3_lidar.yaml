@@ -1,0 +1,7 @@
+# robot_3 (Dopey): LiDAR mount from base_footprint [m, rad]. The organizers' robot_start.sh
+# publishes the same base_link -> lidar_link on every robot (checked on Grumpy and Bashful,
+# 2026-12-13), so this takes robot_1's values, whose heading the box test confirmed.
+lidar_x: 0.0
+lidar_y: 0.09
+lidar_z: 0.12
+lidar_yaw: 0.0
