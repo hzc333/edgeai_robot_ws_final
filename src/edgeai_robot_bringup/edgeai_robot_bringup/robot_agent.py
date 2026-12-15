@@ -242,8 +242,8 @@ def straight_clear(points, sign, distance):
     """Return True if the straight-motion zone and the strip it sweeps would not stop it."""
     width = FOOTPRINT_HALF_WIDTH + ZONE_SIDE_MARGIN_M
     reach = distance + ZONE_MARGIN_M
-    low = FOOTPRINT_REAR_X - (reach if sign < 0 else 0.0)
-    high = FOOTPRINT_FRONT_X + (reach if sign > 0 else 0.0)
+    low = FOOTPRINT_REAR_X - reach if sign < 0 else -0.24
+    high = FOOTPRINT_FRONT_X + reach if sign > 0 else 0.06
     return sum(low <= x <= high and abs(y) <= width for x, y in points) < ZONE_MIN_POINTS
 
 

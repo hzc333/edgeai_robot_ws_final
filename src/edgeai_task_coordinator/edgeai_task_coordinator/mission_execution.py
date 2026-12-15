@@ -867,6 +867,11 @@ class MissionExecution:
             if count > 2:
                 dwell = max(dwell, PROVISIONAL_DWELL_S)
             target = Target(target_id, 0, slots[0][:2], self.rules.tolerance, count, dwell, slots)
+            target = self._resolve_parking(target)
+            if target is None:
+                if sid in self.step_layouts:
+                    self.waiting_steps[sid] = 'no safe reachable assignment'
+                continue
             robots = self._choose(target, candidates, reserved_slots, now, named)
             if not robots:
                 if sid in self.step_layouts:
@@ -875,27 +880,89 @@ class MissionExecution:
             for rid in robots:
                 del available[rid]
             occupied_targets.add(target_id)
-            reserved_slots.extend(slots)
+            reserved_slots.extend(target.slots)
             self._start(step, robots, target, data['zones'], data['center'])
+
+    def _resolve_parking(self, target):
+        node = self.node
+        settings = node.config.settings
+        if node.grid is None:
+            return target
+        if node.grid is not self.last_grid:
+            self.valid_parking = {}
+            self.last_grid = node.grid
+        parking_key = (target.target_id, tuple(target.slots))
+        if parking_key in self.valid_parking:
+            return self.valid_parking[parking_key]
+        try:
+            node.grid.validate_parking([target], settings)
+        except ValueError as error:
+            if not node.real_hardware:
+                node.get_logger().warning(str(error))
+                self.valid_parking[parking_key] = None
+                return None
+            offset = max(0.0, self.rules.tolerance - self.rules.arrival - 1e-6)
+            radii = (0.0, 0.5 * offset, offset) if offset > 0 else (0.0,)
+            angles = tuple(
+                math.radians(d)
+                for d in (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180)
+            )
+            dirs = [(0.0, 0.0)] + [
+                (r * math.cos(a), r * math.sin(a)) for r in radii[1:] for a in angles
+            ]
+            margin = settings.entry_clearance_m + 2 * self.rules.arrival
+            chosen = []
+            for x, y, yaw in target.slots:
+                found = None
+                for dyaw in angles:
+                    cyaw = math.atan2(math.sin(yaw + dyaw), math.cos(yaw + dyaw))
+                    for ox, oy in dirs:
+                        stop = (x + ox, y + oy, cyaw)
+                        if any(
+                            polygon_gap(footprint(*stop, settings), footprint(*prev, settings))
+                            <= margin
+                            for prev in chosen
+                        ):
+                            continue
+                        single = Target(
+                            target.target_id,
+                            0,
+                            (x + ox, y + oy),
+                            target.radius,
+                            1,
+                            target.dwell,
+                            (stop,),
+                        )
+                        try:
+                            node.grid.validate_parking([single], settings)
+                        except ValueError:
+                            continue
+                        found = stop
+                        break
+                    if found is not None:
+                        break
+                if found is None:
+                    node.get_logger().warning(str(error))
+                    self.valid_parking[parking_key] = None
+                    return None
+                chosen.append(found)
+            adjusted = replace(target, slots=tuple(chosen))
+            node.get_logger().info(
+                f'{target.target_id}: adjusted parking slot(s) to fit map clearance'
+            )
+            self.valid_parking[parking_key] = adjusted
+            self.valid_parking[(adjusted.target_id, tuple(adjusted.slots))] = adjusted
+            return adjusted
+        self.valid_parking[parking_key] = target
+        return target
 
     def _choose(self, target, available, reserved_slots, now, named=()):
         node = self.node
         settings = node.config.settings
-        slots = target.slots
-        if node.grid is not self.last_grid:
-            self.valid_parking = {}
-            self.last_grid = node.grid
-        parking_key = (target.target_id, tuple(slots))
-        if node.grid is not None and parking_key not in self.valid_parking:
-            try:
-                node.grid.validate_parking([target], settings)
-            except ValueError as error:
-                node.get_logger().warning(str(error))
-                self.valid_parking[parking_key] = False
-            else:
-                self.valid_parking[parking_key] = True
-        if node.grid is not None and not self.valid_parking[parking_key]:
+        target = self._resolve_parking(target)
+        if target is None:
             return None
+        slots = target.slots
         parked = [footprint(*slot, settings) for slot in slots]
         margin = settings.entry_clearance_m + 2 * self.rules.arrival
         if (any(polygon_gap(a, b) <= margin for a, b in combinations(parked, 2))

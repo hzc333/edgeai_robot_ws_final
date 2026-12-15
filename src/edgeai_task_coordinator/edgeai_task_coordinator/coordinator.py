@@ -127,7 +127,8 @@ class Coordinator(Node):
                 raise ValueError('expected one to four distinct robot IDs')
             settings = (
                 Settings(
-                    state_stale_s=1.0,
+                    state_stale_s=10.0,
+                    phase_heartbeat_timeout_s=10.0,
                     allocation_clearance_m=0.20,
                     parking_map_clearance_m=0.005,
                 )

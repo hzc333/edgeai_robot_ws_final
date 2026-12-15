@@ -67,6 +67,11 @@ velocity_smoother:
 
 collision_monitor:
   ros__parameters:
+    StopZone:
+      forward:
+        points: "[[0.165, 0.195], [0.165, -0.195], [-0.24, -0.195], [-0.24, 0.195]]"
+      backward:
+        points: "[[0.06, 0.195], [0.06, -0.195], [-0.365, -0.195], [-0.365, 0.195]]"
     SlowZone:
       linear_limit: 0.12
       angular_limit: <MAX_ANGULAR>

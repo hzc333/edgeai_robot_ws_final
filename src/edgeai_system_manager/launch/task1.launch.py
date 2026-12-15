@@ -184,7 +184,10 @@ def setup(context):
         # 0.82 m (vertical field of view +-21.6 deg): closer views do not count as seen.
         explorer.update(clearance_m=0.22, unknown_clearance_m=0.10,
                         fallback_goal_margin_m=0.10, no_progress_timeout_s=60.0,
-                        coverage_min_range_m=0.85)
+                        goal_timeout_s=35.0,
+                        coverage_min_range_m=0.85,
+                        coverage_max_views=3,
+                        coverage_rounds=2)
     edge = [
         Node(package='edgeai_system_manager', executable='system_manager', output='screen',
              parameters=[shared, manager]),

@@ -72,9 +72,12 @@ def test_real_overlay_changes_only_the_real_robot_values():
     assert planning['footprint_padding'] == 0.05
     assert (planning['inflation_layer']
             == sim['global_costmap']['global_costmap']['ros__parameters']['inflation_layer'])
-    # The stop zone and the local costmap stay the simulation's.
-    assert (real['collision_monitor']['ros__parameters']['StopZone']
-            == sim['collision_monitor']['ros__parameters']['StopZone'])
+    # Keep turning identical to sim, while trimming StopZone trailing edges on real robots.
+    stop_real = real['collision_monitor']['ros__parameters']['StopZone']
+    stop_sim = sim['collision_monitor']['ros__parameters']['StopZone']
+    assert stop_real['forward']['points'] == '[[0.165, 0.195], [0.165, -0.195], [-0.24, -0.195], [-0.24, 0.195]]'
+    assert stop_real['backward']['points'] == '[[0.06, 0.195], [0.06, -0.195], [-0.365, -0.195], [-0.365, 0.195]]'
+    assert stop_real['turning'] == stop_sim['turning']
     assert real['local_costmap'] == sim['local_costmap']
     # Placeholders are filled in the overlay's base as well.
     assert real['controller_server']['ros__parameters']['FollowPath'][
