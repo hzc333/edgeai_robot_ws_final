@@ -52,7 +52,7 @@ timeouts_s:
   observation_tf_retry_window: 0.50
   target_observation_stale: 2.00
   competition_state_stale: 3.00
-  navigation_default: 60.0
+  navigation_default: 150.0
   validate_mission: 5.0
   relocalize_default: 30.0
   cancel_ack: 1.00

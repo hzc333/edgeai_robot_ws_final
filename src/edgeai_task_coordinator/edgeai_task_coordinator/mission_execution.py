@@ -810,7 +810,8 @@ class MissionExecution:
         busy = {a.task.target_id for a in self.assigned.values()}
         wall = time.monotonic()
         return [{'step_id': '', 'target_id': tid, 'priority': 0, 'predecessor_step_ids': []}
-                for tid, target in sorted(self.targets.items())
+                for tid, target in sorted(self.targets.items(),
+                                          key=lambda item: (len(item[1]['zones']), item[0]))
                 if target['eligible'] and tid not in self.basic_failed and tid not in busy
                 and (include_paused or self.retry_at.get(tid, 0.0) <= wall)
                 and (RescueTask.STAGE_TASK2A, '', tid) not in self.journal.completed]
@@ -917,6 +918,11 @@ class MissionExecution:
             if count > 2:
                 dwell = max(dwell, PROVISIONAL_DWELL_S)
             target = Target(target_id, 0, slots[0][:2], self.rules.tolerance, count, dwell, slots)
+            target = self._resolve_parking(target)
+            if target is None:
+                if sid in self.step_layouts:
+                    self.waiting_steps[sid] = 'no safe reachable assignment'
+                continue
             robots = self._choose(target, candidates, reserved_slots, now, named, points)
             if not robots:
                 if sid in self.step_layouts:
@@ -925,27 +931,89 @@ class MissionExecution:
             for rid in robots:
                 del available[rid]
             occupied_targets.add(target_id)
-            reserved_slots.extend(slots)
+            reserved_slots.extend(target.slots)
             self._start(step, robots, target, data['zones'], data['center'])
+
+    def _resolve_parking(self, target):
+        node = self.node
+        settings = node.config.settings
+        if node.grid is None:
+            return target
+        if node.grid is not self.last_grid:
+            self.valid_parking = {}
+            self.last_grid = node.grid
+        parking_key = (target.target_id, tuple(target.slots))
+        if parking_key in self.valid_parking:
+            return self.valid_parking[parking_key]
+        try:
+            node.grid.validate_parking([target], settings)
+        except ValueError as error:
+            if not node.real_hardware:
+                node.get_logger().warning(str(error))
+                self.valid_parking[parking_key] = None
+                return None
+            offset = max(0.0, self.rules.tolerance - self.rules.arrival - 1e-6)
+            radii = (0.0, 0.5 * offset, offset) if offset > 0 else (0.0,)
+            angles = tuple(
+                math.radians(d)
+                for d in (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180)
+            )
+            dirs = [(0.0, 0.0)] + [
+                (r * math.cos(a), r * math.sin(a)) for r in radii[1:] for a in angles
+            ]
+            margin = settings.entry_clearance_m + 2 * self.rules.arrival
+            chosen = []
+            for x, y, yaw in target.slots:
+                found = None
+                for dyaw in angles:
+                    cyaw = math.atan2(math.sin(yaw + dyaw), math.cos(yaw + dyaw))
+                    for ox, oy in dirs:
+                        stop = (x + ox, y + oy, cyaw)
+                        if any(
+                            polygon_gap(footprint(*stop, settings), footprint(*prev, settings))
+                            <= margin
+                            for prev in chosen
+                        ):
+                            continue
+                        single = Target(
+                            target.target_id,
+                            0,
+                            (x + ox, y + oy),
+                            target.radius,
+                            1,
+                            target.dwell,
+                            (stop,),
+                        )
+                        try:
+                            node.grid.validate_parking([single], settings)
+                        except ValueError:
+                            continue
+                        found = stop
+                        break
+                    if found is not None:
+                        break
+                if found is None:
+                    node.get_logger().warning(str(error))
+                    self.valid_parking[parking_key] = None
+                    return None
+                chosen.append(found)
+            adjusted = replace(target, slots=tuple(chosen))
+            node.get_logger().info(
+                f'{target.target_id}: adjusted parking slot(s) to fit map clearance'
+            )
+            self.valid_parking[parking_key] = adjusted
+            self.valid_parking[(adjusted.target_id, tuple(adjusted.slots))] = adjusted
+            return adjusted
+        self.valid_parking[parking_key] = target
+        return target
 
     def _choose(self, target, available, reserved_slots, now, named=(), points=()):
         node = self.node
         settings = node.config.settings
-        slots = target.slots
-        if node.grid is not self.last_grid:
-            self.valid_parking = {}
-            self.last_grid = node.grid
-        parking_key = (target.target_id, tuple(slots))
-        if node.grid is not None and parking_key not in self.valid_parking:
-            try:
-                node.grid.validate_parking([target], settings)
-            except ValueError as error:
-                node.get_logger().warning(str(error))
-                self.valid_parking[parking_key] = False
-            else:
-                self.valid_parking[parking_key] = True
-        if node.grid is not None and not self.valid_parking[parking_key]:
+        target = self._resolve_parking(target)
+        if target is None:
             return None
+        slots = target.slots
         parked = [footprint(*slot, settings) for slot in slots]
         margin = settings.entry_clearance_m + 2 * self.rules.arrival
         if (any(polygon_gap(a, b) <= margin for a, b in combinations(parked, 2))
@@ -1149,36 +1217,52 @@ class MissionExecution:
             return None
 
         # A parked partner can have a different heading from its planned pose.
-        # Move the commanded parking point inside the zone without moving the
-        # authoritative zone centre or reducing the required chassis clearance.
+        # Move the commanded parking point and/or heading inside the zone without moving
+        # the authoritative zone centre or reducing the required chassis clearance.
         x, y, yaw = target.slots[index]
         peer = next(p for p in peers if p.robot_id == blocked_by)
         delta_x, delta_y = x - peer.x, y - peer.y
         length = math.hypot(delta_x, delta_y)
-        offset = self.rules.tolerance - self.rules.arrival - 1e-6
-        if length <= 0 or offset <= 0:
-            return None
-        stop = (x + offset * delta_x / length, y + offset * delta_y / length, yaw)
-        slots = list(target.slots)
-        slots[index] = stop
-        candidate = replace(target, slots=tuple(slots))
-        if entry_conflict(candidate, index, robot, peers, settings):
-            return None
-        reserved = (slot for other in self.assigned.values() if other is not assignment
-                    for slot in other.target.slots)
-        if any(polygon_gap(footprint(*stop, settings), footprint(*slot, settings))
-               <= settings.entry_clearance_m + 2 * self.rules.arrival for slot in reserved):
-            return None
-        if grid is not None:
-            try:
-                grid.validate_parking([candidate], settings)
-            except ValueError:
-                return None
-            if not math.isfinite(grid((robot.x, robot.y), stop[:2])):
-                return None
-        pose = deepcopy(pose)
-        pose.pose.position.x, pose.pose.position.y = stop[:2]
-        return pose
+        offset = max(0.0, self.rules.tolerance - self.rules.arrival - 1e-6)
+        base_angle = math.atan2(delta_y, delta_x) if length > 0 else yaw
+        dirs = [(0.0, 0.0)]
+        if offset > 0:
+            for deg in (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180):
+                ang = base_angle + math.radians(deg)
+                dirs.append((offset * math.cos(ang), offset * math.sin(ang)))
+        yaw_offsets = tuple(
+            math.radians(d)
+            for d in (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180)
+        )
+        reserved = [slot for other in self.assigned.values() if other is not assignment
+                    for slot in other.target.slots]
+        for dyaw in yaw_offsets:
+            cyaw = math.atan2(math.sin(yaw + dyaw), math.cos(yaw + dyaw))
+            for ox, oy in dirs:
+                stop = (x + ox, y + oy, cyaw)
+                slots = list(target.slots)
+                slots[index] = stop
+                candidate = replace(target, slots=tuple(slots))
+                if entry_conflict(candidate, index, robot, peers, settings):
+                    continue
+                if any(polygon_gap(footprint(*stop, settings), footprint(*slot, settings))
+                       <= settings.entry_clearance_m + 2 * self.rules.arrival for slot in reserved):
+                    continue
+                if grid is not None:
+                    try:
+                        grid.validate_parking([candidate], settings)
+                    except ValueError:
+                        continue
+                    if not math.isfinite(grid((robot.x, robot.y), stop[:2])):
+                        continue
+                pose = deepcopy(pose)
+                pose.pose.position.x, pose.pose.position.y = stop[:2]
+                pose.pose.orientation.x = 0.0
+                pose.pose.orientation.y = 0.0
+                pose.pose.orientation.z = math.sin(cyaw / 2.0)
+                pose.pose.orientation.w = math.cos(cyaw / 2.0)
+                return pose
+        return None
 
     def _near_route(self, robot, slot, peer):
         """Conservative peer evidence for a temporary Nav2 obstruction."""
@@ -1550,7 +1634,8 @@ class MissionExecution:
         else:
             if kind == 'fail':
                 self.retry_at[target_id] = time.monotonic() + self.retry_backoff
-                self.retry_avoid[target_id] = {robot} if robot else set(task.assigned_robot_ids)
+                if code != TaskReason.NAVIGATION_TIMEOUT:
+                    self.retry_avoid[target_id] = {robot} if robot else set(task.assigned_robot_ids)
                 retries = self.navigation_retries.get(target_id, 0)
                 # Keep the additional reassignments for navigation failures which did not
                 # already use the in-place peer wait budget.

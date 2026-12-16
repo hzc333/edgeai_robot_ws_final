@@ -229,7 +229,7 @@ class SystemManager(Node):
             self.acks[message.robot_id] = (message, time.monotonic())
 
     def map_metadata(self):
-        if self.metadata is None or time.monotonic() - self.metadata[1] > 3:
+        if self.metadata is None or time.monotonic() - self.metadata[1] > 10:
             raise ValueError('map manager unavailable')
         meta = self.metadata[0]
         if not meta.get('has_map'):

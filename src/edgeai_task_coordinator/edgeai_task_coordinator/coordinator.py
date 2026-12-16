@@ -50,7 +50,7 @@ from .collision import CollisionState
 from .engine import Command, Engine
 from .evidence import Journal
 from .mission_execution import MissionExecution
-from .model import Configuration, load_configuration, Robot
+from .model import Configuration, load_configuration, Robot, Settings
 from .physics import ContactFeed
 from .planning import GridCost
 from .scheduling import footprint, polygon_gap
@@ -125,7 +125,18 @@ class Coordinator(Node):
             if (not 1 <= len(robots) <= 4 or len(set(robots)) != len(robots)
                     or any(r not in ('robot_1', 'robot_2', 'robot_3', 'robot_4') for r in robots)):
                 raise ValueError('expected one to four distinct robot IDs')
-            self.config = Configuration(robots, (), profile='frozen-targets')
+            settings = (
+                Settings(
+                    state_stale_s=10.0,
+                    phase_heartbeat_timeout_s=10.0,
+                    allocation_clearance_m=0.20,
+                    parking_map_clearance_m=0.005,
+                )
+                if self.real_hardware
+                else Settings()
+            )
+            self.config = Configuration(
+                robots, (), settings=settings, profile='frozen-targets')
         else:
             self.config = load_configuration(self.get_parameter('config_file').value)
         require_replay = not self.real_hardware and self.get_parameter(

@@ -172,6 +172,10 @@ class TargetDetector(Node):
         self.competition = None
         self.competition_received_at = None
         self.warning_times = {}
+        self._last_detect_at = -math.inf
+        self._min_detect_interval_s = 0.0 if self.get_parameter('use_sim_time').value else 0.2
+        if not self.get_parameter('use_sim_time').value:
+            cv2.setNumThreads(1)
         self.observation_pub = self.create_publisher(
             TargetObservation,
             topic(self.robot_id, self.get_parameter('observation_topic').value), sensor_qos)
@@ -263,6 +267,11 @@ class TargetDetector(Node):
         if run_id is None:
             self._warn_throttled('run_state', 'waiting for an active competition run state')
             return
+        if self._min_detect_interval_s > 0.0:
+            now = time.monotonic()
+            if now - self._last_detect_at < self._min_detect_interval_s:
+                return
+            self._last_detect_at = now
         if self.camera_info is None:
             self._warn_throttled('camera_info', 'waiting for valid CameraInfo')
             return
