@@ -238,7 +238,7 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 
 **导出**：`ros2 service call /edge/export_interpreter_records std_srvs/srv/Trigger '{}'` 把 `instructions.json` 和 `llm_outputs.json` 写到参数 `export_dir`（冻结清单在运行目录 `task1/` 下时默认 `<运行目录>/exports/interpreter`）。时间以 Stage 3（`PHASE_TASK2B`）开始为零点，用节点的 ROS 时钟，所以节点要和系统其他部分用同一个 `use_sim_time`。格式按组织方 12-15 的 Submission Interface Guide：两个文件都是 JSON 数组，`instructions.json` 每条 `{instruction_id, time_s, text}`（原文不改），`llm_outputs.json` 每条 `{instruction_id, time_s, output}`；`output` 里是模型原话 `model_text`、由它生成的更新 `update`（车号换成官方编号）和结果 `result`（accepted / refused 加 `reasons` / no_reply / pending）。完整记录（检查、每次提交和回复）另写 `interpreter_records.json`，不是提交文件。
 
-**假设**：方向换算按 east = +x、north = +y（`stage3.DIRECTIONS`）。组织方 12-14 的坐标系说明只写了俯视图里 +x 沿底边向右、+y 沿左边向上，没写东南西北；按地图习惯右边是东，到场再确认。接口的字段名、操作和检查都集中在 `stage3.py` 开头一处。
+**方向**：east = +x、west = −x、north = +y、south = −y（`stage3.DIRECTIONS`），按场地坐标系，不是真实地理方向；组织方 12-16 邮件确认。接口的字段名、操作和检查都集中在 `stage3.py` 开头一处。
 
 ## 局限
 

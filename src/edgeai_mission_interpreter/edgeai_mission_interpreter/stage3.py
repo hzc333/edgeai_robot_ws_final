@@ -76,9 +76,9 @@ TYPE_COUNTS = {'normal': 1, 'cooperative': 2}
 STEP_PREFIX = 'rescue-'
 VIRTUAL_PREFIX = 'V'
 # The arena frame (organisers' Arena Coordinate System guide, 14 Dec): +x runs right along the
-# bottom wall and +y up the left wall in the plan view. ASSUMPTION until confirmed at the venue:
-# the plan view reads like a map, so east is +x and north is +y. Diagonals split the distance
-# evenly between the two axes.
+# bottom wall and +y up the left wall in the plan view. The organisers confirmed by email on
+# 16 Dec that compass words follow this frame: east +x, west -x, north +y, south -y. Diagonals
+# split the distance evenly between the two axes.
 _DIAGONAL = math.sqrt(0.5)
 DIRECTIONS = {
     'east': (1.0, 0.0), 'west': (-1.0, 0.0), 'north': (0.0, 1.0), 'south': (0.0, -1.0),
