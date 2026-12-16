@@ -609,3 +609,13 @@ def test_config_keeps_the_task2b_output_by_default(monkeypatch):
     assert M.load_config().output == 'rescue_update'
     with pytest.raises(M.ModelConfigError):
         M.load_config(output='mission_update')
+
+
+def test_more_robots_than_the_exclusions_leave_is_a_contradiction():
+    # Dev d3-095: "three idle robots to C1 ... none of robot_2, robot_3 or robot_4".
+    built = build(task('C1', count=3, avoid=['robot_2', 'robot_3', 'robot_4']))
+    assert built.categories == ['robot_conflict'] and '只剩 1 台' in built.issues[0].detail
+    assert build(task('C1', count=2, avoid=['robot_3', 'robot_4'])).ok
+    guessed = build(task('S2', count=3, avoid=['robot_2', 'robot_3']),
+                    instruction='Three idle robots to S2, leave the cooperative work alone.')
+    assert guessed.ok, 'exclusions the text does not name are not counted'

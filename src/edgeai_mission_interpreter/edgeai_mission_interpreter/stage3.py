@@ -573,6 +573,15 @@ def build_update(meaning: Mapping[str, Any], context: Context,
             count = len(robots)
         if count > options.max_robots:
             b.fail('too_many_robots', f'{tid} 要 {count} 台，上限 {options.max_robots} 台', tid)
+        else:
+            # The coordinator refuses this too ("three robots, none of robot_2-4" on 4 robots).
+            # Only robots the text rules out count: the model's own exclusions are a guess.
+            named_out = {r for n in task['avoid_robots']
+                         if instruction is None or b.mentioned(n, instruction)
+                         for r in b.matches(n) if len(b.matches(n)) == 1}
+            left = len(set(context.robots) - named_out)
+            if named_out and count > left:
+                b.fail('robot_conflict', f'{tid} 要 {count} 台，排除后只剩 {left} 台', tid)
         after = []
         for a in task['after']:
             if isinstance(a, int):
