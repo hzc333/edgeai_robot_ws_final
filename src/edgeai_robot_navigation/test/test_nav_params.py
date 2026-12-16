@@ -75,8 +75,10 @@ def test_real_overlay_changes_only_the_real_robot_values():
     # Keep turning identical to sim, while trimming StopZone trailing edges on real robots.
     stop_real = real['collision_monitor']['ros__parameters']['StopZone']
     stop_sim = sim['collision_monitor']['ros__parameters']['StopZone']
-    assert stop_real['forward']['points'] == '[[0.165, 0.195], [0.165, -0.195], [-0.24, -0.195], [-0.24, 0.195]]'
-    assert stop_real['backward']['points'] == '[[0.06, 0.195], [0.06, -0.195], [-0.365, -0.195], [-0.365, 0.195]]'
+    assert stop_real['forward']['points'] == (
+        '[[0.165, 0.195], [0.165, -0.195], [-0.24, -0.195], [-0.24, 0.195]]')
+    assert stop_real['backward']['points'] == (
+        '[[0.06, 0.195], [0.06, -0.195], [-0.365, -0.195], [-0.365, 0.195]]')
     assert stop_real['turning'] == stop_sim['turning']
     assert real['local_costmap'] == sim['local_costmap']
     # Placeholders are filled in the overlay's base as well.

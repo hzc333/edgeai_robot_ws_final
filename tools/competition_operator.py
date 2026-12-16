@@ -55,7 +55,8 @@ def main():
                                             'reset-begin', 'reset-complete', 'reset-abort',
                                             'recover-targets', 'recover-map', 'export',
                                             'check-submission-dir'))
-    parser.add_argument('--run-id', help='competition run ID (required except check-submission-dir)')
+    parser.add_argument(
+        '--run-id', help='competition run ID (required except check-submission-dir)')
     parser.add_argument('--runs-root', type=Path, default=Path('runs'))
     parser.add_argument('--reason', default='operator command')
     parser.add_argument('--approved-by',
@@ -76,11 +77,13 @@ def main():
                         help='export: rebuild an existing submission/stage<N>')
     parser.add_argument('--team',
                         help='export / check-submission-dir: official Team1..Team4 label')
-    parser.add_argument('--submissions-root', type=Path,
-                        default=Path('/root/competition_submissions'),
-                        help='root folder for --team submissions (default: /root/competition_submissions)')
-    parser.add_argument('--official-dir', type=Path,
-                        help='explicit official stage output directory (overrides --submissions-root/--team)')
+    parser.add_argument(
+        '--submissions-root', type=Path,
+        default=Path('/root/competition_submissions'),
+        help='root folder for --team submissions (default: /root/competition_submissions)')
+    parser.add_argument(
+        '--official-dir', type=Path,
+        help='explicit official stage directory (overrides --submissions-root/--team)')
     options = parser.parse_args()
     if options.command == 'export' and options.stage is None:
         parser.error('export needs --stage 1|2|3')

@@ -467,7 +467,7 @@ def test_stage3_third_robot_joins_parked_pair(mission_harness, monkeypatch, scen
     with (Path(export.message) / 'rescue_results.csv').open() as stream:
         [result] = csv.DictReader(stream)
     assert result['status'] == 'provisional'
-    official = {'robot_1': 'R2_bashful', 'robot_2': 'R1_grumpy',
+    official = {'robot_1': 'R1_grumpy', 'robot_2': 'R2_bashful',
                 'robot_3': 'R3_dopey', 'robot_4': 'R4_happy_wheels'}
     assert result['robot_ids'].split(';') == [official[r] for r in new.assigned_robot_ids]
     updates = json.loads((Path(export.message) / 'task_updates.json').read_text())

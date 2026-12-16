@@ -29,8 +29,8 @@ converted: the organizers have not published the file schemas yet; a conversion 
 here, not into the nodes' exports.
 """
 
-from datetime import datetime, timezone
 import csv
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -191,7 +191,7 @@ def _split_robot_ids(raw_field, robot_map):
 
 
 def _convert_targets_csv(src_path):
-    """Convert internal Stage 1 targets.csv to official (target_id,marker_id,target_type,x,y,robots_required)."""
+    """Convert Stage 1 targets.csv to the official 15 Dec schema."""
     if not src_path.is_file():
         return _format_csv(OFFICIAL_HEADERS['targets.csv'], ())
     text = src_path.read_text(encoding='utf-8')
@@ -246,7 +246,7 @@ def _convert_robots_csv(src_path, robot_map):
 
 
 def _convert_task_allocation_csv(src_path, robot_map):
-    """Convert internal task_allocation.csv to official (task_id,target_id,robot_ids,time_s,action)."""
+    """Convert task_allocation.csv to the official 15 Dec schema."""
     if not src_path.is_file():
         return _format_csv(OFFICIAL_HEADERS['task_allocation.csv'], ())
     reader = csv.DictReader(io.StringIO(src_path.read_text(encoding='utf-8')))
@@ -271,7 +271,7 @@ def _official_rescue_status(raw_status):
 
 
 def _convert_rescue_results_csv(src_path, robot_map):
-    """Convert internal rescue_results.csv to official (task_id,target_id,robot_ids,status,completion_time_s)."""
+    """Convert rescue_results.csv to the official 15 Dec schema."""
     if not src_path.is_file():
         return _format_csv(OFFICIAL_HEADERS['rescue_results.csv'], ())
     reader = csv.DictReader(io.StringIO(src_path.read_text(encoding='utf-8')))
@@ -291,7 +291,8 @@ def _convert_rescue_results_csv(src_path, robot_map):
 def _official_rescue_dir(run_dir, stage, rescue=None):
     if rescue is not None:
         return Path(rescue)
-    completed = sorted(p.parent for p in Path(run_dir).glob(f'rescue/frozen/*/stage{stage}/.complete'))
+    completed = sorted(
+        p.parent for p in Path(run_dir).glob(f'rescue/frozen/*/stage{stage}/.complete'))
     if completed:
         return completed[-1]
     partial = sorted(Path(run_dir).glob(f'rescue/frozen/*/stage{stage}'))
@@ -315,11 +316,17 @@ def check_submission_dir(dest_dir):
     return {'directory': str(dest), 'writable': True, 'readable': True, 'removable': True}
 
 
+def _record_exported(filename, out):
+    return {'name': filename, 'sha256': _sha256(out), 'size_bytes': out.stat().st_size}
+
+
 def export_official(run_dir, stage, dest_dir, rescue=None, interpreter=None, *,
                     config_dir=None, allow_incomplete=True, replace=True):
     """
-    Export one stage in the official 15 Dec Submission Interface Guide format directly
-    into ``dest_dir`` (e.g. ``/root/competition_submissions/Team1/stage_1``), without ZIP.
+    Export one stage in the official 15 Dec format directly into dest_dir without ZIP.
+
+    Targets ``/root/competition_submissions/<TeamN>/stage_<stage>`` with converted CSV schemas
+    and official robot IDs across every stage.
     """
     if stage not in STAGE_FILES:
         raise ValueError(f'stage must be 1, 2 or 3, got {stage!r}')
@@ -343,7 +350,7 @@ def export_official(run_dir, stage, dest_dir, rescue=None, interpreter=None, *,
         if filename in ('map.pgm', 'map.yaml'):
             if src.is_file():
                 shutil.copyfile(src, out)
-                exported.append({'name': filename, 'sha256': _sha256(out), 'size_bytes': out.stat().st_size})
+                exported.append(_record_exported(filename, out))
             elif allow_incomplete:
                 missing.append(filename)
             else:
@@ -365,7 +372,7 @@ def export_official(run_dir, stage, dest_dir, rescue=None, interpreter=None, *,
             else:
                 raise ValueError(f'stage {stage} file missing: {src}')
             out.write_bytes(payload)
-            exported.append({'name': filename, 'sha256': _sha256(out), 'size_bytes': out.stat().st_size})
+            exported.append(_record_exported(filename, out))
             continue
         if not src.is_file():
             if not allow_incomplete:
@@ -382,7 +389,7 @@ def export_official(run_dir, stage, dest_dir, rescue=None, interpreter=None, *,
         else:
             raise ValueError(f'unexpected submission file: {filename}')
         out.write_bytes(payload)
-        exported.append({'name': filename, 'sha256': _sha256(out), 'size_bytes': out.stat().st_size})
+        exported.append(_record_exported(filename, out))
 
     return {
         'run_id': run_dir.name,
