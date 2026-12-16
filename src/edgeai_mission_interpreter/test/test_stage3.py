@@ -26,7 +26,7 @@ import pytest
 import yaml
 
 PACKAGE = Path(__file__).resolve().parents[1]
-PROMPT = PACKAGE / 'prompts' / 'en-s3-v5.txt'
+PROMPT = PACKAGE / 'prompts' / 'en-s3-v6.txt'
 # Ye's parser (read only): what /edge/submit_rescue_update will accept as update_json.
 sys.path.insert(0, str(PACKAGE.parent / 'edgeai_task_coordinator'))
 from edgeai_task_coordinator.stage3 import parse_update  # noqa: E402, I100
@@ -58,11 +58,14 @@ def context(**extra_targets):
 
 
 def task(target=None, location=None, cancel=False, count=0, robots=(), avoid=(), take_from=(),
-         after=(), hold=False, added=0):
-    return {'target': target, 'location': location, 'cancel': cancel, 'hold': hold,
-            'robots_required': count, 'robots_added': added,
-            'robots': list(robots), 'avoid_robots': list(avoid), 'take_from': list(take_from),
-            'after': list(after)}
+         after=(), hold=False, added=0, via=None):
+    t = {'target': target, 'location': location, 'cancel': cancel, 'hold': hold,
+         'robots_required': count, 'robots_added': added,
+         'robots': list(robots), 'avoid_robots': list(avoid), 'take_from': list(take_from),
+         'after': list(after)}
+    if via is not None:
+        t['via'] = list(via)
+    return t
 
 
 OFF = S.Options(excluded_robots=False, cancel=False)
@@ -92,11 +95,84 @@ def test_prompt_examples_fit_the_schema():
 
 def test_interface_names_match_ye_parser():
     built = build(task(location={'x': 1.0, 'y': 1.0}, robots=['robot_1']))
-    parsed_steps, parsed_targets = parse_update(json.dumps(built.update))
+    parsed_steps, parsed_targets, unavailable = parse_update(json.dumps(built.update))
     assert parsed_steps[0].operation == S.ADD and parsed_steps[0].step_id == 'rescue-V1'
     assert parsed_targets[0].target_id == 'V1' and parsed_targets[0].position == (1.0, 1.0)
-    assert set(built.update) == {S.VERSION, S.VIRTUAL_TARGETS, S.STEPS}
+    assert set(built.update) == {S.VERSION, S.VIRTUAL_TARGETS, S.STEPS} and unavailable == ()
     assert built.update[S.VERSION] == 1
+
+
+def test_waypoints_are_map_points_in_order():
+    # Rulebook (14 Dec): "Complete a rescue at target S1 after passing through the specified
+    # waypoint." Ye's fd40550 takes waypoints [[x, y], ...] on ADD and MODIFY.
+    built = build(task('S2', via=[{'x': 2.0, 'y': 1.5},
+                                  {'ref': 'S1', 'direction': 'north', 'distance_m': 0.5}]),
+                  instruction='Rescue S2 after passing through (2.0, 1.5) and 0.5 m north of S1.')
+    assert built.ok, built.issues
+    assert steps(built)['S2']['waypoints'] == [[2.0, 1.5], [1.3, 4.4]]
+    parsed, _, _ = parse_update(json.dumps(built.update))
+    assert parsed[0].waypoints == ((2.0, 1.5), (1.3, 4.4))
+    assert 'waypoints' not in steps(build(task('S2')))['S2'], 'no via, no waypoints'
+    far = build(task('S2', via=[{'x': 9.0, 'y': 1.0}]))
+    assert far.categories == ['out_of_map'] and '途经点 1' in far.issues[0].detail
+
+
+def test_a_modify_keeps_the_waypoints_of_the_step():
+    ctx = context()
+    ctx.steps['rescue-S2']['waypoints'] = [[2.0, 1.5]]
+    kept = build(task('S2', count=1, robots=['robot_4']), ctx=ctx)
+    assert steps(kept)['S2']['operation'] == S.MODIFY
+    assert steps(kept)['S2']['waypoints'] == [[2.0, 1.5]]
+    new = build(task('S2', via=[{'x': 3.0, 'y': 3.0}]), ctx=ctx)
+    assert steps(new)['S2']['waypoints'] == [[3.0, 3.0]], 'new waypoints replace the old ones'
+
+
+def unavailable(*names, tasks=(), ctx=None, instruction=None):
+    meaning = {'ok': True, 'tasks': list(tasks), 'priority': [], 'unavailable': list(names)}
+    jsonschema.validate(meaning, S.output_schema())
+    built = S.build_update(meaning, ctx or context(), {'Dopey': 'robot_3'}, BOUNDS,
+                           instruction=instruction)
+    if built.ok:
+        parse_update(json.dumps(built.update))
+    return built
+
+
+def test_a_robot_taken_out_goes_to_the_whole_mission():
+    alone = unavailable('Dopey', instruction='Dopey is no longer available.')
+    assert alone.ok, alone.issues
+    assert alone.update['unavailable_robot_ids'] == ['robot_3']
+    # C1 pins robot_3 and is still open: resent without it, or it would wait for good.
+    assert steps(alone)['C1']['operation'] == S.MODIFY
+    assert steps(alone)['C1']['required_robot_ids'] == []
+    assert steps(alone)['C1']['predecessor_step_ids'] == ['rescue-S2'], 'full definition'
+    _, _, out = parse_update(json.dumps(alone.update))
+    assert out == ('robot_3',)
+    both = unavailable('robot_3', tasks=[task('S2')],
+                       instruction='robot_3 is broken; send another robot to S2.')
+    assert both.ok and set(steps(both)) == {'S2', 'C1'}
+    pinned = unavailable('Dopey', tasks=[task('S2', robots=['Dopey'])],
+                         instruction='Dopey is out of service; Dopey goes to S2.')
+    assert pinned.categories == ['robot_conflict']
+    guessed = unavailable('robot_4', instruction='One robot is broken.')
+    assert not guessed.ok, 'a robot the text never names is not taken out'
+    assert 'unavailable_robot_ids' not in build(task('S2')).update
+
+
+def test_tasks_may_be_empty_only_with_a_robot_taken_out():
+    meaning = {'ok': True, 'tasks': [], 'priority': []}
+    jsonschema.validate(meaning, S.output_schema())
+    assert not S.build_update(meaning, context(), {}, BOUNDS).ok
+
+
+def test_a_split_update_takes_the_robots_out_first():
+    update = {'version': 1, 'virtual_targets': [], 'unavailable_robot_ids': ['robot_3'],
+              'steps': [{'operation': 'ADD', 'step_id': 'rescue-S5', 'target_id': 'S5',
+                         'robot_count': 1, 'release_step_ids': ['rescue-C2']},
+                        {'operation': 'MODIFY', 'step_id': 'rescue-C2', 'target_id': 'C2',
+                         'robot_count': 2, 'release_step_ids': []}]}
+    first, second = S.split_update(update)
+    assert first['unavailable_robot_ids'] == ['robot_3']
+    assert 'unavailable_robot_ids' not in second
 
 
 def test_modify_sends_the_full_new_definition():
@@ -406,7 +482,7 @@ def test_submission_records_are_in_the_organisers_format():
              'update_json': {'version': 1, 'virtual_targets': [], 'steps': [
                  {'operation': 'ADD', 'step_id': 'rescue-S2', 'target_id': 'S2',
                   'robot_count': 1, 'required_robot_ids': ['robot_2'],
-                  'excluded_robot_ids': ['robot_9']}]},
+                  'excluded_robot_ids': ['robot_9']}], 'unavailable_robot_ids': ['robot_2']},
              'accepted': True, 'revision': 3, 'message': ''},
             {'instruction_id': 'm2', 'model_name': 'qwen3-14b-q4_k_m', 'model_version': 'x',
              'prompt_version': 'en-s3-v5', 'raw_model_output': '{"ok":true}',
@@ -425,6 +501,7 @@ def test_submission_records_are_in_the_organisers_format():
                                                                         ['robot_9'])
     assert records['llm_outputs'][0]['update_json']['steps'][0]['required_robot_ids'] == [
         'robot_2'], 'the records themselves are not renamed'
+    assert accepted['update']['unavailable_robot_ids'] == ['R1_grumpy']
     assert accepted['result'] == 'accepted'
     assert (refused['result'], refused['reasons'], 'update' in refused) == (
         'refused', ['未知目标 C9'], False)
@@ -522,7 +599,7 @@ def test_config_keeps_the_task2b_output_by_default(monkeypatch):
     for var in ('EDGEAI_OUTPUT', 'EDGEAI_PROMPT_VERSION_S3'):
         monkeypatch.delenv(var, raising=False)
     config = M.load_config()
-    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v5')
+    assert (config.output, config.stage3_prompt_version) == ('mission_plan', 'en-s3-v6')
     assert config.stage3_options() == S.Options(excluded_robots=True, cancel=True, max_robots=3)
     monkeypatch.setenv('EDGEAI_S3_MAX_ROBOTS', '2')
     assert M.load_config().stage3_options().max_robots == 2

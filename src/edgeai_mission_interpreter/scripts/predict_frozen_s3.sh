@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Frozen Stage 3 scoring entry point (card 10b): prompt en-s3-v5, excluded robots and CANCEL on,
+# Frozen Stage 3 scoring entry point (card 10b): prompt en-s3-v6, excluded robots and CANCEL on,
 # at most 3 robots per step (as Ye's a535e20). Starts a fresh model server in a loopback-only
 # network namespace for each case file and runs predict_stage3.py: cases are fed by scenario,
 # then sequence, each with its own scenario, current steps and context. Keeps only the
@@ -27,7 +27,7 @@ for path in "$output" "$understood" "$output.meta.json"; do
 done
 pkg=$(cd -- "$(dirname -- "$0")/.." && pwd)
 export EDGEAI_MODEL=${EDGEAI_MODEL:-E} EDGEAI_N_GPU_LAYERS=${EDGEAI_N_GPU_LAYERS:-0}
-export EDGEAI_OUTPUT=rescue_update EDGEAI_PROMPT_VERSION_S3=en-s3-v5
+export EDGEAI_OUTPUT=rescue_update EDGEAI_PROMPT_VERSION_S3=${EDGEAI_PROMPT_VERSION_S3:-en-s3-v6}
 export EDGEAI_S3_EXCLUDED_ROBOTS=true EDGEAI_S3_CANCEL=true EDGEAI_S3_MAX_ROBOTS=3
 export EDGEAI_MODEL_THREADS=8 EDGEAI_CACHE_PROMPT=true PYTHONDONTWRITEBYTECODE=1
 export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost

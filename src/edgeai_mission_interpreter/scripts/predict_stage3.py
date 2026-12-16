@@ -26,7 +26,8 @@ status) and, for a follow-up, ``context.created_targets``; every case is complet
 The map is the arena, 0-5 m on both axes, by default.
 
 Each prediction is ``{"id", "outcome", "refuse_reason", "virtual_targets", "steps",
-"excluded_robots", "cancel_targets"}`` as read by ``tools/score_stage3.py``: outcome accept
+"excluded_robots", "cancel_targets", "unavailable_robot_ids"}`` as read by
+``tools/score_stage3.py`` (which does not score the last one): outcome accept
 when the update would be sent to the service, refuse otherwise. A second file
 ``PREDICTIONS.understood.jsonl`` writes the cases refused only because the interface cannot
 express them (excluded robots, cancellations) as accepted, to score what the model read. A
@@ -92,7 +93,7 @@ def case_context(case: dict) -> S.Context:
 def prediction(case_id: str, result: S.UpdateResult, built: S.Built | None) -> tuple[dict, dict]:
     """Return (prediction, understood) for one case."""
     pred = {'id': case_id, 'outcome': 'refuse', 'refuse_reason': '', 'virtual_targets': [],
-            'steps': [], 'excluded_robots': {}, 'cancel_targets': []}
+            'steps': [], 'excluded_robots': {}, 'cancel_targets': [], 'unavailable_robot_ids': []}
     if not result.ok:
         pred['refuse_reason'] = DECLINED.get(result.issues[0].code, 'ambiguous')
         return pred, pred
@@ -100,7 +101,8 @@ def prediction(case_id: str, result: S.UpdateResult, built: S.Built | None) -> t
         pred['refuse_reason'] = 'ambiguous'
         return pred, pred
     pred.update(virtual_targets=built.update[S.VIRTUAL_TARGETS], steps=built.update[S.STEPS],
-                excluded_robots=built.excluded_robots, cancel_targets=built.cancel_targets)
+                excluded_robots=built.excluded_robots, cancel_targets=built.cancel_targets,
+                unavailable_robot_ids=built.update.get(S.UNAVAILABLE, []))
     if built.ok:
         pred.update(outcome='accept')
         return pred, pred
