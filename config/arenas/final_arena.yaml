@@ -1,0 +1,41 @@
+# Final competition real arena (15-16 December 2026 official supplements):
+# 5.4 x 5.4 m arena, ArUco IDs 1-15 (center 20 cm above floor), and nominal Stage 1
+# starting poses from initial_poses.yaml aligned to R1_grumpy .. R4_happy_wheels.
+# Launch with: task1.launch.py arena_file:=arenas/final_arena.yaml
+
+arena:
+  width_m: 5.4
+  height_m: 5.4
+
+motion:
+  # The organizers' velocity adapter clamps commands to 0.5 rad/s (and 0.15 m/s).
+  max_angular_speed_radps: 0.5
+
+aruco:
+  dictionary: "DICT_4X4_50"
+  marker_size_m: 0.16
+  id_mapping:
+    1: {target_id: "S1", type: "normal"}
+    2: {target_id: "C1", type: "cooperative"}
+    3: {target_id: "S2", type: "normal"}
+    4: {target_id: "S3", type: "normal"}
+    5: {target_id: "C2", type: "cooperative"}
+    6: {target_id: "S4", type: "normal"}
+    7: {target_id: "C3", type: "cooperative"}
+    8: {target_id: "S5", type: "normal"}
+    9: {target_id: "S6", type: "normal"}
+    10: {target_id: "C4", type: "cooperative"}
+    11: {target_id: "S7", type: "normal"}
+    12: {target_id: "C5", type: "cooperative"}
+    13: {target_id: "S8", type: "normal"}
+    14: {target_id: "C6", type: "cooperative"}
+    15: {target_id: "S9", type: "normal"}
+
+localization:
+  # Global arena frame: lower-left inner corner (0, 0), +X right, +Y up, yaw 0 along +X.
+  start_poses:
+    task1_start: {x: -1.5, y: -1.5, yaw: 0.0}
+    midterm_robot_1: {x: 0.40, y: 0.40, yaw: 0.0}     # R1_grumpy (domain 5)
+    midterm_robot_2: {x: 1.20, y: 0.40, yaw: 0.0}     # R2_bashful (domain 0)
+    start_robot_3: {x: 0.40, y: 1.20, yaw: 0.0}       # R3_dopey (domain 3)
+    start_robot_4: {x: 1.20, y: 1.20, yaw: 0.0}       # R4_happy_wheels (domain 2)

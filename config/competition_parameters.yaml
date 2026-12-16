@@ -35,11 +35,11 @@ run_modes:
 
 official:
   arena:
-    width_m: null
-    height_m: null
+    width_m: 5.4
+    height_m: 5.4
     # 是否以及在哪个坐标系中公布起始区。若以场地坐标给出，map_manager应以Task 1起点初始化
     # SLAM（map_start_pose），使map与场地坐标一致，Task 2起点才可直接使用。
-    start_zone_frame: null
+    start_zone_frame: "arena"
 
   localization:
     # 起点ID到场地坐标位姿{x, y, yaw}的映射；未公布时为空。
@@ -51,32 +51,32 @@ official:
   robots:
     task1_max_count: 2
     task2_max_count: 4
-    available_physical_count: null
+    available_physical_count: 4
 
   aruco:
-    dictionary: null
-    marker_size_m: null
+    dictionary: "DICT_4X4_50"
+    marker_size_m: 0.16
     # 空映射视为未公布。
     id_mapping: {}
     # vertical / horizontal；坐标约定假设vertical，见docs/marker_and_rescue_geometry.md。
-    mounting: null
-    mounting_height_m: null
+    mounting: "vertical"
+    mounting_height_m: 0.20
 
   rescue:
     geometry_version: null
     normal_zone_rule: null
     cooperative_zone_rule: null
     position_tolerance_m: null
-    normal_dwell_s: null
-    cooperative_dwell_s: null
+    normal_dwell_s: 10.0
+    cooperative_dwell_s: 10.0
 
   timing:
     preparation_s: null
-    task1_s: null
+    task1_s: 360.0
     handover_s: null
-    task2a_s: null
+    task2a_s: 480.0
     verification_s: null
-    task2b_s: null
+    task2b_s: 480.0
 
   motion:
     max_linear_speed_mps: null
@@ -98,8 +98,8 @@ official:
 
 development:
   arena:
-    width_m: 5.0
-    height_m: 5.0
+    width_m: 5.4
+    height_m: 5.4
 
   motion:
     # Raised for the midterm check (13 min for both parts; at 0.15 m/s Part 2 alone
@@ -142,10 +142,10 @@ development:
     task2b_s: 480.0
 
   aruco:
-    # Organizers' ArUco Marker Reference Guide for the real-robot tests (December 2026):
+    # Organizers' ArUco Marker & Rescue Type Catalog (15 December 2026):
     # DICT_4X4_50, black square 0.16 m including the black border (white margin outside),
-    # IDs 1-10 as below, marker centre about 0.35 m above the floor. IDs 1 and 2 are the
-    # midterm S1 and C1. Other IDs never become targets.
+    # candidate IDs 1-15 as below, marker centre about 0.20 m above the floor. IDs 1 and 2 are
+    # S1 and C1. Other IDs never become targets.
     dictionary: "DICT_4X4_50"
     marker_size_m: 0.16
     id_mapping:
@@ -153,12 +153,17 @@ development:
       2: {target_id: "C1", type: "cooperative"}
       3: {target_id: "S2", type: "normal"}
       4: {target_id: "S3", type: "normal"}
-      5: {target_id: "S4", type: "normal"}
-      6: {target_id: "C2", type: "cooperative"}
+      5: {target_id: "C2", type: "cooperative"}
+      6: {target_id: "S4", type: "normal"}
       7: {target_id: "C3", type: "cooperative"}
       8: {target_id: "S5", type: "normal"}
       9: {target_id: "S6", type: "normal"}
       10: {target_id: "C4", type: "cooperative"}
+      11: {target_id: "S7", type: "normal"}
+      12: {target_id: "C5", type: "cooperative"}
+      13: {target_id: "S8", type: "normal"}
+      14: {target_id: "C6", type: "cooperative"}
+      15: {target_id: "S9", type: "normal"}
 
   localization:
     start_poses:

@@ -38,18 +38,30 @@ import yaml
 
 REQUIRED = ('target_id', 'marker_id', 'type', 'x_m', 'y_m')
 OPTIONAL = ('z_m', 'yaw_rad')
-# Marker centre height of a supplied target without z_m (the midterm and practice markers).
-DEFAULT_MARKER_Z_M = 0.35
+OFFICIAL_REQUIRED = ('target_id', 'marker_id', 'target_type', 'x', 'y')
+OFFICIAL_OPTIONAL = ('robots_required', 'z', 'yaw')
+# Marker centre height of a supplied target without z / z_m (15 Dec 2026 catalog: 20 cm).
+DEFAULT_MARKER_Z_M = 0.20
 # A supplied target has no observation behind it; its covariance marks it as given.
 SUPPLIED_COVARIANCE = [0.0] * 36
 
 
 def read_organizer_targets(text):
-    """Parse the organizers' table; return one row dict per target, or raise ValueError."""
+    """Parse the organizers' table (legacy or 16 Dec official format); return row dicts."""
     reader = csv.DictReader(io.StringIO(text))
     fields = [name.strip() for name in reader.fieldnames or ()]
-    missing = [name for name in REQUIRED if name not in fields]
-    unknown = [name for name in fields if name not in REQUIRED + OPTIONAL]
+    field_set = set(fields)
+    official = 'target_type' in field_set or 'x' in field_set or 'robots_required' in field_set
+    legacy = 'type' in field_set or 'x_m' in field_set
+    if official and not legacy:
+        required, allowed = OFFICIAL_REQUIRED, set(OFFICIAL_REQUIRED) | set(OFFICIAL_OPTIONAL)
+        type_col, x_col, y_col, z_col, yaw_col = 'target_type', 'x', 'y', 'z', 'yaw'
+    else:
+        official = False
+        required, allowed = REQUIRED, set(REQUIRED) | set(OPTIONAL)
+        type_col, x_col, y_col, z_col, yaw_col = 'type', 'x_m', 'y_m', 'z_m', 'yaw_rad'
+    missing = [name for name in required if name not in fields]
+    unknown = [name for name in fields if name not in allowed]
     if missing or unknown:
         raise ValueError(f'recovery table columns: missing {missing}, unknown {unknown}')
     rows, seen = [], set()
@@ -57,13 +69,17 @@ def read_organizer_targets(text):
         row = {key.strip(): (value or '').strip() for key, value in raw.items()}
         try:
             target = {'target_id': row['target_id'], 'marker_id': int(row['marker_id']),
-                      'type': row['type'], 'x': float(row['x_m']), 'y': float(row['y_m']),
-                      'z': float(row['z_m']) if row.get('z_m') else None,
-                      'yaw': float(row['yaw_rad']) if row.get('yaw_rad') else None}
+                      'type': row[type_col], 'x': float(row[x_col]), 'y': float(row[y_col]),
+                      'z': float(row[z_col]) if row.get(z_col) else None,
+                      'yaw': float(row[yaw_col]) if row.get(yaw_col) else None,
+                      'allow_default_yaw': official}
+            req_robots = int(row['robots_required']) if row.get('robots_required') else None
         except ValueError as error:
             raise ValueError(f'recovery table line {number}: {error}')
+        expected_robots = 1 if target['type'] == 'normal' else 2
         if (not target['target_id'] or target['marker_id'] < 0
                 or target['type'] not in ('normal', 'cooperative')
+                or (req_robots is not None and req_robots != expected_robots)
                 or not all(math.isfinite(v) for v in (target['x'], target['y'])
                            if v is not None)
                 or any(v is not None and not math.isfinite(v)
@@ -114,7 +130,8 @@ def recovered_targets(document, rows, geometry, frozen_at):
         if owner is not None and owner != row['target_id']:
             raise ValueError(f'marker {row["marker_id"]} already belongs to {owner}')
         yaw = row['yaw'] if row['yaw'] is not None else (
-            previous['marker_yaw_rad'] if previous else None)
+            previous['marker_yaw_rad'] if previous else (
+                0.0 if row.get('allow_default_yaw') else None))
         if yaw is None:
             raise ValueError(f'{row["target_id"]}: a new target needs yaw_rad')
         yaw = (yaw + math.pi) % (2 * math.pi) - math.pi

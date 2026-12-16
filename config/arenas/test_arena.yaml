@@ -30,12 +30,17 @@ aruco:
     2: {target_id: "C1", type: "cooperative"}
     3: {target_id: "S2", type: "normal"}
     4: {target_id: "S3", type: "normal"}
-    5: {target_id: "S4", type: "normal"}
-    6: {target_id: "C2", type: "cooperative"}
+    5: {target_id: "C2", type: "cooperative"}
+    6: {target_id: "S4", type: "normal"}
     7: {target_id: "C3", type: "cooperative"}
     8: {target_id: "S5", type: "normal"}
     9: {target_id: "S6", type: "normal"}
     10: {target_id: "C4", type: "cooperative"}
+    11: {target_id: "S7", type: "normal"}
+    12: {target_id: "C5", type: "cooperative"}
+    13: {target_id: "S8", type: "normal"}
+    14: {target_id: "C6", type: "cooperative"}
+    15: {target_id: "S9", type: "normal"}
 
 localization:
   start_poses:            # arena frame, origin at the lower-left corner; the whole table

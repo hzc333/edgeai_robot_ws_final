@@ -37,14 +37,25 @@ def matching_freeze(run_id, state, mapping, targets):
         and mapping['frozen'] and targets.task1_frozen)
 
 
+def _official_dest(options):
+    if options.official_dir is not None:
+        return options.official_dir
+    if options.team:
+        if options.stage is None:
+            return options.submissions_root / options.team
+        return options.submissions_root / options.team / f'stage_{options.stage}'
+    return None
+
+
 def main():
     """Read or control one explicitly identified contest run."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('status', 'start', 'handover', 'finalize',
                                             'task2a', 'freeze', 'task2b', 'finish', 'estop',
                                             'reset-begin', 'reset-complete', 'reset-abort',
-                                            'recover-targets', 'recover-map', 'export'))
-    parser.add_argument('--run-id', required=True)
+                                            'recover-targets', 'recover-map', 'export',
+                                            'check-submission-dir'))
+    parser.add_argument('--run-id', help='competition run ID (required except check-submission-dir)')
     parser.add_argument('--runs-root', type=Path, default=Path('runs'))
     parser.add_argument('--reason', default='operator command')
     parser.add_argument('--approved-by',
@@ -63,9 +74,23 @@ def main():
                         help='export: use the files already exported, without the services')
     parser.add_argument('--replace', action='store_true',
                         help='export: rebuild an existing submission/stage<N>')
+    parser.add_argument('--team',
+                        help='export / check-submission-dir: official Team1..Team4 label')
+    parser.add_argument('--submissions-root', type=Path,
+                        default=Path('/root/competition_submissions'),
+                        help='root folder for --team submissions (default: /root/competition_submissions)')
+    parser.add_argument('--official-dir', type=Path,
+                        help='explicit official stage output directory (overrides --submissions-root/--team)')
     options = parser.parse_args()
     if options.command == 'export' and options.stage is None:
         parser.error('export needs --stage 1|2|3')
+    if options.command == 'check-submission-dir' and not (options.team or options.official_dir):
+        parser.error('check-submission-dir needs --team <TeamN> or --official-dir <dir>')
+    if options.command != 'check-submission-dir':
+        if not options.run_id:
+            parser.error(f'{options.command} needs --run-id')
+        if not re.fullmatch(r'run-\d{8}T\d{6}Z-[a-f0-9]{8}', options.run_id):
+            parser.error('invalid --run-id')
     if options.command.startswith('reset-') or options.command.startswith('recover-'):
         if not options.approved_by:
             parser.error(f'{options.command} needs --approved-by')
@@ -73,6 +98,43 @@ def main():
         parser.error('recover-targets needs --table <csv file>')
     if options.command == 'recover-map' and not (options.map and options.map.is_file()):
         parser.error('recover-map needs --map <map YAML file>')
+
+    official_dest = _official_dest(options)
+    if options.command == 'check-submission-dir':
+        from edgeai_system_manager.submission import check_submission_dir
+        try:
+            targets = ([official_dest] if options.stage is not None or options.official_dir
+                       else [official_dest / f'stage_{s}' for s in (1, 2, 3)])
+            checks = [check_submission_dir(path) for path in targets]
+            result = {'checks': checks}
+        except OSError as error:
+            print(f'check-submission-dir: {error}', file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    if options.command == 'export' and (options.no_call or options.stage == 1):
+        # Stage 1 is written at the freeze; --no-call collects what was exported before.
+        from edgeai_system_manager.submission import assemble, export_official
+        run_dir = options.runs_root / options.run_id
+        try:
+            if official_dest is not None:
+                result = export_official(
+                    run_dir, options.stage, official_dest,
+                    config_dir=Path.cwd() / 'config', allow_incomplete=True, replace=True)
+                try:
+                    local_pkg = assemble(run_dir, options.stage, replace=options.replace)
+                except ValueError:
+                    local_pkg = None
+                if local_pkg is not None:
+                    result['local_archive'] = local_pkg['archive']
+            else:
+                result = assemble(run_dir, options.stage, replace=options.replace)
+        except (OSError, ValueError) as error:
+            print(f'export: {error}', file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
 
     from edgeai_common.config import load_runtime_contract
     from edgeai_common.qos import qos_from_contract
@@ -82,20 +144,6 @@ def main():
     import rclpy
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
-
-    if not re.fullmatch(r'run-\d{8}T\d{6}Z-[a-f0-9]{8}', options.run_id):
-        parser.error('invalid --run-id')
-    if options.command == 'export' and (options.no_call or options.stage == 1):
-        # Stage 1 is written at the freeze; --no-call collects what was exported before.
-        from edgeai_system_manager.submission import assemble
-        try:
-            result = assemble(options.runs_root / options.run_id, options.stage,
-                              replace=options.replace)
-        except (OSError, ValueError) as error:
-            print(f'export: {error}', file=sys.stderr)
-            return 1
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
     phases = {'start': 1, 'handover': 2, 'task2a': 3, 'freeze': 4,
               'task2b': 5, 'finish': 6, 'estop': 7}
     received = {}
@@ -183,7 +231,7 @@ def main():
         elif options.command == 'export':
             # Stage 2: the rescue coordinator's export (in FROZEN after Task 2A); Stage 3
             # also the interpreter's records (after FINISHED). Then collect the package.
-            from edgeai_system_manager.submission import assemble
+            from edgeai_system_manager.submission import assemble, export_official
             response = call(Trigger, '/edge/export_rescue_results', Trigger.Request())
             if not response.success:
                 raise RuntimeError('export_rescue_results: ' + response.message)
@@ -197,8 +245,21 @@ def main():
                 raise RuntimeError(f'the rescue coordinator exported {rescue}, not stage '
                                    f'{options.stage}: export Stage 2 in FROZEN after Task 2A '
                                    'and Stage 3 after FINISHED')
-            result = assemble(options.runs_root / options.run_id, options.stage, rescue,
-                              interpreter, replace=options.replace)
+            run_dir = options.runs_root / options.run_id
+            if official_dest is not None:
+                result = export_official(
+                    run_dir, options.stage, official_dest, rescue, interpreter,
+                    config_dir=Path.cwd() / 'config', allow_incomplete=True, replace=True)
+                try:
+                    local_pkg = assemble(run_dir, options.stage, rescue, interpreter,
+                                         replace=options.replace)
+                except ValueError:
+                    local_pkg = None
+                if local_pkg is not None:
+                    result['local_archive'] = local_pkg['archive']
+            else:
+                result = assemble(run_dir, options.stage, rescue, interpreter,
+                                  replace=options.replace)
         elif options.command == 'recover-targets':
             # The table goes in unchanged; system_manager applies it as a new revision.
             recovery = options.runs_root / options.run_id / 'recovery'
