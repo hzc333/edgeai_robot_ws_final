@@ -40,9 +40,14 @@ sit behind ``Options`` switches, on by default; with a switch off an instruction
 it is refused ("接口不支持"). A hold or postponement ("don't rescue C1 yet") is never a
 cancel: its meaning is not defined yet and it is refused.
 
+Ye's fd40550 adds ``waypoints`` ([[x, y], ...], passed in order before the rescue) on ADD and
+MODIFY and a top-level ``unavailable_robot_ids`` (robots out for the rest of Stage 3). From
+en-s3-v6 the model writes them as an optional task field ``via`` (locations, as for a new
+target) and an optional top-level ``unavailable`` (names); ``tasks`` may then be empty.
+
 ``build_update`` does the rest: virtual target ids V1, V2, ...; map coordinates of relative
-positions (the caller's job in Ye's interface; east=+x, north=+y is an ASSUMPTION until the
-organisers confirm the frame); ADD for a target without an open step in the plan, MODIFY with
+positions (the caller's job in Ye's interface; east=+x, north=+y, as the organisers confirmed
+on 16 Dec); ADD for a target without an open step in the plan, MODIFY with
 the full new step definition otherwise; release and predecessor step ids; and the checks
 before the service is called. Unknown target ids and robot names are copied by the model and
 refused here, so the model never has to swap in another target.
@@ -72,6 +77,8 @@ PREDECESSORS, REQUIRED, RELEASE = 'predecessor_step_ids', 'required_robot_ids', 
 ADD, MODIFY = 'ADD', 'MODIFY'
 # Ye's 1bdad3e (switches in Options, on by default).
 EXCLUDED, CANCEL = 'excluded_robot_ids', 'CANCEL'
+# Ye's fd40550 (branch feature/rescue-submission-export).
+WAYPOINTS, UNAVAILABLE = 'waypoints', 'unavailable_robot_ids'
 TYPE_COUNTS = {'normal': 1, 'cooperative': 2}
 STEP_PREFIX = 'rescue-'
 VIRTUAL_PREFIX = 'V'
@@ -113,7 +120,7 @@ OFFICIAL_ROBOTS = {'Grumpy': ('R1', 'R1_grumpy'), 'Bashful': ('R2', 'R2_bashful'
                    'Dopey': ('R3', 'R3_dopey'), 'Happy': ('R4', 'R4_happy_wheels')}
 # --------------------------------------------------------------------------------
 
-PROMPT_VERSION = 'en-s3-v5'
+PROMPT_VERSION = 'en-s3-v6'
 _ID = {'type': 'string', 'pattern': '^[A-Za-z][A-Za-z0-9_-]{0,23}$'}
 _V_NUMBER = re.compile(rf'^{VIRTUAL_PREFIX}(\d+)$')
 DONE = ('completed', 'failed', 'cancelled')
@@ -185,6 +192,8 @@ def submission_records(records: Mapping[str, list], stage_started: float,
             output['update'] = dict(update, **{STEPS: [
                 dict(s, **{k: renamed(s[k]) for k in (REQUIRED, EXCLUDED) if k in s})
                 for s in update.get(STEPS, [])]})
+            if UNAVAILABLE in update:
+                output['update'][UNAVAILABLE] = renamed(update[UNAVAILABLE])
         if r.get('accepted'):
             output['result'] = 'accepted'
         elif r.get('issues') or r.get('accepted') is False:
@@ -316,7 +325,9 @@ def output_schema() -> dict:
         'robots_added': {'type': 'integer', 'minimum': 0, 'maximum': 9},
         'robots': names, 'avoid_robots': names, 'take_from': names,
         'after': {'type': 'array', 'items': {'anyOf': [
-            {'type': 'integer', 'minimum': 1}, _ID]}}}
+            {'type': 'integer', 'minimum': 1}, _ID]}},
+        # en-s3-v6, optional: points to pass in order before the rescue.
+        'via': {'type': 'array', 'items': location}}
 
     def task(target, where):
         # Either an existing target and no location, or no target and a new target's location.
@@ -330,9 +341,12 @@ def output_schema() -> dict:
                 'required': ['ok', 'tasks', 'priority'],
                 'properties': {
                     'ok': {'const': True},
-                    'tasks': {'type': 'array', 'minItems': 1, 'items': tasks},
+                    # Empty only when the instruction just takes robots out (en-s3-v6).
+                    'tasks': {'type': 'array', 'items': tasks},
                     'priority': {'type': 'array',
-                                 'items': {'type': 'array', 'minItems': 1, 'items': _ID}}}}
+                                 'items': {'type': 'array', 'minItems': 1, 'items': _ID}},
+                    # en-s3-v6, optional: robots out for the rest of the stage.
+                    'unavailable': names}}
     return {'oneOf': [accepted, declined]}
 
 
@@ -396,8 +410,9 @@ class _Builder:
             return None
         return self.context.robots.get(matches.pop(), {}).get('position')
 
-    def locate(self, tid, location):
-        """Return [x, y] of a new target in the map frame, or None after a failed check."""
+    def locate(self, tid, location, label=None):
+        """Return [x, y] of a new target or waypoint in the map frame, or None after a check."""
+        label = label or tid
         if 'x' in location:
             x, y = float(location['x']), float(location['y'])
         elif 'between' in location:
@@ -419,7 +434,8 @@ class _Builder:
         x, y = round(x, 3), round(y, 3)
         x0, x1, y0, y1 = self.bounds
         if not (x0 <= x <= x1 and y0 <= y <= y1):
-            self.fail('out_of_map', f'{tid} 在 ({x}, {y})，地图是 x {x0}–{x1}、y {y0}–{y1}', tid)
+            self.fail('out_of_map', f'{label} 在 ({x}, {y})，地图是 x {x0}–{x1}、y {y0}–{y1}',
+                      tid)
         return [x, y]
 
 
@@ -436,8 +452,10 @@ def split_update(update: Mapping[str, Any]) -> list[dict]:
     if not later:
         return [dict(update)]
     first = [s for s in update[STEPS] if s[STEP_ID] not in released]
-    return [{VERSION: update[VERSION], VIRTUAL_TARGETS: update[VIRTUAL_TARGETS], STEPS: first},
-            {VERSION: update[VERSION], VIRTUAL_TARGETS: [], STEPS: later}]
+    batch = {VERSION: update[VERSION], VIRTUAL_TARGETS: update[VIRTUAL_TARGETS], STEPS: first}
+    if update.get(UNAVAILABLE):
+        batch[UNAVAILABLE] = update[UNAVAILABLE]
+    return [batch, {VERSION: update[VERSION], VIRTUAL_TARGETS: [], STEPS: later}]
 
 
 def _names_robot(instruction: str, name: str) -> bool:
@@ -459,6 +477,8 @@ def build_update(meaning: Mapping[str, Any], context: Context,
     """
     b = _Builder(context, robot_names, bounds)
     tasks = meaning['tasks']
+    if not tasks and not meaning.get('unavailable'):
+        return _unstructured('既没有任务，也没有退出的车')
     ids: list[str] = []
     virtual: list[dict] = []
     used = set(context.targets)
@@ -496,6 +516,8 @@ def build_update(meaning: Mapping[str, Any], context: Context,
     excluded: dict[str, list[str]] = {}
     cancel: list[str] = []
     steps: list[dict] = []
+    # Robots each step pins because this instruction names them (not kept from the old step).
+    named_now: dict[str, list[str]] = {}
     # A target the same instruction takes a robot from is released, never cancelled ("pull
     # Cog off S2 and send it to S1" must not stop the rescue at S2).
     sources = {b.target(s) for task in tasks for s in task['take_from']}
@@ -551,6 +573,15 @@ def build_update(meaning: Mapping[str, Any], context: Context,
             count = len(robots)
         if count > options.max_robots:
             b.fail('too_many_robots', f'{tid} 要 {count} 台，上限 {options.max_robots} 台', tid)
+        else:
+            # The coordinator refuses this too ("three robots, none of robot_2-4" on 4 robots).
+            # Only robots the text rules out count: the model's own exclusions are a guess.
+            named_out = {r for n in task['avoid_robots']
+                         if instruction is None or b.mentioned(n, instruction)
+                         for r in b.matches(n) if len(b.matches(n)) == 1}
+            left = len(set(context.robots) - named_out)
+            if named_out and count > left:
+                b.fail('robot_conflict', f'{tid} 要 {count} 台，排除后只剩 {left} 台', tid)
         after = []
         for a in task['after']:
             if isinstance(a, int):
@@ -599,7 +630,55 @@ def build_update(meaning: Mapping[str, Any], context: Context,
             RELEASE: release}
         if options.excluded_robots and (avoid or (old and old.get(EXCLUDED))):
             step[EXCLUDED] = avoid or list(old[EXCLUDED])
+        via = task.get('via') or []
+        if via:
+            points = [b.locate(tid, place, f'{tid} 的途经点 {i}')
+                      for i, place in enumerate(via, 1)]
+            step[WAYPOINTS] = [p for p in points if p is not None]
+        elif old and old.get(WAYPOINTS):
+            step[WAYPOINTS] = [list(p) for p in old[WAYPOINTS]]
+        named_now[sid] = robots
         steps.append(step)
+
+    # Robots out for the rest of the stage (Ye's unavailable_robot_ids). Like a pinned robot,
+    # one the instruction never names is the model's own guess and is dropped.
+    out = list(dict.fromkeys(meaning.get('unavailable') or []))
+    if instruction is not None:
+        unnamed = [n for n in out if not b.mentioned(n, instruction)]
+        if unnamed:
+            b.notes.append(f'指令没有提到 {"、".join(unnamed)}，不当作退出的车')
+            out = [n for n in out if n not in unnamed]
+    unavailable = list(dict.fromkeys(b.robot(n) or n for n in out))
+    if not tasks and not unavailable:
+        return _unstructured('既没有任务，也没有退出的车')
+    if unavailable:
+        gone = set(unavailable)
+        for s in steps:
+            if s[OPERATION] == CANCEL or not gone & set(s[REQUIRED]):
+                continue
+            if gone & set(named_now[s[STEP_ID]]):
+                b.fail('robot_conflict', f'{"、".join(sorted(gone & set(s[REQUIRED])))} 既退出又被点名',
+                       s[TARGET_ID])
+            else:
+                s[REQUIRED] = [r for r in s[REQUIRED] if r not in gone]
+                b.notes.append(f'{s[TARGET_ID]}：退出的车不再是指定车')
+        # Open steps this instruction does not touch would wait for a robot that is gone:
+        # resend them with the robot taken off (MODIFY carries the full definition).
+        touched = {s[STEP_ID] for s in steps}
+        for sid, old in context.steps.items():
+            if (sid in touched or old.get('status') in DONE
+                    or not gone & set(old.get(REQUIRED, []))):
+                continue
+            step = {OPERATION: MODIFY, STEP_ID: sid, TARGET_ID: old[TARGET_ID],
+                    ROBOT_COUNT: old[ROBOT_COUNT], PRIORITY: old.get(PRIORITY, 0),
+                    PREDECESSORS: list(old.get(PREDECESSORS, [])),
+                    REQUIRED: [r for r in old[REQUIRED] if r not in gone], RELEASE: []}
+            for key in (EXCLUDED, WAYPOINTS):
+                if old.get(key):
+                    step[key] = [list(v) if isinstance(v, (list, tuple)) else v
+                                 for v in old[key]]
+            steps.append(step)
+            b.notes.append(f'{old[TARGET_ID]}：退出的车不再是指定车')
 
     submitted = {s[STEP_ID] for s in steps}
     counts: dict[str, set[int]] = {}
@@ -619,5 +698,7 @@ def build_update(meaning: Mapping[str, Any], context: Context,
             b.fail('robot_count_mismatch', tid, tid)
 
     update = {VERSION: UPDATE_VERSION, VIRTUAL_TARGETS: virtual, STEPS: steps}
+    if unavailable:
+        update[UNAVAILABLE] = unavailable
     return Built(ok=not b.issues, update=update, issues=b.issues, categories=b.categories,
                  notes=b.notes, excluded_robots=excluded, cancel_targets=cancel)
