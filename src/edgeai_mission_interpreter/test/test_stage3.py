@@ -23,6 +23,7 @@ from edgeai_mission_interpreter import model as M
 from edgeai_mission_interpreter import stage3 as S
 import jsonschema
 import pytest
+import yaml
 
 PACKAGE = Path(__file__).resolve().parents[1]
 PROMPT = PACKAGE / 'prompts' / 'en-s3-v5.txt'
@@ -357,21 +358,77 @@ def test_a_robot_named_only_as_the_one_to_join_is_kept():
 
 
 def test_the_team_alias_table_resolves_the_real_robot_names():
-    # config/real_robot/robot_aliases.yaml as in the repository (Huang's bd46f27).
-    names = S.load_robot_aliases(PACKAGE.parents[1] / 'config')
-    assert names == {'Grumpy': 'robot_1', 'Bashful': 'robot_2', 'Dopey': 'robot_3',
-                     'Happy': 'robot_4', 'Happy-wheels': 'robot_4'}
-    grumpy = build(task('S2', robots=['Grumpy']), names=names, instruction='send Grumpy to S2')
-    assert grumpy.ok and steps(grumpy)['S2']['required_robot_ids'] == ['robot_1']
-    bashful = build(task('S2', robots=['Bashful']), names=names,
-                    instruction='Bashful, take S2 please')
-    assert bashful.ok, bashful.issues
-    assert steps(bashful)['S2']['required_robot_ids'] == ['robot_2']
-    for name in ('Happy-wheels', 'Happy'):
-        happy = build(task('S2', robots=[name]), names=names,
-                      instruction='Send Happy-wheels to rescue target S2.')
-        assert happy.ok, (name, happy.issues)
-        assert steps(happy)['S2']['required_robot_ids'] == ['robot_4'], name
+    # config/real_robot/robot_aliases.yaml as in the repository, in step with robots.yaml
+    # (Huang swaps robot_1 and robot_2 for some test days).
+    config = PACKAGE.parents[1] / 'config'
+    robots = yaml.safe_load((config / 'real_robot' / 'robots.yaml').read_text())['robots']
+    ids = {robot['name']: rid for rid, robot in robots.items()}
+    names = S.load_robot_aliases(config)
+    assert names == dict(ids, **{'Happy-wheels': ids['Happy']})
+    for name, instruction in (('Grumpy', 'send Grumpy to S2'),
+                              ('Bashful', 'Bashful, take S2 please'),
+                              ('Happy-wheels', 'Send Happy-wheels to rescue target S2.'),
+                              ('Happy', 'Send Happy-wheels to rescue target S2.')):
+        built = build(task('S2', robots=[name]), names=names, instruction=instruction)
+        assert built.ok, (name, built.issues)
+        assert steps(built)['S2']['required_robot_ids'] == [names[name]], name
+
+
+def test_official_robot_ids_follow_the_team_names():
+    # Organisers' 15 Dec guide: R1_grumpy ... R4_happy_wheels, also R1 ... R4 at the start.
+    names = S.with_official_ids({'Grumpy': 'robot_2', 'Bashful': 'robot_1', 'Happy': 'robot_4'})
+    assert (names['R1'], names['R1_grumpy'], names['R2_bashful']) == (
+        'robot_2', 'robot_2', 'robot_1')
+    assert 'R3' not in names, 'no team name for Dopey, no official alias'
+    assert S.official_robot_ids(names) == {'robot_2': 'R1_grumpy', 'robot_1': 'R2_bashful',
+                                           'robot_4': 'R4_happy_wheels'}
+    for name, instruction, rid in (('R1', 'Send R1 to rescue target S2.', 'robot_2'),
+                                   ('R1_grumpy', 'Send R1_grumpy to rescue target S2.', 'robot_2'),
+                                   ('r4', 'r4 should take S2', 'robot_4')):
+        built = build(task('S2', robots=[name]), names=names, instruction=instruction)
+        assert built.ok, (name, built.issues)
+        assert steps(built)['S2']['required_robot_ids'] == [rid], name
+    kept = S.with_official_ids({'Grumpy': 'robot_1', 'R1': 'robot_3'})
+    assert kept['R1'] == 'robot_3', 'an alias the file sets is not overwritten'
+
+
+def test_submission_records_are_in_the_organisers_format():
+    records = {
+        'instructions': [
+            {'instruction_id': 'm1', 'run_id': 'r', 'text': 'Send R1 to S2.',
+             'received_at': 100.0},
+            {'instruction_id': 'm2', 'run_id': 'r', 'text': 'Send a robot to C9.',
+             'received_at': 99.0}],
+        'llm_outputs': [
+            {'instruction_id': 'm1', 'model_name': 'qwen3-14b-q4_k_m', 'model_version': 'x',
+             'prompt_version': 'en-s3-v5', 'raw_model_output': '{"ok":true}',
+             'reading': {}, 'replied_at': 104.25,
+             'update_json': {'version': 1, 'virtual_targets': [], 'steps': [
+                 {'operation': 'ADD', 'step_id': 'rescue-S2', 'target_id': 'S2',
+                  'robot_count': 1, 'required_robot_ids': ['robot_2'],
+                  'excluded_robot_ids': ['robot_9']}]},
+             'accepted': True, 'revision': 3, 'message': ''},
+            {'instruction_id': 'm2', 'model_name': 'qwen3-14b-q4_k_m', 'model_version': 'x',
+             'prompt_version': 'en-s3-v5', 'raw_model_output': '{"ok":true}',
+             'reading': {}, 'replied_at': 105.0,
+             'issues': [{'code': 102, 'step_id': '', 'target_id': 'C9', 'detail': '未知目标 C9'}]}]}
+    instructions, outputs = S.submission_records(records, 100.0, {'robot_2': 'R1_grumpy'})
+    assert instructions == [
+        {'instruction_id': 'm1', 'time_s': 0.0, 'text': 'Send R1 to S2.'},
+        {'instruction_id': 'm2', 'time_s': 0.0, 'text': 'Send a robot to C9.'}], \
+        'text unchanged, time from the Stage 3 start and never negative'
+    assert [set(o) for o in outputs] == [{'instruction_id', 'time_s', 'output'}] * 2
+    accepted, refused = (o['output'] for o in outputs)
+    assert outputs[0]['time_s'] == 4.25 and accepted['model_text'] == '{"ok":true}'
+    step = accepted['update']['steps'][0]
+    assert (step['required_robot_ids'], step['excluded_robot_ids']) == (['R1_grumpy'],
+                                                                        ['robot_9'])
+    assert records['llm_outputs'][0]['update_json']['steps'][0]['required_robot_ids'] == [
+        'robot_2'], 'the records themselves are not renamed'
+    assert accepted['result'] == 'accepted'
+    assert (refused['result'], refused['reasons'], 'update' in refused) == (
+        'refused', ['未知目标 C9'], False)
+    json.dumps([instructions, outputs], allow_nan=False)
 
 
 def test_release_only_from_a_running_step_that_holds_the_named_robot():

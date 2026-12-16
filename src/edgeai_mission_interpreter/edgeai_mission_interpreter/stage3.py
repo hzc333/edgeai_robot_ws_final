@@ -75,8 +75,10 @@ EXCLUDED, CANCEL = 'excluded_robot_ids', 'CANCEL'
 TYPE_COUNTS = {'normal': 1, 'cooperative': 2}
 STEP_PREFIX = 'rescue-'
 VIRTUAL_PREFIX = 'V'
-# ASSUMPTION until the organisers confirm the frame: east is +x and north is +y of the map
-# frame. Diagonals split the distance evenly between the two axes.
+# The arena frame (organisers' Arena Coordinate System guide, 14 Dec): +x runs right along the
+# bottom wall and +y up the left wall in the plan view. ASSUMPTION until confirmed at the venue:
+# the plan view reads like a map, so east is +x and north is +y. Diagonals split the distance
+# evenly between the two axes.
 _DIAGONAL = math.sqrt(0.5)
 DIRECTIONS = {
     'east': (1.0, 0.0), 'west': (-1.0, 0.0), 'north': (0.0, 1.0), 'south': (0.0, -1.0),
@@ -104,6 +106,11 @@ CHECKS = {
 # Robot aliases (Grumpy -> robot_1), shared with the real robot setup; the interpreter only
 # reads it. Missing file: no aliases.
 ALIASES_FILE = Path('real_robot') / 'robot_aliases.yaml'
+# Official robot ids (organisers' Submission Interface Guide and initial_poses.yaml, 15 Dec):
+# team name -> (start id, submission id). The submission files use the second; an instruction
+# may name a robot by either.
+OFFICIAL_ROBOTS = {'Grumpy': ('R1', 'R1_grumpy'), 'Bashful': ('R2', 'R2_bashful'),
+                   'Dopey': ('R3', 'R3_dopey'), 'Happy': ('R4', 'R4_happy_wheels')}
 # --------------------------------------------------------------------------------
 
 PROMPT_VERSION = 'en-s3-v5'
@@ -134,6 +141,62 @@ def load_robot_aliases(config_dir: Path) -> dict[str, str]:
             isinstance(k, str) and isinstance(v, str) and k and v for k, v in data.items()):
         raise ValueError(f'{path}: expected a mapping of robot aliases to robot ids')
     return dict(data)
+
+
+def with_official_ids(aliases: Mapping[str, str]) -> dict[str, str]:
+    """Add the official ids ("R1", "R1_grumpy") as aliases of the robot each team name means."""
+    names = dict(aliases)
+    for name, official in OFFICIAL_ROBOTS.items():
+        if name in aliases:
+            for alias in official:
+                names.setdefault(alias, aliases[name])
+    return names
+
+
+def official_robot_ids(aliases: Mapping[str, str]) -> dict[str, str]:
+    """Return {robot id: submission id} for the robots the aliases name (robot_1: R1_grumpy)."""
+    return {aliases[name]: official[1] for name, official in OFFICIAL_ROBOTS.items()
+            if name in aliases}
+
+
+def submission_records(records: Mapping[str, list], stage_started: float,
+                       official: Mapping[str, str]) -> tuple[list, list]:
+    """
+    Return instructions.json and llm_outputs.json in the organisers' format (15 Dec guide).
+
+    Each is a list: {instruction_id, time_s, text} and {instruction_id, time_s, output}, with
+    time_s in seconds from the Stage 3 start. The output keeps the model's text verbatim and
+    the update the interpreter built from it, its robot ids written as official ids.
+    """
+    def since(stamp):
+        return max(0.0, round(stamp - stage_started, 3))
+
+    def renamed(ids):
+        return [official.get(rid, rid) for rid in ids]
+
+    instructions = [{'instruction_id': r['instruction_id'], 'time_s': since(r['received_at']),
+                     'text': r['text']} for r in records['instructions']]
+    outputs = []
+    for r in records['llm_outputs']:
+        output = {'model': r['model_name'], 'prompt_version': r['prompt_version'],
+                  'model_text': r['raw_model_output']}
+        update = r.get('update_json')
+        if update is not None:
+            output['update'] = dict(update, **{STEPS: [
+                dict(s, **{k: renamed(s[k]) for k in (REQUIRED, EXCLUDED) if k in s})
+                for s in update.get(STEPS, [])]})
+        if r.get('accepted'):
+            output['result'] = 'accepted'
+        elif r.get('issues') or r.get('accepted') is False:
+            output['result'] = 'refused'
+            output['reasons'] = [i.get('detail', '') for i in r.get('issues', [])]
+            if r.get('message'):
+                output['reasons'].append(r['message'])
+        else:
+            output['result'] = 'no_reply' if r.get('message') else 'pending'
+        outputs.append({'instruction_id': r['instruction_id'], 'time_s': since(r['replied_at']),
+                        'output': output})
+    return instructions, outputs
 
 
 def check_issue(category: str, detail: str, target_id: str = '') -> Issue:
