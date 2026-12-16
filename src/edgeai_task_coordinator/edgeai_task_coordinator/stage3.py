@@ -54,18 +54,23 @@ class StepUpdate:
     priority: int = 0
     release_step_ids: tuple = ()
     excluded_robot_ids: tuple = ()
+    waypoints: tuple = ()
 
 
 def parse_update(payload):
     """Parse the versioned payload without accepting arbitrary goal or motion fields."""
     data = json.loads(payload)
     if (not isinstance(data, dict) or type(data.get('version')) is not int
-            or data['version'] != 1 or data.keys() - {'version', 'steps', 'virtual_targets'}
-            or not isinstance(data.get('steps'), list)
+            or data['version'] != 1
+            or data.keys() - {'version', 'steps', 'virtual_targets', 'unavailable_robot_ids'}
+            or not isinstance(data.get('steps', []), list)
             or not isinstance(data.get('virtual_targets', []), list)):
-        raise ValueError('expected version 1 with steps and optional virtual_targets arrays')
+        raise ValueError('expected version 1 with steps or unavailable_robot_ids')
+    unavailable = data.get('unavailable_robot_ids', [])
+    if not isinstance(unavailable, list) or not all(isinstance(r, str) for r in unavailable):
+        raise ValueError('expected unavailable_robot_ids to be an array of IDs')
     steps = []
-    for row in data['steps']:
+    for row in data.get('steps', []):
         if not isinstance(row, dict):
             raise ValueError('each step must be an object')
         row = dict(row)
@@ -80,6 +85,10 @@ def parse_update(payload):
             continue
         if not isinstance(row.get('target_id'), str) or not row['target_id']:
             raise ValueError('ADD and MODIFY require a nonempty target_id')
+        points = row.get('waypoints', [])
+        if not isinstance(points, list) or not all(isinstance(p, list) for p in points):
+            raise ValueError('waypoints must be an array of [x, y] points')
+        row['waypoints'] = tuple(tuple(point) for point in points)
         for key in ('required_robot_ids', 'excluded_robot_ids', 'predecessor_step_ids',
                     'release_step_ids'):
             if key in row:
@@ -95,7 +104,7 @@ def parse_update(payload):
                 or not isinstance(row['target_id'], str) or not isinstance(row['position'], list)):
             raise ValueError('expected virtual target_id and a map [x, y] position')
         targets.append(VirtualTarget(row['target_id'], tuple(row['position'])))
-    return steps, targets
+    return steps, targets, tuple(unavailable)
 
 
 def plan_slots(target_id, center, count, rules, grid, settings, *, fixed=(), allow_slot=None):

@@ -95,6 +95,7 @@ class Goal:
     """Keep the assigned action UUID until its terminal result is reconciled."""
 
     uuid: list
+    kind: str = 'rescue'
     probe: object = None
     probe_since: float = 0.0
     unknown_at: float = 0.0
@@ -110,6 +111,8 @@ class Assignment:
     goals: dict = field(default_factory=dict)
     verifier: DwellVerifier = field(default_factory=DwellVerifier)
     pending: list = field(default_factory=list)
+    waypoints: tuple = ()
+    passed: dict = field(default_factory=dict)
     holding_since: dict = field(default_factory=dict)
     blocked_since: dict = field(default_factory=dict)
     retry_after: float = 0.0
@@ -155,6 +158,8 @@ class MissionExecution:
         self.last_state = None
         self.pending = None
         self.mission_revision = 0
+        self.update_mission_id = None
+        self.unavailable = set()
         self.seen_updates = {}
         self.virtual_targets = {}
         self.virtual_steps = {}
@@ -242,7 +247,10 @@ class MissionExecution:
         self.navigation_retries = previous.get('navigation_retries', {})
         self.stuck_spots = previous.get('stuck_spots', {})
         self.stage_started = previous.get('stage_started', {})
-        self.orphans = {rid: Goal(value) for rid, value in previous['goals'].items()}
+        self.unavailable = set(previous.get('unavailable_robot_ids', []))
+        navigation = previous.get('navigation_goals', [])
+        self.orphans = {rid: Goal(value, 'navigation' if rid in navigation else 'rescue')
+                        for rid, value in previous['goals'].items()}
         self.last_state = previous['mission_state']
         if self.last_state and self.last_state['state'] in (
                 MissionExecutionState.STATE_IDLE, MissionExecutionState.STATE_EXECUTING):
@@ -291,12 +299,13 @@ class MissionExecution:
     def _on_update(self, request, response):
         response.revision = self.mission_revision
         try:
-            steps, targets = parse_update(request.update_json)
+            steps, targets, unavailable = parse_update(request.update_json)
             response.revision = self.apply_stage3_update(
                 run_context=(request.run_id, request.map_id, request.map_revision,
                              request.target_revision),
                 mission_id=request.mission_id, update_id=request.update_id,
-                base_revision=request.base_revision, steps=steps, virtual_targets=targets)
+                base_revision=request.base_revision, steps=steps, virtual_targets=targets,
+                unavailable_robot_ids=unavailable)
         except (ValueError, TypeError, OverflowError) as error:
             response.message = str(error)
         else:
@@ -333,7 +342,8 @@ class MissionExecution:
         try:
             path = export_stage(self.journal, stage, started,
                                 [tid for tid, data in self.targets.items() if data['eligible']],
-                                robots, self.last_state)
+                                robots, self.last_state,
+                                config_dir=self.node.get_parameter('config_dir').value or None)
         except (OSError, ValueError) as error:
             response.message = str(error)
         else:
@@ -342,7 +352,7 @@ class MissionExecution:
         return response
 
     def apply_stage3_update(self, *, run_context, mission_id, update_id, base_revision,
-                            steps, virtual_targets=()):
+                            steps, virtual_targets=(), unavailable_robot_ids=()):
         """Apply one revision atomically on the allocator executor."""
         phase = self.node.phase
         if (self.journal is None or phase is None
@@ -351,11 +361,16 @@ class MissionExecution:
             raise ValueError('update does not match the live Stage 3 mission')
         if not isinstance(update_id, str) or not update_id:
             raise ValueError('update_id must be nonempty')
-        existing = self.scheduler is not None and mission_id == self.last_state['mission_id']
+        existing = mission_id == self.update_mission_id
         if not existing and (self._active() or self.assigned or mission_id in self.seen):
             raise ValueError('another mission is active or this mission ID was already used')
         steps, virtual_targets = tuple(steps), tuple(virtual_targets)
-        content = (base_revision, steps, virtual_targets)
+        unavailable = tuple(unavailable_robot_ids)
+        if (len(set(unavailable)) != len(unavailable)
+                or not set(unavailable).issubset(self.node.config.robots)):
+            raise ValueError('invalid or duplicate unavailable_robot_ids')
+        disabled = self.unavailable.union(unavailable)
+        content = (base_revision, steps, virtual_targets, unavailable)
         if existing and update_id in self.seen_updates:
             accepted_revision, original = self.seen_updates[update_id]
             if content != original:
@@ -364,7 +379,9 @@ class MissionExecution:
         expected = self.mission_revision if existing else 0
         if type(base_revision) is not int or base_revision != expected:
             raise ValueError('stale mission revision')
-        if not steps or len({step.step_id for step in steps}) != len(steps):
+        if not steps and not unavailable:
+            raise ValueError('expected steps or unavailable_robot_ids')
+        if len({step.step_id for step in steps}) != len(steps):
             raise ValueError('expected distinct updated steps')
 
         centers = dict(self.virtual_targets) if existing else {}
@@ -386,7 +403,8 @@ class MissionExecution:
         for step in steps:
             if step.operation == 'CANCEL':
                 continue
-            definition, layout = self._updated_step(step, centers, active.get(step.step_id))
+            definition, layout = self._updated_step(
+                step, centers, active.get(step.step_id), disabled)
             layouts[step.step_id] = layout
             if step.operation == 'ADD':
                 additions.append(definition)
@@ -396,18 +414,23 @@ class MissionExecution:
             raise ValueError('virtual target must be used by an updated step')
         stamp = to_dict(self.node.get_clock().now().to_msg())
         requeue = self._reassigned_steps(steps)
-        if existing:
+        displaced = {sid for sid, a in active.items()
+                     if disabled.intersection(a.task.assigned_robot_ids)}
+        requeue.update(displaced - cancel - replacements.keys())
+        if existing and self.scheduler is not None:
             scheduler = self.scheduler.revised(
                 additions, replacements, stamp, requeue=requeue,
                 cancel_pending=cancel - active.keys())
         elif replacements or requeue or cancel:
             raise ValueError('the first update can only add steps')
+        elif not additions:
+            scheduler = None
         else:
             scheduler = DependencyScheduler({
                 'valid': True, 'run_id': self.context[0], 'mission_id': mission_id,
                 'header': {'frame_id': 'map', 'stamp': stamp}, 'steps': additions,
             })
-        ready = {step['step_id'] for step in scheduler.ready_steps()}
+        ready = {s['step_id'] for s in scheduler.ready_steps()} if scheduler else set()
         if any(step.release_step_ids and step.step_id not in ready for step in steps):
             raise ValueError('a reassignment destination must be ready to run')
         # A virtual target retains its normal/cooperative type across cooperative count changes.
@@ -439,6 +462,11 @@ class MissionExecution:
             self.seen.add(mission_id)
             self.seen_updates.clear()
             self.step_layouts.clear()
+        self.update_mission_id = mission_id
+        self.unavailable = disabled
+        for rid in disabled.intersection(self.yields):
+            if self.yields[rid] is not None:
+                self.yields[rid].cancel_goal_async()
         self.scheduler = scheduler
         self.virtual_targets = centers
         self.virtual_steps = uses
@@ -449,12 +477,16 @@ class MissionExecution:
             'type': 'MISSION_UPDATED', 'sim_time': stamp['sec'] + stamp['nanosec'] * 1e-9,
             'scoring_stage': RescueTask.STAGE_TASK2B, 'mission_id': mission_id,
             'update_id': update_id, 'revision': self.mission_revision,
+            'unavailable_robot_ids': list(unavailable), 'displaced_steps': sorted(displaced),
             'steps': [{'operation': 'CANCEL', 'step_id': step.step_id}
                       if step.operation == 'CANCEL' else asdict(step) for step in steps],
             'virtual_targets': [asdict(target) for target in virtual_targets],
         })
         self._publish_virtual_targets()
-        self._publish()
+        if scheduler:
+            self._publish()
+        else:
+            self._save()
         return self.mission_revision
 
     def _publish_virtual_targets(self):
@@ -491,7 +523,7 @@ class MissionExecution:
                 requeue.add(source)
         return requeue
 
-    def _updated_step(self, step, centers, previous):
+    def _updated_step(self, step, centers, previous, disabled):
         if step.operation not in ('ADD', 'MODIFY'):
             raise ValueError('expected ADD or MODIFY')
         named = tuple(step.required_robot_ids)
@@ -507,6 +539,14 @@ class MissionExecution:
             raise ValueError(f'{step.step_id}: required and excluded robots overlap')
         if len(set(self.node.config.robots) - excluded) < step.robot_count:
             raise ValueError(f'{step.step_id}: not enough configured robots after exclusions')
+        if disabled.intersection(named):
+            raise ValueError(f'{step.step_id}: required robot unavailable for Stage 3')
+        for point in step.waypoints:
+            grid = self.node.grid
+            if (len(point) != 2 or not all(type(v) in (int, float) and math.isfinite(v)
+                                           for v in point)
+                    or grid is None or not grid.free(grid.cell(point))):
+                raise ValueError(f'{step.step_id}: invalid, blocked or unmapped waypoint')
         data = self.targets.get(step.target_id)
         if data and len(data['slots']) == step.robot_count:
             layout = data
@@ -514,11 +554,11 @@ class MissionExecution:
             center = data['center'] if data else centers.get(step.target_id)
             if center is None or self.node.grid is None:
                 raise ValueError(f'{step.target_id}: target position and shared map required')
-            layout = self._updated_layout(step, center, previous, excluded)
+            layout = self._updated_layout(step, center, previous, excluded | disabled)
         return {'step_id': step.step_id, 'target_id': step.target_id, 'priority': step.priority,
                 'predecessor_step_ids': list(step.predecessor_step_ids),
                 'required_robot_ids': list(named), 'excluded_robot_ids': sorted(excluded),
-                'reassign': bool(step.release_step_ids)}, layout
+                'waypoints': step.waypoints, 'reassign': bool(step.release_step_ids)}, layout
 
     def _updated_layout(self, step, center, previous, excluded):
         node = self.node
@@ -579,10 +619,13 @@ class MissionExecution:
     def _save(self):
         if self.journal is None:
             return
-        goals = {rid: goal.uuid for assignment in self.assigned.values()
-                 for rid, goal in assignment.goals.items()}
-        goals.update({rid: goal.uuid for rid, goal in self.orphans.items()})
+        actions = {rid: goal for assignment in self.assigned.values()
+                   for rid, goal in assignment.goals.items()}
+        actions.update(self.orphans)
+        goals = {rid: goal.uuid for rid, goal in actions.items()}
         self.journal.atomic('snapshot.json', {
+            'navigation_goals': [r for r, g in actions.items() if g.kind == 'navigation'],
+            'unavailable_robot_ids': sorted(self.unavailable),
             'seen': sorted(self.seen), 'goals': goals, 'mission_state': self.last_state,
             'collision': self.node.collision.history(), 'basic_failures': self.basic_failures,
             'basic_failed': sorted(self.basic_failed),
@@ -750,6 +793,7 @@ class MissionExecution:
         except (KeyError, TypeError, ValueError) as error:
             self.node.get_logger().error(f'Unusable plan {plan.mission_id}: {error}')
             return
+        self.update_mission_id = plan.mission_id
         self.seen.add(plan.mission_id)
         self.mission_revision = 0
         self.step_retries.clear()
@@ -814,6 +858,8 @@ class MissionExecution:
                    'active_targets': sorted(a.task.target_id for a in self.assigned.values()
                                             if not a.ending),
                    'error': self.node.last_error or self.node.collision.error}
+        if self.unavailable:
+            payload['unavailable_robot_ids'] = sorted(self.unavailable)
         if self.mission_revision:
             payload.update(
                 mission_revision=self.mission_revision, waiting_steps=self.waiting_steps,
@@ -854,8 +900,13 @@ class MissionExecution:
             count = len(slots)
             named = set(step.get('required_robot_ids', ()))
             excluded = set(step.get('excluded_robot_ids', ()))
+            if self._stage() == RescueTask.STAGE_TASK2B:
+                excluded.update(self.unavailable)
+            points = step.get('waypoints', ())
             candidates = {rid: robot for rid, robot in available.items()
-                          if rid not in excluded and claimed.get(rid, sid) == sid}
+                          if rid not in excluded and claimed.get(rid, sid) == sid
+                          and (not points or node.action_clients[
+                              (rid, 'navigation')].server_is_ready())}
             missing = named - candidates.keys()
             if len(candidates) < count or missing:
                 if sid in self.step_layouts:
@@ -866,7 +917,7 @@ class MissionExecution:
             if count > 2:
                 dwell = max(dwell, PROVISIONAL_DWELL_S)
             target = Target(target_id, 0, slots[0][:2], self.rules.tolerance, count, dwell, slots)
-            robots = self._choose(target, candidates, reserved_slots, now, named)
+            robots = self._choose(target, candidates, reserved_slots, now, named, points)
             if not robots:
                 if sid in self.step_layouts:
                     self.waiting_steps[sid] = 'no safe reachable assignment'
@@ -877,7 +928,7 @@ class MissionExecution:
             reserved_slots.extend(slots)
             self._start(step, robots, target, data['zones'], data['center'])
 
-    def _choose(self, target, available, reserved_slots, now, named=()):
+    def _choose(self, target, available, reserved_slots, now, named=(), points=()):
         node = self.node
         settings = node.config.settings
         slots = target.slots
@@ -912,6 +963,16 @@ class MissionExecution:
         # in from the other side.
         avoid = self.retry_avoid.get(target.target_id, ())
         tolerance = self._parked_radius()
+        via = {}
+        if points:
+            if node.grid is None:
+                return None
+            legs = sum(cost(a, b) for a, b in zip(points, points[1:]))
+            if not math.isfinite(legs):
+                return None
+            for rid, robot in available.items():
+                via[rid] = cost((robot.x, robot.y), points[0]) + legs
+            onward = [cost(points[-1], slot[:2]) for slot in slots]
         choices = []
         for group in combinations(sorted(available), target.required):
             if not set(named).issubset(group):
@@ -920,6 +981,9 @@ class MissionExecution:
                 distances = []
                 for i, r in enumerate(robots):
                     here = (available[r].x, available[r].y)
+                    if points:
+                        distances.append(via[r] + onward[i])
+                        continue
                     distances.append(0.0 if math.dist(here, slots[i][:2]) <= tolerance
                                      else cost(here, slots[i][:2]))
                 if not all(math.isfinite(d) for d in distances) or any(entry_conflict(
@@ -981,6 +1045,7 @@ class MissionExecution:
                                          if s['step_id'] in predecessors]
         assignment = Assignment(task, target, time.monotonic() + self.step_timeout,
                                 scoring_center=scoring_center,
+                                waypoints=step.get('waypoints', ()),
                                 excluded_robot_ids=frozenset(step.get('excluded_robot_ids', ())))
         assignment.origins = {r: (node.robots[r].x, node.robots[r].y) for r in robots}
         assignment.pending = self._departure_order(assignment)
@@ -1016,6 +1081,8 @@ class MissionExecution:
         ids, target = assignment.task.assigned_robot_ids, assignment.target
         node = self.node
         settings = node.config.settings
+        if any(goal.kind == 'navigation' for goal in assignment.goals.values()):
+            return
         for partner in assignment.goals:
             robot = node.robots.get(partner)
             i = ids.index(partner)
@@ -1042,6 +1109,20 @@ class MissionExecution:
             index = ids.index(rid)
             peers = [p for p in node.robots.values()
                      if p.robot_id != rid and visible_peer(node, p, now, settings.state_stale_s)]
+            passed = assignment.passed.get(rid, 0)
+            if passed < len(assignment.waypoints):
+                point = assignment.waypoints[passed]
+                grid = node.grid
+                if (grid is None or not grid.free(grid.cell(point))
+                        or not math.isfinite(grid((robot.x, robot.y), point))
+                        or not node.action_clients[(rid, 'navigation')].server_is_ready()):
+                    continue
+                heading = math.atan2(point[1] - robot.y, point[0] - robot.x)
+                waypoint = replace(target, slots=((*point, heading),), required=1)
+                if entry_conflict(waypoint, 0, robot, peers, settings):
+                    continue
+                self._send_waypoint(assignment, rid, point, heading)
+                return
             stop_pose = self._departure_pose(assignment, index, robot, peers)
             if stop_pose is not None:
                 break
@@ -1163,7 +1244,8 @@ class MissionExecution:
         reserved = {robot for other in self.assigned.values()
                     for robot in other.task.assigned_robot_ids}
         for pid, peer in sorted(node.robots.items()):
-            if (pid in assignment.excluded_robot_ids or pid in reserved or pid in self.yields
+            if (pid in self.unavailable or pid in assignment.excluded_robot_ids
+                    or pid in reserved or pid in self.yields
                     or not peer.idle(now, settings.state_stale_s)
                     or not node.hardware_robot_ready(pid, now)
                     or not node.action_clients[(pid, 'navigation')].server_is_ready()
@@ -1230,7 +1312,79 @@ class MissionExecution:
             self.yields.pop(pid, None)
             return
         self.yields[pid] = handle
+        if pid in self.unavailable or self._interrupt():
+            handle.cancel_goal_async()
         handle.get_result_async().add_done_callback(lambda _: self.yields.pop(pid, None))
+
+    def _send_waypoint(self, assignment, rid, point, heading):
+        task = assignment.task
+        goal = ExecuteNavigationGoal.Goal(
+            run_id=task.run_id, request_id=f'waypoint-{uuid.uuid4().hex}',
+            map_id=task.map_id, map_revision=task.map_revision,
+            purpose=ExecuteNavigationGoal.Goal.PURPOSE_TRANSIT,
+            xy_tolerance_m=0.10, yaw_tolerance_rad=math.pi)
+        goal.timeout.sec = max(1, math.ceil(assignment.deadline - time.monotonic()))
+        goal.goal_pose.header.frame_id = 'map'
+        goal.goal_pose.header.stamp = self.node.get_clock().now().to_msg()
+        pose = goal.goal_pose.pose
+        pose.position.x, pose.position.y = map(float, point)
+        pose.orientation.z, pose.orientation.w = math.sin(heading / 2), math.cos(heading / 2)
+        action = Goal(list(uuid.uuid4().bytes), kind='navigation')
+        assignment.goals[rid] = action
+        assignment.stalled_since = 0.0
+        self._save()
+        client = self.node.action_clients[(rid, 'navigation')]
+
+        def ended(future):
+            if assignment.goals.get(rid) is not action:
+                return
+            try:
+                reply = future.result()
+            except Exception as error:
+                self._finish(assignment, 'fail', TaskReason.INTERNAL_ERROR, str(error))
+                return
+            del assignment.goals[rid]
+            self._save()
+            if assignment.ending:
+                return
+            result = reply.result
+            final = result.final_pose.pose.position
+            if (reply.status != GoalStatus.STATUS_SUCCEEDED or not result.success
+                    or result.terminal_state != result.TERMINAL_SUCCEEDED
+                    or result.final_pose.header.frame_id != 'map'
+                    or not math.dist((final.x, final.y), point) <= 0.15):
+                self._finish(assignment, 'fail', TaskReason.NAVIGATION_FAILED,
+                             f'{rid} waypoint failed: {result.reason.detail}', robot=rid)
+                return
+            assignment.passed[rid] = assignment.passed.get(rid, 0) + 1
+            self.journal.event({
+                'type': 'WAYPOINT_REACHED', 'sim_time': self.node._now(),
+                'scoring_stage': task.scoring_stage, 'mission_id': task.mission_id,
+                'step_id': task.step_id, 'task_id': task.task_id, 'target_id': task.target_id,
+                'robot_ids': [rid], 'position': point, 'index': assignment.passed[rid] - 1,
+                'actual_position': [final.x, final.y],
+            })
+
+        def accepted(future):
+            try:
+                handle = future.result()
+                if not handle.accepted:
+                    assignment.goals.pop(rid, None)
+                    self._save()
+                    self._finish(assignment, 'fail', TaskReason.NAVIGATION_FAILED,
+                                 f'{rid} rejected waypoint', robot=rid)
+                    return
+                if assignment.ending:
+                    handle.cancel_goal_async()
+                handle.get_result_async().add_done_callback(ended)
+            except Exception as error:
+                self._finish(assignment, 'fail', TaskReason.INTERNAL_ERROR, str(error))
+
+        try:
+            client.send_goal_async(goal, goal_uuid=UUID(uuid=action.uuid)).add_done_callback(
+                accepted)
+        except Exception as error:
+            self._finish(assignment, 'fail', TaskReason.INTERNAL_ERROR, str(error))
 
     def _dispatch(self, assignment, index, rid, stop_pose):
         task = assignment.task
@@ -1312,7 +1466,7 @@ class MissionExecution:
     def _poll_goals(self, goals, wall):
         changed = False
         for rid, goal in list(goals.items()):
-            client = self.node.cancel_clients[(rid, 'rescue')]
+            client = self.node.cancel_clients[(rid, goal.kind)]
             if client.service_is_ready():
                 request = CancelGoal.Request()
                 request.goal_info.goal_id = UUID(uuid=goal.uuid)
@@ -1323,7 +1477,7 @@ class MissionExecution:
         return changed
 
     def _terminal(self, rid, goal, wall):
-        client, service_type = self.node.result_clients[(rid, 'rescue')]
+        client, service_type = self.node.result_clients[(rid, goal.kind)]
         if goal.probe is None:
             if client.service_is_ready():
                 goal.probe = client.call_async(service_type.Request(goal_id=UUID(uuid=goal.uuid)))

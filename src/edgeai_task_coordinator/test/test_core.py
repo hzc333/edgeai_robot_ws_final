@@ -124,6 +124,14 @@ def test_competition_accepts_versioned_official_rescue_targets(tmp_path):
     assert targets['T1']['center'] == (1.3, 2.1)
 
 
+def export_config(tmp_path, aliases):
+    config_dir = tmp_path / 'config'
+    (config_dir / 'real_robot').mkdir(parents=True, exist_ok=True)
+    (config_dir / 'competition_parameters.yaml').touch()
+    (config_dir / 'real_robot/robot_aliases.yaml').write_text(yaml.safe_dump({'aliases': aliases}))
+    return config_dir
+
+
 def test_stage2_export_preserves_original_snapshot_and_pending_targets(tmp_path):
     journal = Journal(tmp_path, {'run_id': 'export-test'})
     try:
@@ -132,18 +140,64 @@ def test_stage2_export_preserves_original_snapshot_and_pending_targets(tmp_path)
         journal.event(dict(event, type='ASSIGNED', sim_time=101.0))
         journal.event(dict(event, type='COMPLETED', sim_time=115.0))
         robots = {'robot_1': Robot('robot_1', 116.0, 1.0, 2.0), 'robot_2': None}
-        directory = export_stage(journal, 1, 100.0, ['S1', 'C1'], robots)
+        config_dir = export_config(tmp_path, {'Grumpy': 'robot_2', 'Bashful': 'robot_1'})
+        directory = export_stage(journal, 1, 100.0, ['S1', 'C1'], robots, config_dir=config_dir)
         with (directory / 'task_allocation.csv').open() as stream:
-            assert next(csv.DictReader(stream))['time_s'] == '1.0'
+            allocation = next(csv.DictReader(stream))
+            assert allocation['time_s'] == '1.0' and allocation['robot_ids'] == 'R2_bashful'
         with (directory / 'rescue_results.csv').open() as stream:
             rows = {r['target_id']: r for r in csv.DictReader(stream)}
+        assert rows['S1']['robot_ids'] == 'R2_bashful'
         assert rows['S1']['completed_at_s'] == '15.0' and rows['C1']['status'] == 'pending'
         with (directory / 'robots.csv').open() as stream:
             statuses = {r['robot_id']: r['status'] for r in csv.DictReader(stream)}
-        assert statuses == {'robot_1': 'standby', 'robot_2': 'unavailable'}
+        assert statuses == {'R2_bashful': 'standby', 'R1_grumpy': 'unavailable'}
         snapshot = (directory / 'robots.csv').read_bytes()
         assert export_stage(journal, 1, 100.0, [], {}) == directory
         assert (directory / 'robots.csv').read_bytes() == snapshot
+    finally:
+        journal.close()
+
+
+def test_stage3_split_instruction_and_unassigned_constraints(tmp_path):
+    journal = Journal(tmp_path, {'run_id': 'split-export'})
+    try:
+        instruction = 'mission-' + 'a' * 32
+        base = {'scoring_stage': 2, 'mission_id': 'earlier-mission', 'type': 'MISSION_UPDATED'}
+        step = {'operation': 'ADD', 'step_id': 'rescue-S1', 'target_id': 'S1', 'robot_count': 1,
+                'required_robot_ids': ['robot_1'], 'excluded_robot_ids': ['robot_4']}
+        journal.event(dict(base, sim_time=101.25, update_id=instruction, steps=[step]))
+        journal.event(dict(base, sim_time=102, update_id=instruction + '-2',
+                           steps=[dict(step, operation='MODIFY', robot_count=2)]))
+        fleet = {'robot_1': None, 'robot_4': None}
+        config_dir = export_config(tmp_path, {'Grumpy': 'robot_1', 'Happy': 'robot_4'})
+        directory = export_stage(journal, 2, 100, [], fleet, config_dir=config_dir)
+        first, second = json.loads((directory / 'task_updates.json').read_text())
+        assert first['instruction_id'] == second['instruction_id'] == instruction
+        assert first['time_s'] == 1.25 and second['time_s'] == 2
+        assert first['requirements']['robot_count'] == 1
+        assert second['requirements']['robot_count'] == 2
+        assert second['requirements']['required_robot_ids'] == ['R1_grumpy']
+        assert second['requirements']['excluded_robot_ids'] == ['R4_happy_wheels']
+        assert first['robot_ids'] == second['robot_ids'] == []
+        assert first['task_id'] == second['task_id'] == 'rescue-S1'
+    finally:
+        journal.close()
+
+
+def test_stage3_incomplete_mapping_allows_corrected_export(tmp_path):
+    journal = Journal(tmp_path, {'run_id': 'retry-export'})
+    try:
+        fleet = {'robot_3': None}
+        for aliases in ({}, {'Grumpy': 'robot_3', 'Dopey': 'robot_3'}):
+            config_dir = export_config(tmp_path, aliases)
+            with pytest.raises(ValueError, match='robot'):
+                export_stage(journal, 2, 100, [], fleet, config_dir=config_dir)
+            assert not (journal.directory / 'stage3/.complete').exists()
+        config_dir = export_config(tmp_path, {'Dopey': 'robot_3'})
+        directory = export_stage(journal, 2, 100, [], fleet, config_dir=config_dir)
+        assert json.loads((directory / 'task_updates.json').read_text()) == []
+        assert 'R3_dopey' in (directory / 'robots.csv').read_text()
     finally:
         journal.close()
 

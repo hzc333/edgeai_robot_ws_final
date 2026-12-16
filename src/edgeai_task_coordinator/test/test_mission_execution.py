@@ -467,7 +467,13 @@ def test_stage3_third_robot_joins_parked_pair(mission_harness, monkeypatch, scen
     with (Path(export.message) / 'rescue_results.csv').open() as stream:
         [result] = csv.DictReader(stream)
     assert result['status'] == 'provisional'
-    assert result['robot_ids'].split(';') == list(new.assigned_robot_ids)
+    official = {'robot_1': 'R2_bashful', 'robot_2': 'R1_grumpy',
+                'robot_3': 'R3_dopey', 'robot_4': 'R4_happy_wheels'}
+    assert result['robot_ids'].split(';') == [official[r] for r in new.assigned_robot_ids]
+    updates = json.loads((Path(export.message) / 'task_updates.json').read_text())
+    assert updates[-1]['task_id'] == result['task_id']
+    assert updates[-1]['robot_ids'] == result['robot_ids'].split(';')
+    assert updates[-1]['action'] == 'MODIFY' and updates[-1]['requirements']['robot_count'] == 3
 
 
 @pytest.mark.parametrize('mission_harness', [{'robot_count': 4, 'timeout': 20}], indirect=True)
@@ -551,8 +557,19 @@ def test_stage3_ros_reassigns_explicit_source_and_exports_frozen_stage(mission_h
     assert report.success, report.message
     directory = Path(report.message)
     updates = json.loads((directory / 'task_updates.json').read_text())
-    assert [entry['update_id'] for entry in updates['updates']] == ['first', 'transfer']
-    assert len(updates['assignments']) == 3
+    fields = {'instruction_id', 'task_id', 'time_s', 'action', 'requirements', 'robot_ids'}
+    assert len(updates) == 3 and all(set(row) == fields for row in updates)
+    by_task = {row['task_id']: row for row in updates}
+    assert by_task[old.task_id]['instruction_id'] == 'first'
+    destination = by_task[h.tasks['virtual-1'].task_id]
+    assert destination['instruction_id'] == 'transfer'
+    assert destination['requirements']['position'] == [2.5, 3.0]
+    assert destination['requirements']['required_robot_ids'] == destination['robot_ids']
+    assert destination['robot_ids'] == by_task[old.task_id]['robot_ids']
+    replacement = by_task[h.tasks['T1'].task_id]
+    assert replacement['instruction_id'] == 'transfer' and replacement['action'] == 'MODIFY'
+    assert replacement['robot_ids'] != destination['robot_ids']
+    assert 'robot_' not in ' '.join(rid for row in updates for rid in row['robot_ids'])
     with (directory / 'rescue_results.csv').open() as stream:
         rows = list(csv.DictReader(stream))
     assert {row['target_id'] for row in rows if row['status'] == 'completed'} == {
@@ -568,6 +585,123 @@ def wire_update(h, client, update_id, revision, steps):
         update_json=json.dumps({'version': 1, 'steps': steps})))
     assert wait_for(future.done, timeout=5)
     return future.result()
+
+
+def stage3_client(h):
+    client = h.control.create_client(SubmitRescueUpdate, '/edge/submit_rescue_update')
+    assert client.wait_for_service(timeout_sec=5)
+    assert wait_for(lambda: h.coordinator.mission.journal is not None)
+    grid = GridCost(80, 80, 0.1, (-2, -2, 0.0), [0] * 6400)
+    h.executor.create_task(setattr, h.coordinator, 'grid', grid)
+    assert wait_for(lambda: h.coordinator.grid is grid)
+    return client
+
+
+def update_payload(h, client, uid, revision, **payload):
+    future = client.call_async(SubmitRescueUpdate.Request(
+        **h.context, mission_id='constraints', update_id=uid, base_revision=revision,
+        update_json=json.dumps({'version': 1, **payload})))
+    assert wait_for(future.done, timeout=5)
+    return future.result()
+
+
+@pytest.mark.parametrize('mission_harness', [{'timeout': 25, 'inject': False}], indirect=True)
+def test_stage3_waypoints_before_new_dwell(mission_harness):
+    h = mission_harness
+    client = stage3_client(h)
+    step = {'operation': 'ADD', 'step_id': 'route', 'target_id': 'T1', 'robot_count': 1,
+            'required_robot_ids': ['robot_1']}
+    for bad in ([[100, 1]], [[True, 1]], [[1]], [[float('nan'), 1]], 'x'):
+        reply = wire_update(h, client, 'bad', 0, [dict(step, waypoints=bad)])
+        assert not reply.accepted and reply.revision == 0
+    points = [[0.5, 1.2], [0.8, 1.6]]
+    reply = wire_update(h, client, 'route', 0, [dict(step, waypoints=points)])
+    assert reply.accepted, reply.message
+    h.wait_state(MissionExecutionState.STATE_COMPLETED, timeout=20)
+    h.wait_released()
+    robot = h.mocks[0]
+    assert [[g.goal_pose.pose.position.x, g.goal_pose.pose.position.y]
+            for g in robot.navigation_goals] == points
+    assert len(robot.rescue_goals) == 1
+    log = h.coordinator.mission.journal.directory / 'events.jsonl'
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    reached = [e for e in events if e['type'] == 'WAYPOINT_REACHED']
+    assert [e['position'] for e in reached] == points
+    start = next(e for e in events if e['type'] == 'DWELL_STARTED')
+    done = next(e for e in events if e['type'] == 'COMPLETED')
+    assert reached[-1]['seq'] < start['seq'] and done['dwell_elapsed_s'] >= 10
+
+
+@pytest.mark.parametrize('mission_harness', [{'step_retries': 0}], indirect=True)
+@pytest.mark.parametrize('scenario', ['failure', 'cancel', 'disable'])
+def test_stage3_interrupt_waypoint(mission_harness, scenario):
+    h = mission_harness
+    client = stage3_client(h)
+    for robot in h.mocks:
+        robot.navigation_delay = 0.4
+        if scenario == 'failure':
+            robot.fail_navigation_after_s = 0.05
+    step = {'operation': 'ADD', 'step_id': 'route', 'target_id': 'T1', 'robot_count': 1,
+            'waypoints': [[0.5, 1.4]]}
+    assert wire_update(h, client, 'route', 0, [step]).accepted
+    assert wait_for(lambda: any(r.navigation_goals for r in h.mocks))
+    first = next(r for r in h.mocks if r.navigation_goals)
+    if scenario == 'cancel':
+        assert wire_update(h, client, 'stop', 1, [
+            {'operation': 'CANCEL', 'step_id': 'route'}]).accepted
+    if scenario == 'disable':
+        response = update_payload(h, client, 'offline', 1, unavailable_robot_ids=[first.robot_id])
+        assert response.accepted, response.message
+        assert wait_for(lambda: h.holding('T1'), timeout=12)
+        assert first.robot_id not in h.tasks['T1'].assigned_robot_ids
+        assert all(r.navigation_goals for r in h.mocks)
+        h.outcome('T1')
+        h.wait_state(MissionExecutionState.STATE_COMPLETED)
+    else:
+        h.wait_state(MissionExecutionState.STATE_FAILED)
+    h.wait_released()
+    assert not first.rescue_goals
+    if scenario == 'disable':
+        h.phase = CompetitionState.PHASE_FINISHED
+        h.phase_sequence += 1
+        h._publish_phase()
+        assert wait_for(lambda: h.coordinator.phase.phase == CompetitionState.PHASE_FINISHED)
+        exporter = h.control.create_client(Trigger, '/edge/export_rescue_results')
+        assert exporter.wait_for_service(timeout_sec=5)
+        future = exporter.call_async(Trigger.Request())
+        assert wait_for(future.done)
+        report = future.result()
+        assert report.success, report.message
+        path = Path(report.message) / 'task_updates.json'
+        original, offline, replacement = json.loads(path.read_text())
+        assert offline['requirements']['unavailable_robot_ids'] == original['robot_ids']
+        assert replacement['robot_ids'] != original['robot_ids']
+        assert replacement['instruction_id'] == offline['instruction_id'] == 'offline'
+        assert replacement['requirements']['waypoints'] == step['waypoints']
+
+
+def test_stage3_global_unavailability_before_plan_and_during_hold(mission_harness):
+    h = mission_harness
+    client = stage3_client(h)
+    for invalid in (['unknown'], ['robot_1', 'robot_1'], 'robot_1'):
+        assert not update_payload(h, client, 'bad', 0, unavailable_robot_ids=invalid).accepted
+    for _ in range(2):
+        response = update_payload(h, client, 'offline', 0, unavailable_robot_ids=['robot_2'])
+        assert response.accepted and response.revision == 1, response.message
+    step = {'operation': 'ADD', 'step_id': 'first', 'target_id': 'T1', 'robot_count': 1}
+    reply = wire_update(h, client, 'pin', 1, [dict(step, required_robot_ids=['robot_2'])])
+    assert not reply.accepted and reply.revision == 1
+    assert wire_update(h, client, 'start', 1, [step]).accepted
+    assert wait_for(lambda: h.holding('T1'))
+    assert list(h.tasks['T1'].assigned_robot_ids) == ['robot_1']
+    assert update_payload(h, client, 'offline-2', 2, unavailable_robot_ids=['robot_1']).accepted
+    h.wait_released()
+    assert wait_for(lambda: any(s.get('unavailable_robot_ids') == ['robot_1', 'robot_2']
+                                for s in h.rescue_status))
+    assert not h.mocks[1].rescue_goals
+    assert not any(e.event_type == RescueEvent.EVENT_COMPLETED for e in h.verifier_events)
+    assert wire_update(h, client, 'cancel', 3, [
+        {'operation': 'CANCEL', 'step_id': 'first'}]).accepted
 
 
 def test_stage3_exclusions_reject_conflicts_and_wait_for_allowed_robot(mission_harness):
@@ -677,6 +811,11 @@ def test_stage3_cancel_releases_before_reuse_and_blocks_dependants(mission_harne
     assert report.success, report.message
     with (Path(report.message) / 'rescue_results.csv').open() as stream:
         rows = {r['step_id']: r['status'] for r in csv.DictReader(stream)}
+    updates = json.loads((Path(report.message) / 'task_updates.json').read_text())
+    cancelled = [row for row in updates if row['action'] == 'CANCEL']
+    assert len(cancelled) == 2
+    assert {row['task_id'] for row in cancelled} == {h.tasks['T1'].task_id, 'pending'}
+    assert all(row['instruction_id'] != 'after-score' for row in updates)
     assert rows == {'active': 'cancelled', 'pending': 'cancelled', 'dependent': 'blocked',
                     'independent': 'completed', 'reuse': 'completed'}
 
@@ -721,11 +860,13 @@ def test_stage3_export_retains_earlier_missions_blocked_steps(mission_harness):
     assert float(completed['completed_at_s']) >= 0
 
 
+@pytest.mark.parametrize('repeat_count', [1, 2])
 @pytest.mark.parametrize('mission_harness', [{
     'robot_count': 4, 'timeout': 28, 'inject': False, 'accept_freeze': True,
     'initial_phase': CompetitionState.PHASE_TASK2A, 'targets': ['T1'],
 }], indirect=True)
-def test_final_rules_preserve_stage2_score_through_stage3_update_and_export(mission_harness):
+def test_final_rules_preserve_stage2_score_through_stage3_update_and_export(
+        mission_harness, repeat_count):
     h = mission_harness
     grid = GridCost(80, 80, 0.1, (-2, -2, 0.0), [0] * 6400)
     h.executor.create_task(setattr, h.coordinator, 'grid', grid)
@@ -752,7 +893,7 @@ def test_final_rules_preserve_stage2_score_through_stage3_update_and_export(miss
     h._publish_phase()
     assert wait_for(lambda: h.coordinator.phase.phase == CompetitionState.PHASE_TASK2B)
     payload = {'version': 1, 'steps': [{
-        'operation': 'ADD', 'step_id': 'more-help', 'target_id': 'T1', 'robot_count': 2,
+        'operation': 'ADD', 'step_id': 'more-help', 'target_id': 'T1', 'robot_count': repeat_count,
     }]}
     response = call(update, SubmitRescueUpdate.Request(
         **h.context, mission_id='new-stage', update_id='help', update_json=json.dumps(payload)))
@@ -762,7 +903,11 @@ def test_final_rules_preserve_stage2_score_through_stage3_update_and_export(miss
     stages = {e.scoring_stage: e for e in h.verifier_events if
               e.target_id == 'T1' and e.event_type == RescueEvent.EVENT_COMPLETED}
     assert len(stages[RescueEvent.STAGE_TASK2A].robot_ids) == 1
-    assert len(set(stages[RescueEvent.STAGE_TASK2B].robot_ids)) == 2
+    assert len(set(stages[RescueEvent.STAGE_TASK2B].robot_ids)) == repeat_count
+    assert stages[RescueEvent.STAGE_TASK2A].task_id != stages[RescueEvent.STAGE_TASK2B].task_id
+    if repeat_count == 1:
+        previous = stages[RescueEvent.STAGE_TASK2A]
+        assert previous.robot_ids == stages[RescueEvent.STAGE_TASK2B].robot_ids
     assert all(e.dwell_elapsed.sec >= 10 for e in stages.values())
     h.phase = CompetitionState.PHASE_FINISHED
     h.phase_sequence += 1
