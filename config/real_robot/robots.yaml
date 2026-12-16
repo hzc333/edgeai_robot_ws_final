@@ -4,9 +4,8 @@
 # robot_N assignment may be (keep robot_aliases.yaml and the calibration files in step).
 # real_robot.launch.py hardware:=organizer reads ros_domain to reach the robot's topics.
 robots:
-  # 2026-12-13 test arena: Bashful explores as robot_1 (it stands facing the start
-  # pocket's way out), Grumpy parks as robot_2. Swap back with robot_aliases.yaml.
-  robot_1: {name: Bashful, ros_domain: 0}
-  robot_2: {name: Grumpy, ros_domain: 5}
+  # Restored to official R1-R4 alignment for finals (robot_1=Grumpy, robot_2=Bashful).
+  robot_1: {name: Grumpy, ros_domain: 5}
+  robot_2: {name: Bashful, ros_domain: 0}
   robot_3: {name: Dopey, ros_domain: 3}
   robot_4: {name: Happy, ros_domain: 2}
