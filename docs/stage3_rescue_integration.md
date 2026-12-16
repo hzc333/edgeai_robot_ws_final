@@ -98,4 +98,4 @@ ros2 service call /edge/export_rescue_results std_srvs/srv/Trigger '{}'
 
 成功响应的 `message` 是运行目录下的导出子目录。Stage 2 提供 `task_allocation.csv`、`rescue_results.csv`、`robots.csv`。Stage 3 提供 `task_updates.json`、`rescue_results.csv`、`robots.csv`。Stage 3 的结果包含本轮历次计划的终态，包括因依赖失败而未派发的步骤。时间以各阶段首次启动为零点，车辆列表包含本次配置的所有车辆，`robots.csv` 的状态列是车辆模式名（如 `standby`、`navigating`、`holding`），位姿缺失或过期时标为 `unavailable`。重复调用返回首次成功导出的快照。原始证据仍保留在运行目录。
 
-解释器侧负责提供 `instructions.json` 和 `llm_outputs.json`；由系统管理侧将它们与 P4 的导出文件汇总。当前字段为联调用格式，组织方公布提交细则后再对齐最终字段。
+解释器侧负责提供 `instructions.json` 和 `llm_outputs.json`；由系统管理侧将它们与 P4 的导出文件汇总。两个文件已按组织方 12-15 的 Submission Interface Guide 对齐（JSON 数组；字段见解释器 README 的「导出」）。

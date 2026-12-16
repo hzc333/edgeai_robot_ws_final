@@ -230,15 +230,15 @@ export EDGEAI_LLAMA_SERVER="$HOME/edgeai_llm_models/build/bin/llama-server"
 
 **调用前的检查**（只用现有问题码）：目标不在冻结清单和本计划的虚拟目标里（102）；车不存在或名字有歧义（13）；坐标出地图（13）；车数超过上限（13，「人数超过上限」，上限是配置 `stage3_max_robots`，默认 3，和 Ye 的协调器一致；「加派一台」由代码按步骤现有人数或目标类型加 1）；同一虚拟目标的步骤有单车也有多车（13，两台和三台都算协同）；同一台车既点名又排除（13）；暂缓或暂停（13，语义还没定义，不当成取消）。13 的 detail 以检查名开头。
 
-**车名**：系统内部只用 `robot_1`…`robot_4`。别名（例：Grumpy → robot_1）读仓库配置目录下的 `real_robot/robot_aliases.yaml`（`EDGEAI_CONFIG_DIR`，或节点参数 `config_dir`），文件不存在就当没有别名。大小写不同只在指向唯一一台车时算同一个名字，否则报歧义。
+**车名**：系统内部只用 `robot_1`…`robot_4`。别名（例：Grumpy → robot_1）读仓库配置目录下的 `real_robot/robot_aliases.yaml`（`EDGEAI_CONFIG_DIR`，或节点参数 `config_dir`），文件不存在就当没有别名。大小写不同只在指向唯一一台车时算同一个名字，否则报歧义。组织方的官方车号（`R1`/`R1_grumpy`、`R2`/`R2_bashful`、`R3`/`R3_dopey`、`R4`/`R4_happy_wheels`，12-15 的提交说明）按队里的车名自动加成别名（`stage3.OFFICIAL_ROBOTS`），跟着 `robot_aliases.yaml` 里 Grumpy 等指向哪台 `robot_N` 走。
 
 **两个开关**（`config/model.yaml`，默认开）：Ye 在共享分支 `feature/stage3-assignment-constraints`（1bdad3e）实现了步骤里的 `excluded_robot_ids`（排除车，系统 ID）和 `{"operation": "CANCEL", "step_id": ...}`（取消，只带这两项）。`stage3_excluded_robots`、`stage3_cancel` 打开时发这两样；关掉时这两类指令拒绝，原因写「接口不支持」。要取消的目标在计划里没有未完成步骤时拒绝。
 
 **计划的记忆**：节点记住 `mission_id`（第一条用新 ID，或沿用正在执行的计划）、上次服务返回的 `revision`（下次的 `base_revision`；被拒时取回复里的当前版本）和自己提交过的完整步骤定义（`MODIFY` 要用）。`update_id` 是这条指令的 ID。`run_id`、`map_id`、`map_revision`、`target_revision` 取 `/competition/state`。
 
-**导出**：`ros2 service call /edge/export_interpreter_records std_srvs/srv/Trigger '{}'` 把 `instructions.json` 和 `llm_outputs.json` 写到参数 `export_dir`（冻结清单在运行目录 `task1/` 下时默认 `<运行目录>/exports/interpreter`）。时间以 Stage 3（`PHASE_TASK2B`）开始为零点，用节点的 ROS 时钟，所以节点要和系统其他部分用同一个 `use_sim_time`。字段是联调格式（`interpreter-draft-1`），组织方公布细则后再对齐。
+**导出**：`ros2 service call /edge/export_interpreter_records std_srvs/srv/Trigger '{}'` 把 `instructions.json` 和 `llm_outputs.json` 写到参数 `export_dir`（冻结清单在运行目录 `task1/` 下时默认 `<运行目录>/exports/interpreter`）。时间以 Stage 3（`PHASE_TASK2B`）开始为零点，用节点的 ROS 时钟，所以节点要和系统其他部分用同一个 `use_sim_time`。格式按组织方 12-15 的 Submission Interface Guide：两个文件都是 JSON 数组，`instructions.json` 每条 `{instruction_id, time_s, text}`（原文不改），`llm_outputs.json` 每条 `{instruction_id, time_s, output}`；`output` 里是模型原话 `model_text`、由它生成的更新 `update`（车号换成官方编号）和结果 `result`（accepted / refused 加 `reasons` / no_reply / pending）。完整记录（检查、每次提交和回复）另写 `interpreter_records.json`，不是提交文件。
 
-**假设**：方向换算按 east = +x、north = +y（`stage3.DIRECTIONS`），等组织方确认坐标系。接口的字段名、操作和检查都集中在 `stage3.py` 开头一处。
+**方向**：east = +x、west = −x、north = +y、south = −y（`stage3.DIRECTIONS`），按场地坐标系，不是真实地理方向；组织方 12-16 邮件确认。接口的字段名、操作和检查都集中在 `stage3.py` 开头一处。
 
 ## 局限
 

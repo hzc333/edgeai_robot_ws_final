@@ -96,7 +96,7 @@ class MissionInterpreter(ContextNode):
         self.stage3 = config.output == 'rescue_update'
         if self.stage3:
             config_dir = find_config_dir(self.get_parameter('config_dir').value or None)
-            self.robot_names = stage3.load_robot_aliases(config_dir)
+            self.robot_names = stage3.with_official_ids(stage3.load_robot_aliases(config_dir))
             self.plan = stage3.Plan()
             self.competition = None
             self.stage_started = None
@@ -293,7 +293,13 @@ class MissionInterpreter(ContextNode):
                 entry['future'] = self.update_client.call_async(entry['request'])
 
     def export(self, _request, response):
-        """Write instructions.json and llm_outputs.json; times count from the Stage 3 start."""
+        """
+        Write instructions.json and llm_outputs.json; times count from the Stage 3 start.
+
+        Both are in the organisers' format (stage3.submission_records). The full records
+        (intake fields, checks, every update sent and its reply) go to interpreter_records.json
+        next to them; it is not a submission file.
+        """
         if self.stage_started is None:
             response.message = 'Stage 3 has not started; nothing to export'
             return response
@@ -315,13 +321,17 @@ class MissionInterpreter(ContextNode):
                         for r in (dict(r) for r in self.records['instructions'])]
         outputs = [dict(r, replied_at_s=since(r.pop('replied_at', None)))
                    for r in (dict(r) for r in self.records['llm_outputs'])]
+        official = stage3.submission_records(self.records, zero,
+                                             stage3.official_robot_ids(self.robot_names))
+        files = (('instructions.json', official[0]), ('llm_outputs.json', official[1]),
+                 ('interpreter_records.json', {'stage_started_at': zero,
+                                               'instructions': instructions,
+                                               'llm_outputs': outputs}))
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            for name, rows in (('instructions.json', instructions),
-                               ('llm_outputs.json', outputs)):
-                (directory / name).write_text(json.dumps(
-                    {'format': 'interpreter-draft-1', 'stage_started_at': zero, name[:-5]: rows},
-                    ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+            for name, data in files:
+                (directory / name).write_text(
+                    json.dumps(data, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
         except OSError as error:
             response.message = str(error)
             return response
