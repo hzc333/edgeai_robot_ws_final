@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-export PATH="$HOME/.pixi/bin:$PATH"
+export PATH="$ROOT/.bin:$HOME/.pixi/bin:$PATH"
 unset CONDA_OVERRIDE_CUDA || true
 
 TEAM_ID="${TEAM_ID:-Team4}"
