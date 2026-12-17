@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+export PATH="$HOME/.pixi/bin:$PATH"
+
+TEAM_ID="${TEAM_ID:-Team4}"
+ARENA_FILE="${ARENA_FILE:-arenas/final_arena.yaml}"
+RECOVERY_DIR="/root/competition_recovery/${TEAM_ID}/stage_2"
+SUB_DIR="/root/competition_submissions/${TEAM_ID}"
+
+_run_ros() {
+  pixi run bash -c 'source ros_env.sh && "$@"' _ "$@"
+}
+
+_run_py() {
+  pixi run python3 "$@"
+}
+
+_get_run_id() {
+  if [ -n "${RUN_ID:-}" ]; then
+    echo "$RUN_ID"
+    return 0
+  fi
+  if [ -f "runs/active_run.txt" ]; then
+    local rid
+    rid="$(tr -d ' \t\r\n' < runs/active_run.txt)"
+    if [ -n "$rid" ]; then
+      echo "$rid"
+      return 0
+    fi
+  fi
+  echo "ERROR: RUN_ID not set and runs/active_run.txt not found." >&2
+  echo "Start edge first: ./tools/finals.sh edge" >&2
+  exit 1
+}
+
+_status_phase() {
+  local rid="$1"
+  _run_ros python3 tools/competition_operator.py --run-id "$rid" status \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])'
+}
+
+_usage() {
+  cat <<EOF
+=== Team4 Finals Cheat Sheet (TEAM_ID=${TEAM_ID}, ARENA=${ARENA_FILE}) ===
+Pre-match:
+  ./tools/finals.sh check              # Check Edge submission folder R/W + LLM /health
+  ./tools/finals.sh edge [RUN_ID]      # Start Edge container (prints RUN_ID)
+  ./tools/finals.sh robot <1|2|3|4> <RUN_ID>
+                                       # Start robot_1..4 (Grumpy=1,Bashful=2,Dopey=3,Happy=4)
+  ./tools/finals.sh status             # Show current phase & estop status
+
+Stage 1 (6 min):
+  ./tools/finals.sh s1-start           # Start exploration
+  ./tools/finals.sh s1-end             # Handover (if running) + finalize + export stage_1
+
+Recovery (ONLY if Stage 1 failed/incomplete & approved by organizer):
+  ./tools/finals.sh recover [Jingwei]  # Load reference map.yaml + targets.csv
+
+Stage 2 (8 min):
+  ./tools/finals.sh s2-start           # Start autonomous rescue (task2a)
+  ./tools/finals.sh s2-end             # Freeze (if running) + export stage_2
+
+Stage 3 (8 min):
+  ./tools/finals.sh s3-start           # Start LLM rescue (task2b)
+  ./tools/finals.sh watch              # Echo /edge/mission_intake in another terminal
+  ./tools/finals.sh say "<instruction>"# Submit verbatim English instruction safely
+  ./tools/finals.sh s3-end             # Finish + export stage_3
+
+Emergency / Fallback:
+  ./tools/finals.sh stop               # Trigger ESTOP immediately
+  ./tools/finals.sh force-export <1|2|3>
+                                       # Offline export (--no-call) even if partial/crashed
+EOF
+}
+
+cmd="${1:-help}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+case "$cmd" in
+  check)
+    echo "Checking submission permissions for ${TEAM_ID}..."
+    _run_py tools/competition_operator.py check-submission-dir --team "$TEAM_ID"
+    echo "Checking LLM endpoint http://127.0.0.1:18085/health ..."
+    if curl -fsS --max-time 2 http://127.0.0.1:18085/health; then
+      echo ""
+      echo "LLM health: OK"
+    else
+      echo ""
+      echo "WARNING: LLM /health unreachable right now (needed before Stage 3)." >&2
+    fi
+    ;;
+
+  edge)
+    rid="${1:-run-$(date -u +%Y%m%dT%H%M%SZ)-team4001}"
+    echo "============================================================"
+    echo "  TEAM_ID: $TEAM_ID"
+    echo "  RUN_ID : $rid"
+    echo "  Robots : run ./tools/finals.sh robot <1|2|3|4> $rid"
+    echo "============================================================"
+    _run_ros ros2 launch edgeai_system_manager task1.launch.py \
+      simulation:=false side:=edge "run_id:=${rid}" \
+      scenario:=midterm rescue:=frozen parked_robots:=robot_3,robot_4 \
+      "arena_file:=${ARENA_FILE}" record_bag:=false
+    ;;
+
+  robot)
+    if [ "$#" -lt 2 ]; then
+      echo "Usage: ./tools/finals.sh robot <1|2|3|4> <RUN_ID>" >&2
+      exit 2
+    fi
+    n="$1"
+    rid="$2"
+    case "$n" in
+      1|2|3|4) robot_id="robot_${n}" ;;
+      robot_1|robot_2|robot_3|robot_4) robot_id="$n" ;;
+      *) echo "Invalid robot number: $n (expected 1..4)" >&2; exit 2 ;;
+    esac
+    _run_ros ros2 launch edgeai_system_manager task1.launch.py \
+      simulation:=false side:=robots "robot:=${robot_id}" hardware:=organizer \
+      "run_id:=${rid}" scenario:=midterm rescue:=frozen \
+      parked_robots:=robot_3,robot_4 "arena_file:=${ARENA_FILE}"
+    ;;
+
+  status)
+    rid="$(_get_run_id)"
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" status
+    ;;
+
+  s1-start)
+    rid="$(_get_run_id)"
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" start
+    ;;
+
+  s1-end)
+    rid="$(_get_run_id)"
+    phase="$(_status_phase "$rid" || true)"
+    if [ "$phase" = "1" ]; then
+      echo "Phase is 1 (explorers still active); sending handover..."
+      _run_ros python3 tools/competition_operator.py --run-id "$rid" handover
+    fi
+    echo "Waiting for frozen snapshots & running finalize..."
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" finalize
+    echo "Exporting Stage 1 to ${SUB_DIR}/stage_1/ ..."
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" \
+      export --stage 1 --team "$TEAM_ID" --replace
+    ls -lh "${SUB_DIR}/stage_1/"
+    ;;
+
+  recover)
+    rid="$(_get_run_id)"
+    approved_by="${1:-Jingwei}"
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" \
+      recover-map --map "${RECOVERY_DIR}/map.yaml" --approved-by "$approved_by"
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" \
+      recover-targets --table "${RECOVERY_DIR}/targets.csv" --approved-by "$approved_by"
+    ;;
+
+  s2-start)
+    rid="$(_get_run_id)"
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" task2a
+    ;;
+
+  s2-end)
+    rid="$(_get_run_id)"
+    phase="$(_status_phase "$rid" || true)"
+    if [ "$phase" = "3" ]; then
+      echo "Phase is 3 (rescue still active); sending freeze..."
+      _run_ros python3 tools/competition_operator.py --run-id "$rid" freeze
+    fi
+    echo "Exporting Stage 2 to ${SUB_DIR}/stage_2/ ..."
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" \
+      export --stage 2 --team "$TEAM_ID" --replace
+    ls -lh "${SUB_DIR}/stage_2/"
+    ;;
+
+  s3-start)
+    rid="$(_get_run_id)"
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" task2b
+    ;;
+
+  watch)
+    _run_ros ros2 topic echo /edge/mission_intake
+    ;;
+
+  say)
+    if [ "$#" -lt 1 ]; then
+      echo "Usage: ./tools/finals.sh say \"<English instruction>\"" >&2
+      exit 2
+    fi
+    rid="$(_get_run_id)"
+    instruction="$*"
+    _run_ros env EDGEAI_SUBMIT_RUN_ID="$rid" EDGEAI_SUBMIT_TEXT="$instruction" python3 - <<'PY'
+import json
+import os
+import rclpy
+from rclpy.node import Node
+from edgeai_robot_interfaces.srv import SubmitMission
+
+rclpy.init()
+node = Node("finals_submit_mission")
+client = node.create_client(SubmitMission, "/edge/submit_mission")
+if not client.wait_for_service(timeout_sec=5.0):
+    node.destroy_node()
+    rclpy.try_shutdown()
+    raise SystemExit("ERROR: /edge/submit_mission service unavailable")
+
+req = SubmitMission.Request()
+req.run_id = os.environ["EDGEAI_SUBMIT_RUN_ID"]
+req.original_instruction = os.environ["EDGEAI_SUBMIT_TEXT"]
+future = client.call_async(req)
+rclpy.spin_until_future_complete(node, future, timeout_sec=75.0)
+resp = future.result()
+node.destroy_node()
+rclpy.try_shutdown()
+if resp is None:
+    raise SystemExit("ERROR: /edge/submit_mission timed out")
+out = {
+    "accepted": bool(resp.accepted),
+    "mission_id": getattr(resp, "mission_id", ""),
+    "message": getattr(resp, "message", ""),
+}
+print(json.dumps(out, ensure_ascii=False))
+if not resp.accepted:
+    raise SystemExit(1)
+PY
+    ;;
+
+  s3-end)
+    rid="$(_get_run_id)"
+    phase="$(_status_phase "$rid" || true)"
+    if [ "$phase" != "6" ]; then
+      _run_ros python3 tools/competition_operator.py --run-id "$rid" finish
+    fi
+    echo "Exporting Stage 3 to ${SUB_DIR}/stage_3/ ..."
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" \
+      export --stage 3 --team "$TEAM_ID" --replace
+    ls -lh "${SUB_DIR}/stage_3/"
+    ;;
+
+  stop)
+    rid="$(_get_run_id)"
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" estop
+    ;;
+
+  force-export)
+    if [ "$#" -lt 1 ]; then
+      echo "Usage: ./tools/finals.sh force-export <1|2|3>" >&2
+      exit 2
+    fi
+    rid="$(_get_run_id)"
+    stage="$1"
+    _run_ros python3 tools/competition_operator.py --run-id "$rid" \
+      export --stage "$stage" --team "$TEAM_ID" --no-call --replace
+    ls -lh "${SUB_DIR}/stage_${stage}/"
+    ;;
+
+  help|-h|--help)
+    _usage
+    ;;
+
+  *)
+    echo "Unknown command: $cmd" >&2
+    _usage >&2
+    exit 2
+    ;;
+esac
