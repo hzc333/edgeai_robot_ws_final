@@ -4,18 +4,40 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.pixi/bin:$PATH"
+unset CONDA_OVERRIDE_CUDA || true
 
 TEAM_ID="${TEAM_ID:-Team4}"
+TEAM_DOMAIN="${TEAM_DOMAIN:-42}"
 ARENA_FILE="${ARENA_FILE:-arenas/final_arena.yaml}"
+PARKED_ROBOTS="${PARKED_ROBOTS:-robot_3,robot_4}"
 RECOVERY_DIR="/root/competition_recovery/${TEAM_ID}/stage_2"
 SUB_DIR="/root/competition_submissions/${TEAM_ID}"
 
 _run_ros() {
-  pixi run bash -c 'source ros_env.sh && "$@"' _ "$@"
+  TEAM_DOMAIN="$TEAM_DOMAIN" pixi run --frozen bash -c '
+    set -euo pipefail
+    if [ -f ros_env.sh ]; then
+      source ros_env.sh
+    else
+      source install/setup.bash
+      export ROS_DOMAIN_ID="${TEAM_DOMAIN:-42}"
+      export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+      export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+      iface="$(ip route show default | awk '\''{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}'\'')"
+      if [ -n "$iface" ]; then
+        export CYCLONEDDS_URI="file://$PWD/config/real_robot/cyclonedds_team.xml,<CycloneDDS><Domain><General><Interfaces><NetworkInterface name=\"$iface\"/></Interfaces></General></Domain></CycloneDDS>"
+      else
+        export CYCLONEDDS_URI="file://$PWD/config/real_robot/cyclonedds_team.xml"
+      fi
+      export ROS_LOG_DIR="$PWD/log/ros"
+      mkdir -p "$ROS_LOG_DIR"
+    fi
+    exec "$@"
+  ' _ "$@"
 }
 
 _run_py() {
-  pixi run python3 "$@"
+  pixi run --frozen python3 "$@"
 }
 
 _get_run_id() {
@@ -44,13 +66,17 @@ _status_phase() {
 
 _usage() {
   cat <<EOF
-=== Team4 Finals Cheat Sheet (TEAM_ID=${TEAM_ID}, ARENA=${ARENA_FILE}) ===
+=== Team4 Finals Cheat Sheet (TEAM_ID=${TEAM_ID}, PARKED=${PARKED_ROBOTS:-none}) ===
+Deploy (fresh git clone on Edge & each robot):
+  ./tools/finals.sh install            # pixi install --frozen + pixi run --frozen build
+
 Pre-match:
   ./tools/finals.sh check              # Check Edge submission folder R/W + LLM /health
   ./tools/finals.sh edge [RUN_ID]      # Start Edge container (prints RUN_ID)
   ./tools/finals.sh robot <1|2|3|4> <RUN_ID>
                                        # Start robot_1..4 (Grumpy=1,Bashful=2,Dopey=3,Happy=4)
   ./tools/finals.sh status             # Show current phase & estop status
+  Tip: If a robot is offline (e.g. Dopey), run with PARKED_ROBOTS=robot_4 (or "" for 2 bots).
 
 Stage 1 (6 min):
   ./tools/finals.sh s1-start           # Start exploration
@@ -82,6 +108,14 @@ if [ "$#" -gt 0 ]; then
 fi
 
 case "$cmd" in
+  install)
+    mkdir -p "${ROOT}/.pixi-cache"
+    echo "Installing frozen Pixi environment (PIXI_CACHE_DIR=${ROOT}/.pixi-cache)..."
+    PIXI_CACHE_DIR="${ROOT}/.pixi-cache" pixi install --frozen
+    echo "Building ROS 2 workspace..."
+    pixi run --frozen build
+    ;;
+
   check)
     echo "Checking submission permissions for ${TEAM_ID}..."
     _run_py tools/competition_operator.py check-submission-dir --team "$TEAM_ID"
@@ -98,13 +132,18 @@ case "$cmd" in
   edge)
     rid="${1:-run-$(date -u +%Y%m%dT%H%M%SZ)-team4001}"
     echo "============================================================"
-    echo "  TEAM_ID: $TEAM_ID"
-    echo "  RUN_ID : $rid"
-    echo "  Robots : run ./tools/finals.sh robot <1|2|3|4> $rid"
+    echo "  TEAM_ID      : $TEAM_ID"
+    echo "  PARKED_ROBOTS: ${PARKED_ROBOTS:-none}"
+    echo "  RUN_ID       : $rid"
+    echo "  Robots       : ./tools/finals.sh robot <1|2|3|4> $rid"
     echo "============================================================"
+    extra_args=()
+    if [ -n "$PARKED_ROBOTS" ]; then
+      extra_args+=("parked_robots:=${PARKED_ROBOTS}")
+    fi
     _run_ros ros2 launch edgeai_system_manager task1.launch.py \
       simulation:=false side:=edge "run_id:=${rid}" \
-      scenario:=midterm rescue:=frozen parked_robots:=robot_3,robot_4 \
+      scenario:=midterm rescue:=frozen "${extra_args[@]}" \
       "arena_file:=${ARENA_FILE}" record_bag:=false
     ;;
 
@@ -120,10 +159,14 @@ case "$cmd" in
       robot_1|robot_2|robot_3|robot_4) robot_id="$n" ;;
       *) echo "Invalid robot number: $n (expected 1..4)" >&2; exit 2 ;;
     esac
+    extra_args=()
+    if [ -n "$PARKED_ROBOTS" ]; then
+      extra_args+=("parked_robots:=${PARKED_ROBOTS}")
+    fi
     _run_ros ros2 launch edgeai_system_manager task1.launch.py \
       simulation:=false side:=robots "robot:=${robot_id}" hardware:=organizer \
-      "run_id:=${rid}" scenario:=midterm rescue:=frozen \
-      parked_robots:=robot_3,robot_4 "arena_file:=${ARENA_FILE}"
+      "run_id:=${rid}" scenario:=midterm rescue:=frozen "${extra_args[@]}" \
+      "arena_file:=${ARENA_FILE}"
     ;;
 
   status)
