@@ -1,10 +1,24 @@
 # 决赛：LLM 和 Stage 3 简明操作
 
-下面所有命令都在 **Edge 容器**里运行。在你自己的电脑上开一个终端，用 `ssh root@<Edge IP>` 登录（IP 和密码找 Yueer），然后：
+下面所有命令都在 **Edge 容器**里运行。
+
+## 怎么连 Edge
+
+在你自己的电脑上打开终端：Windows 用 PowerShell，Linux 或 Mac 用系统终端。然后运行（IP 和密码找 Yueer）：
 
 ```bash
-cd ~/edgeai_robot_ws
+ssh root@<Edge IP>
 ```
+
+- 第一次连接会问 `Are you sure you want to continue connecting`，输入 `yes` 回车。
+- 输入密码时屏幕上不显示任何字符，这是正常的，输完直接回车。
+- 登录后进入代码目录：
+
+  ```bash
+  cd ~/edgeai_robot_ws
+  ```
+
+- 需要几个终端，就开几个窗口，每个窗口都这样登录一次。
 
 ## 0. 先更新代码（比赛前做一次）
 
@@ -22,6 +36,7 @@ cd ~/edgeai_robot_ws
 - 加载大约要 1–3 分钟，看到 `LLM ready: OK` 就好了。
 - 之后关掉这个终端也没关系，模型会一直在后台运行。
 - 再检查一次：运行 `./tools/finals.sh check`，要看到 `LLM health: OK`。
+- 不需要另外预热。**不要用 `say` 发测试指令**：`say` 发出的每一句都会写进提交记录，车也会真的去执行。想确认模型正常，用 `check` 就够了。
 - 如果报错：把屏幕最后几行发给 Yueer。
 
 ## 2. Stage 1 和 Stage 2
