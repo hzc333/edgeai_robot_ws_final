@@ -952,6 +952,33 @@ class MissionExecution:
                 node.get_logger().warning(str(error))
                 self.valid_parking[parking_key] = None
                 return None
+            # Recovered targets without a measured marker yaw default to facing +X, which
+            # can put every slot against a wall. Turning the slots (and their approaches)
+            # around the target centre keeps each slot's distance to the centre, so the
+            # robots stay inside the scoring radius; try that before nudging single slots.
+            cx, cy = target.center
+
+            def turn_poses(poses, da):
+                c, s = math.cos(da), math.sin(da)
+                return tuple(
+                    (cx + c * (x - cx) - s * (y - cy), cy + s * (x - cx) + c * (y - cy),
+                     math.atan2(math.sin(yaw + da), math.cos(yaw + da)))
+                    for x, y, yaw in poses)
+
+            for turn in (180, 90, -90, 135, -135, 45, -45):
+                da = math.radians(turn)
+                turned = replace(target, slots=turn_poses(target.slots, da),
+                                 approaches=turn_poses(target.approaches, da))
+                try:
+                    node.grid.validate_parking([turned], settings)
+                except ValueError:
+                    continue
+                node.get_logger().info(
+                    f'{target.target_id}: turned parking slot(s) {turn} deg around the target'
+                )
+                self.valid_parking[parking_key] = turned
+                self.valid_parking[(turned.target_id, tuple(turned.slots))] = turned
+                return turned
             offset = max(0.0, self.rules.tolerance - self.rules.arrival - 1e-6)
             radii = (0.0, 0.5 * offset, offset) if offset > 0 else (0.0,)
             angles = tuple(
