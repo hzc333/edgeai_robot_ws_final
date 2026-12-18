@@ -4,8 +4,8 @@
 # robot_N assignment may be (keep robot_aliases.yaml and the calibration files in step).
 # real_robot.launch.py hardware:=organizer reads ros_domain to reach the robot's topics.
 robots:
-  # Restored to official R1-R4 alignment for finals (robot_1=Grumpy, robot_2=Bashful).
-  robot_1: {name: Grumpy, ros_domain: 5}
+  # Outermost robot (Dopey) mapped to robot_1 for Stage 1 exploration; official submission IDs stay intact via robot_aliases.yaml.
+  robot_1: {name: Dopey, ros_domain: 3}
   robot_2: {name: Bashful, ros_domain: 0}
-  robot_3: {name: Dopey, ros_domain: 3}
+  robot_3: {name: Grumpy, ros_domain: 5}
   robot_4: {name: Happy, ros_domain: 2}

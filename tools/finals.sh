@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-export PATH="$ROOT/.bin:$HOME/.pixi/bin:$PATH"
+export PATH="$ROOT/.bin:$HOME/edgeai_hzc333/bin:$HOME/.pixi/bin:$PATH"
 unset CONDA_OVERRIDE_CUDA || true
 
 TEAM_ID="${TEAM_ID:-Team4}"
@@ -76,7 +76,7 @@ Pre-match:
   ./tools/finals.sh check              # Check Edge submission folder R/W + LLM /health
   ./tools/finals.sh edge [RUN_ID]      # Start Edge container (prints RUN_ID)
   ./tools/finals.sh robot <1|2|3|4> <RUN_ID>
-                                       # Start robot_1..4 (Grumpy=1,Bashful=2,Dopey=3,Happy=4)
+                                       # Start robot_1..4 (Dopey=1,Bashful=2,Grumpy=3,Happy=4)
   ./tools/finals.sh status             # Show current phase & estop status
   Tip: If a robot is offline (e.g. Dopey), run with PARKED_ROBOTS=robot_4 (or "" for 2 bots).
 
@@ -111,9 +111,16 @@ fi
 
 case "$cmd" in
   install)
-    mkdir -p "${ROOT}/.pixi-cache"
-    echo "Installing frozen Pixi environment (PIXI_CACHE_DIR=${ROOT}/.pixi-cache)..."
-    PIXI_CACHE_DIR="${ROOT}/.pixi-cache" pixi install --frozen
+    if [ -n "${PIXI_CACHE_DIR:-}" ]; then
+      cache_dir="$PIXI_CACHE_DIR"
+    elif [ -d "$HOME/edgeai_hzc333/cache/pkgs" ]; then
+      cache_dir="$HOME/edgeai_hzc333/cache"
+    else
+      cache_dir="${ROOT}/.pixi-cache"
+      mkdir -p "$cache_dir"
+    fi
+    echo "Installing frozen Pixi environment (PIXI_CACHE_DIR=${cache_dir})..."
+    PIXI_CACHE_DIR="$cache_dir" RATTLER_CACHE_DIR="$cache_dir" pixi install --frozen
     echo "Building ROS 2 workspace..."
     pixi run --frozen build
     ;;

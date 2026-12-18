@@ -35,7 +35,7 @@ localization:
   # Global arena frame: lower-left inner corner (0, 0), +X right, +Y up, yaw 0 along +X.
   start_poses:
     task1_start: {x: -1.5, y: -1.5, yaw: 0.0}
-    midterm_robot_1: {x: 0.40, y: 0.40, yaw: 0.0}     # R1_grumpy (domain 5)
+    midterm_robot_1: {x: 0.40, y: 1.20, yaw: 0.0}     # R3_dopey (domain 3, outermost explorer)
     midterm_robot_2: {x: 1.20, y: 0.40, yaw: 0.0}     # R2_bashful (domain 0)
-    start_robot_3: {x: 0.40, y: 1.20, yaw: 0.0}       # R3_dopey (domain 3)
-    start_robot_4: {x: 1.20, y: 1.20, yaw: 0.0}       # R4_happy_wheels (domain 2)
+    start_robot_3: {x: 0.40, y: 0.40, yaw: 0.0}       # R1_grumpy (domain 5, parked in Stage 1)
+    start_robot_4: {x: 1.20, y: 1.20, yaw: 0.0}       # R4_happy_wheels (domain 2, parked in Stage 1)
