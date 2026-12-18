@@ -199,7 +199,7 @@ case "$cmd" in
     ;;
 
   edge)
-    rid="${1:-run-$(date -u +%Y%m%dT%H%M%SZ)-team4001}"
+    rid="${1:-run-$(date -u +%Y%m%dT%H%M%SZ)-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
     echo "============================================================"
     echo "  TEAM_ID      : $TEAM_ID"
     echo "  PARKED_ROBOTS: ${PARKED_ROBOTS:-none}"

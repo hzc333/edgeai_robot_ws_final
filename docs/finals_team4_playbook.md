@@ -135,7 +135,7 @@ cd ~/edgeai_robot_ws
      cd ~/edgeai_robot_ws
      ./tools/finals.sh edge
      ```
-     屏幕上会印出一行 **`RUN_ID : run-20261218T...-team4001`**，**立刻复制这个 `RUN_ID`**！
+     屏幕上会印出一行 **`RUN_ID : run-20261218T...-xxxxxxxx`**，**立刻复制这个 `RUN_ID`**！
    - **终端 R1（SSH 连 Grumpy）**：
      ```bash
      tmux new -s bot
