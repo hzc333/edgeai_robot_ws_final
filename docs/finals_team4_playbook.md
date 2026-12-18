@@ -99,21 +99,15 @@ bash deploy_offline_from_linux.sh <HAPPY_USER>@<HAPPY_IP>
 
 比赛 Stage 3 规定必须跑通本地大模型。在正式开始前 10 分钟，在 **Edge 容器** 上做下面两件事：
 
-### 3.1 启动本地 `llama-server`（放到独立 `tmux` 窗口里常驻）
-
-先向组织方或队友确认 Edge 容器上 **模型权重目录**（常见为 `~/edgeai_models`）和 **GPU 版 `llama-server` 路径**（常见为 `~/llama.cpp-a7a98e0/build/bin/llama-server`）：
+### 3.1 启动本地大模型
 
 ```bash
-tmux new -s llm
 cd ~/edgeai_robot_ws
-export EDGEAI_MODEL_DIR="${EDGEAI_MODEL_DIR:-$HOME/edgeai_models}"
-export EDGEAI_LLAMA_SERVER="${EDGEAI_LLAMA_SERVER:-$HOME/llama.cpp-a7a98e0/build/bin/llama-server}"
-export EDGEAI_MODEL=E EDGEAI_N_GPU_LAYERS=99 EDGEAI_MODEL_MODE=model_veto
-pixi run --frozen python3 -m edgeai_mission_interpreter.model_server
+./tools/finals.sh llm
 ```
 
-- 正常会看到 `sha256 ok` 和 `offloaded .../29 layers`（如果报错找不到模型或权重路径不同，把 `EDGEAI_MODEL_DIR` / `EDGEAI_LLAMA_SERVER` 改成机器上真实路径；若 Edge 没有可用 GPU 只能跑 CPU 时，改用 `EDGEAI_MODEL=B EDGEAI_N_GPU_LAYERS=0` 并提前发一条指令预热）。
-- 按 `Ctrl+B` 再按 `D` 让 `llm` 后台继续跑，不要关掉它。
+- 看到 `LLM ready: OK` 就好了（加载约 1–3 分钟）。模型在后台运行，关掉终端也不会停。
+- 详细步骤和 Stage 3 操作见 [finals_llm_stage3.md](finals_llm_stage3.md)。
 
 ### 3.2 一键检查提交目录权限与 LLM 连通性
 

@@ -71,7 +71,8 @@ Deploy (fresh git clone on Edge & each robot):
   ./tools/finals.sh install            # pixi install --frozen + pixi run --frozen build
 
 Pre-match:
-  ./tools/finals.sh llm                # Start the local LLM on the Edge GPU (keep it open, e.g. in tmux)
+  ./tools/finals.sh llm                # Start the local LLM on the Edge GPU in the background
+  ./tools/finals.sh llm-stop           # Stop it (after the match, or to restart)
   ./tools/finals.sh check              # Check Edge submission folder R/W + LLM /health
   ./tools/finals.sh edge [RUN_ID]      # Start Edge container (prints RUN_ID)
   ./tools/finals.sh robot <1|2|3|4> <RUN_ID>
@@ -118,6 +119,33 @@ case "$cmd" in
     ;;
 
   llm)
+    # Starts the model in the background (it keeps running after SSH closes)
+    # and waits until it answers; the log is log/llm.log.
+    if curl -fsS --max-time 2 http://127.0.0.1:18085/health >/dev/null 2>&1; then
+      echo "LLM already running: OK"
+      exit 0
+    fi
+    mkdir -p "$ROOT/log"
+    nohup "$ROOT/tools/finals.sh" llm-fg > "$ROOT/log/llm.log" 2>&1 &
+    echo "Starting LLM (checks and loads 9 GB, about 1-3 minutes)..."
+    for _ in $(seq 1 120); do
+      sleep 3
+      if curl -fsS --max-time 2 http://127.0.0.1:18085/health >/dev/null 2>&1; then
+        echo "LLM ready: OK"
+        exit 0
+      fi
+      if ! kill -0 $! 2>/dev/null; then break; fi
+    done
+    echo "ERROR: LLM did not start. Last lines of log/llm.log:" >&2
+    tail -n 20 "$ROOT/log/llm.log" >&2
+    exit 1
+    ;;
+
+  llm-stop)
+    pkill -f 'llama-server -m .*--port 18085' && echo "LLM stopped" || echo "LLM was not running"
+    ;;
+
+  llm-fg)
     # Our weights and CUDA llama-server on the Edge (L4) container live in the
     # deploy tree below; env vars override it.
     deploy="$HOME/edgeai_hzc333/r1_probe_06a"
@@ -141,7 +169,6 @@ case "$cmd" in
     lib="$(dirname "$server")/../../.pixi/envs/default/lib"
     echo "Model dir   : $model_dir"
     echo "llama-server: $server"
-    echo "Keep this terminal open; check from another one with ./tools/finals.sh check"
     _run_ros env EDGEAI_MODEL_DIR="$model_dir" EDGEAI_LLAMA_SERVER="$server" \
       EDGEAI_MODEL="${EDGEAI_MODEL:-E}" EDGEAI_N_GPU_LAYERS="${EDGEAI_N_GPU_LAYERS:-99}" \
       LD_LIBRARY_PATH="$lib" python3 -m edgeai_mission_interpreter.model_server
