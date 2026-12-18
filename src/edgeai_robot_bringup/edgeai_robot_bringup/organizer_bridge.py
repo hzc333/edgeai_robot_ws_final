@@ -45,7 +45,7 @@ import threading
 import time
 
 from edgeai_common.frames import validate_robot_id
-from geometry_msgs.msg import TransformStamped, Twist
+from geometry_msgs.msg import Quaternion, TransformStamped, Twist
 from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.duration import Duration
@@ -64,22 +64,46 @@ CAMERA_FRAME = 'camera_color_optical_frame'
 INPUT_WARN_S = 5.0
 
 
-def team_odometry(message, robot_id):
+def _yaw_from_quaternion(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y ** 2 + q.z ** 2))
+
+
+def _quaternion_from_yaw(yaw):
+    half = 0.5 * yaw
+    return Quaternion(x=0.0, y=0.0, z=math.sin(half), w=math.cos(half))
+
+
+def team_odometry(message, robot_id, origin=None):
     """Return the robot's odometry in its prefixed frames and the matching transform."""
     odom = Odometry()
     odom.header.stamp = message.header.stamp
     odom.header.frame_id = f'{robot_id}/odom'
     odom.child_frame_id = f'{robot_id}/base_footprint'
-    odom.pose = message.pose
+    odom.pose.covariance = message.pose.covariance
     odom.twist = message.twist
+    position = message.pose.pose.position
+    orientation = message.pose.pose.orientation
+    if origin is None:
+        odom.pose.pose.position.x = position.x
+        odom.pose.pose.position.y = position.y
+        odom.pose.pose.position.z = position.z
+        odom.pose.pose.orientation = orientation
+    else:
+        x0, y0, yaw0 = origin
+        dx, dy = position.x - x0, position.y - y0
+        c0, s0 = math.cos(yaw0), math.sin(yaw0)
+        odom.pose.pose.position.x = c0 * dx + s0 * dy
+        odom.pose.pose.position.y = -s0 * dx + c0 * dy
+        odom.pose.pose.position.z = 0.0
+        odom.pose.pose.orientation = _quaternion_from_yaw(
+            _yaw_from_quaternion(orientation) - yaw0)
     transform = TransformStamped()
     transform.header = odom.header
     transform.child_frame_id = odom.child_frame_id
-    position = message.pose.pose.position
-    transform.transform.translation.x = position.x
-    transform.transform.translation.y = position.y
+    transform.transform.translation.x = odom.pose.pose.position.x
+    transform.transform.translation.y = odom.pose.pose.position.y
     transform.transform.translation.z = 0.0
-    transform.transform.rotation = message.pose.pose.orientation
+    transform.transform.rotation = odom.pose.pose.orientation
     return odom, transform
 
 
@@ -142,6 +166,7 @@ class OrganizerBridge:
         self.started = time.monotonic()
         self.last_cmd = None        # monotonic time of the latest team command
         self.sent_zero = True
+        self.odom_origin = None
         sensor = qos_profile_sensor_data
         for name, kind, callback in (
                 ('odom', Odometry, self._on_odom),
@@ -171,7 +196,14 @@ class OrganizerBridge:
         callback(message)
 
     def _on_odom(self, message):
-        odom, transform = team_odometry(message, self.robot_id)
+        if self.odom_origin is None:
+            pos = message.pose.pose.position
+            yaw = _yaw_from_quaternion(message.pose.pose.orientation)
+            self.odom_origin = (pos.x, pos.y, yaw)
+            self.team.get_logger().info(
+                f'{self.robot_id}: zeroed organizer /odom from '
+                f'({pos.x:.3f}, {pos.y:.3f}, {yaw:.3f})')
+        odom, transform = team_odometry(message, self.robot_id, origin=self.odom_origin)
         self.odom_pub.publish(odom)
         self.tf.sendTransform(transform)
 

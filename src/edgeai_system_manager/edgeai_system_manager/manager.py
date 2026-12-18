@@ -791,7 +791,11 @@ class SystemManager(Node):
                 self.get_logger().warning(f'no state from {", ".join(late)}; link loss '
                                           f'tolerated for {grace_s:.0f} s')
             self.link_degraded = bool(late)
-            if len(self.get_publishers_info_by_topic('/competition/state')) != 1:
+            authorities = [
+                info for info in self.get_publishers_info_by_topic('/competition/state')
+                if info.node_name != 'zenoh_bridge_ros2dds'
+            ]
+            if len(authorities) != 1:
                 raise ValueError('multiple competition state authorities detected')
         except ValueError as error:
             self.change(7, 'system', str(error))
