@@ -17,9 +17,13 @@ _run_ros() {
   TEAM_DOMAIN="$TEAM_DOMAIN" pixi run --frozen bash -c '
     set -euo pipefail
     if [ -f ros_env.sh ]; then
+      set +u
       source ros_env.sh
+      set -u
     else
+      set +u
       source install/setup.bash
+      set -u
       export ROS_DOMAIN_ID="${TEAM_DOMAIN:-42}"
       export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
       export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
@@ -183,7 +187,7 @@ case "$cmd" in
 
   check)
     echo "Checking submission permissions for ${TEAM_ID}..."
-    _run_py tools/competition_operator.py check-submission-dir --team "$TEAM_ID"
+    _run_ros python3 tools/competition_operator.py check-submission-dir --team "$TEAM_ID"
     echo "Checking LLM endpoint http://127.0.0.1:18085/health ..."
     if curl -fsS --max-time 2 http://127.0.0.1:18085/health; then
       echo ""
