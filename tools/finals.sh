@@ -71,6 +71,7 @@ Deploy (fresh git clone on Edge & each robot):
   ./tools/finals.sh install            # pixi install --frozen + pixi run --frozen build
 
 Pre-match:
+  ./tools/finals.sh llm                # Start the local LLM on the Edge GPU (keep it open, e.g. in tmux)
   ./tools/finals.sh check              # Check Edge submission folder R/W + LLM /health
   ./tools/finals.sh edge [RUN_ID]      # Start Edge container (prints RUN_ID)
   ./tools/finals.sh robot <1|2|3|4> <RUN_ID>
@@ -114,6 +115,36 @@ case "$cmd" in
     PIXI_CACHE_DIR="${ROOT}/.pixi-cache" pixi install --frozen
     echo "Building ROS 2 workspace..."
     pixi run --frozen build
+    ;;
+
+  llm)
+    # Our weights and CUDA llama-server on the Edge (L4) container live in the
+    # deploy tree below; env vars override it.
+    deploy="$HOME/edgeai_hzc333/r1_probe_06a"
+    model_dir="${EDGEAI_MODEL_DIR:-}"
+    if [ -z "$model_dir" ]; then
+      for d in "$deploy/models" "$HOME/edgeai_models"; do
+        if [ -f "$d/Qwen3-14B-Q4_K_M.gguf" ]; then model_dir="$d"; break; fi
+      done
+    fi
+    server="${EDGEAI_LLAMA_SERVER:-}"
+    if [ -z "$server" ]; then
+      for s in "$deploy/build-cuda/bin/llama-server" "$HOME/llama.cpp-a7a98e0/build/bin/llama-server"; do
+        if [ -x "$s" ]; then server="$s"; break; fi
+      done
+    fi
+    if [ -z "$model_dir" ] || [ -z "$server" ]; then
+      echo "ERROR: model weights or llama-server not found; set EDGEAI_MODEL_DIR / EDGEAI_LLAMA_SERVER" >&2
+      exit 1
+    fi
+    # The CUDA build links against the libraries of the pixi env it was built in.
+    lib="$(dirname "$server")/../../.pixi/envs/default/lib"
+    echo "Model dir   : $model_dir"
+    echo "llama-server: $server"
+    echo "Keep this terminal open; check from another one with ./tools/finals.sh check"
+    _run_ros env EDGEAI_MODEL_DIR="$model_dir" EDGEAI_LLAMA_SERVER="$server" \
+      EDGEAI_MODEL="${EDGEAI_MODEL:-E}" EDGEAI_N_GPU_LAYERS="${EDGEAI_N_GPU_LAYERS:-99}" \
+      LD_LIBRARY_PATH="$lib" python3 -m edgeai_mission_interpreter.model_server
     ;;
 
   check)
